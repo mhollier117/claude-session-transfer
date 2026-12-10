@@ -9,12 +9,12 @@ change is written as its original bytes.
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .env import replace_with_retry
 from .pathmap import PathMap
 
 DROP_TYPES: frozenset[str] = frozenset(
@@ -191,7 +191,7 @@ def rewrite_jsonl(
                     fout.write(dumps_compact(new_obj))
                     stats.changed += 1
                 stats.lines_out += 1
-        os.replace(tmp, dst)
+        replace_with_retry(tmp, dst)
     except BaseException:
         try:
             tmp.unlink()
@@ -310,7 +310,7 @@ def rewrite_text_file(src: Path, dst: Path, pm: PathMap) -> bool:
     tmp = dst.with_suffix(dst.suffix + ".tmp")
     try:
         tmp.write_bytes(out)
-        os.replace(tmp, dst)
+        replace_with_retry(tmp, dst)
     except BaseException:
         try:
             tmp.unlink()

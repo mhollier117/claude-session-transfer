@@ -140,3 +140,69 @@ def test_machine_fixture(machine):
         assert (env.claude_dir / sub).is_dir()
     assert env.staging_root.name == "staging"
     assert env.username == "alice"
+
+
+def test_replace_with_retry_succeeds_after_transient_failures(monkeypatch, tmp_path):
+    import os
+
+    from session_transfer import env as env_mod
+
+    src, dst = tmp_path / "a.txt", tmp_path / "b.txt"
+    src.write_text("x")
+    real = os.replace
+    calls = {"n": 0}
+
+    def flaky(s, d):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(13, "held by Defender")
+        return real(s, d)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(env_mod.os, "replace", flaky)
+    monkeypatch.setattr(env_mod.time, "sleep", sleeps.append)
+    env_mod.replace_with_retry(src, dst)
+    assert calls["n"] == 3
+    assert dst.read_text() == "x" and not src.exists()
+    assert sleeps == [0.05, 0.1]  # starts at 50 ms and doubles
+
+
+def test_replace_with_retry_gives_up_and_reraises(monkeypatch, tmp_path):
+    import pytest
+
+    from session_transfer import env as env_mod
+
+    calls = {"n": 0}
+
+    def always(s, d):
+        calls["n"] += 1
+        e = OSError(32, "sharing violation")
+        e.winerror = 32
+        raise e
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(env_mod.os, "replace", always)
+    monkeypatch.setattr(env_mod.time, "sleep", sleeps.append)
+    with pytest.raises(OSError) as ei:
+        env_mod.replace_with_retry(tmp_path / "a", tmp_path / "b")
+    assert ei.value.winerror == 32
+    assert calls["n"] > 2
+    assert 2.5 <= sum(sleeps) <= 4.5  # about 3 seconds in total
+
+
+def test_replace_with_retry_does_not_retry_other_errors(monkeypatch, tmp_path):
+    import pytest
+
+    from session_transfer import env as env_mod
+
+    calls = {"n": 0}
+
+    def missing(s, d):
+        calls["n"] += 1
+        raise FileNotFoundError(2, "gone")
+
+    monkeypatch.setattr(env_mod.os, "replace", missing)
+    monkeypatch.setattr(env_mod.time, "sleep", lambda s: None)
+    with pytest.raises(FileNotFoundError):
+        env_mod.replace_with_retry(tmp_path / "a", tmp_path / "b")
+    assert calls["n"] == 1

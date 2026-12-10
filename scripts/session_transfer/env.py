@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -124,3 +125,25 @@ def is_home_or_drive_root(path: Path, home: Path) -> bool:
     if n == _norm(home):
         return True
     return bool(re.fullmatch(r"[a-z]:", n)) or n == ""
+
+
+def replace_with_retry(src: Path, dst: Path) -> None:
+    """os.replace that rides out Defender / the search indexer briefly holding a fresh file.
+
+    Retries on PermissionError and on OSError with winerror 5 (access denied) or 32 (sharing
+    violation). The backoff starts at 50 ms and doubles, about 3 seconds in total, then the
+    last error is re-raised.
+    """
+    delay = 0.05
+    waited = 0.0
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as e:
+            transient = isinstance(e, PermissionError) or getattr(e, "winerror", None) in (5, 32)
+            if not transient or waited >= 3.0:
+                raise
+        time.sleep(delay)
+        waited += delay
+        delay *= 2
