@@ -15,7 +15,11 @@ _SEP_CHARS = "\\/"
 # does not start an extension / name part ("see C:\a\proj." ends the path, "proj.zip" does not).
 _END = r"(?:\Z|[^A-Za-z0-9_\-.]|\.(?![A-Za-z0-9_]))"
 # Left boundary: the path must not start in the middle of a word or of another path.
-_START = r"(?<![A-Za-z0-9_.\-/])"
+# Exception: a JSON escape (\n \r \t \b \f) directly before the path counts as a boundary.
+_ESC = r"(?<=\\[nrtbf])"
+_START_GIT = r"(?:(?<![A-Za-z0-9_.\-/])|" + _ESC + ")"
+# Drive-letter forms also accept a preceding "/" (file:///C:/...).
+_START_DRIVE = r"(?:(?<![A-Za-z0-9_.\-])|" + _ESC + ")"
 
 
 def _norm(path: str) -> str:
@@ -64,16 +68,16 @@ class PathMap:
                 body = esc[0] + rf"(?P<{sep}>\\\\|\\|/)" + esc[1] + "".join(
                     f"(?P={sep}){c}" for c in esc[2:]
                 )
-                alts.append(f"(?P<p{i}>{body}(?=(?P={sep})|{_END}))")
+                alts.append(f"{_START_DRIVE}(?P<p{i}>{body}(?=(?P={sep})|{_END}))")
             else:
-                alts.append(f"(?P<p{i}>{esc[0]}(?={_END}))")
+                alts.append(f"{_START_DRIVE}(?P<p{i}>{esc[0]}(?={_END}))")
             m = _DRIVE.match(parts[0]) if parts else None
             if m:
                 drive = f"(?P<d{i}>{re.escape(m.group(1))})"
                 tail = "/".join(esc[1:])
                 body = f"/{drive}" + (f"/{tail}" if tail else "")
-                alts.append(f"(?P<g{i}>{body}(?=/|{_END}))")
-        return re.compile(_START + "(?:" + "|".join(alts) + ")", re.IGNORECASE)
+                alts.append(f"{_START_GIT}(?P<g{i}>{body}(?=/|{_END}))")
+        return re.compile("|".join(alts), re.IGNORECASE)
 
     def _render(self, i: int, m: re.Match[str]) -> str:
         parts = self._new_parts[i]

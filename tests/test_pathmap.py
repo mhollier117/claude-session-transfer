@@ -107,3 +107,21 @@ def test_mixed_text_and_empty_map():
     m = pm()
     assert m.map_text(r"cd C:\a\proj && ls /c/a/proj/src") == r"cd D:\w\proj2 && ls /d/w/proj2/src"
     assert PathMap([]).map_text(r"C:\a\proj") == r"C:\a\proj"
+
+
+def test_json_escape_before_path():
+    m = pm()
+    for esc in ("n", "t", "r", "b", "f"):
+        assert m.map_text("line1\\" + esc + r"C:\\a\\proj\\x") == "line1\\" + esc + r"D:\\w\\proj2\\x"
+    assert m.map_text("a\\nC:\\a\\proj\\x") == "a\\nD:\\w\\proj2\\x"
+    assert m.map_text("a\\n/c/a/proj/x") == "a\\n/d/w/proj2/x"
+
+
+def test_file_uri():
+    assert pm().map_text("file:///C:/a/proj/x") == "file:///D:/w/proj2/x"
+
+
+def test_left_boundary_negatives():
+    m = pm()
+    for s in (r"xC:\a\proj", "/mnt/c/a/proj", r"\xC:\a\proj", r"\\xC:\\a\\proj"):
+        assert m.map_text(s) == s
