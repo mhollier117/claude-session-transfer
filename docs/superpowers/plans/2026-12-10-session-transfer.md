@@ -105,7 +105,12 @@ plan.md, .claude-project              session continuity (Task 1)
     `staging_root` = `LOCALAPPDATA\claude-session-transfer\staging`. `username` = `USERNAME`.
     `computer` = `COMPUTERNAME`.
   - `java_hash(s: str) -> int` (signed 32-bit, over UTF-16 code units).
-  - `encode_folder_name(path: str) -> str`.
+  - `encode_folder_name(path: str) -> str`. JS semantics: every UTF-16 code unit outside `[A-Za-z0-9]` becomes
+    `-`, so a character above U+FFFF becomes `--`. Over 200 units, it is the first 200, then `-`, then
+    `base36(abs(java_hash(path)))`.
+  - `canonical_path(path: Path) -> Path`: absolute and resolved, with every existing component in its on-disk
+    casing (via `os.path.realpath`/`GetFinalPathNameByHandleW`, with the `\\?\` prefix stripped). Import uses it
+    for the destination string in `cwd`, folder names and the resume command.
   - `lp(path) -> str`: an absolute path with the `\\?\` prefix (UNC becomes `\\?\UNC\`). Idempotent.
   - `is_home_or_drive_root(path: Path, home: Path) -> bool` (case-insensitive, normalised).
   - `tests/conftest.py` fixture `machine(name)` → `Env` rooted in `tmp_path/<name>/` with
@@ -119,11 +124,18 @@ plan.md, .claude-project              session continuity (Task 1)
     `encode_folder_name(r"C:\Users\mhollier\OneDrive - Bastionpoint Technology LLC\Documents") ==
     "C--Users-mhollier-OneDrive---Bastionpoint-Technology-LLC-Documents"`.
   - `test_java_hash_vectors`: `java_hash("") == 0`, `java_hash("a") == 97`, `java_hash("hello") == 99162322`,
-    and `java_hash("😀") == java_hash("\ud83d\ude00")` computed over two UTF-16 units (`== 1772897`).
+    and `java_hash("😀") == 1772899` (two UTF-16 units: `55357*31 + 56832`).
+  - `test_encode_astral_is_two_dashes`: `encode_folder_name("C:\\😀x") == "C----x"`. JS replaces each UTF-16
+    code unit, so an emoji becomes two dashes.
   - `test_encode_long`: for `p = "C:\\" + "x" * 250`, the result is `encode(p)[:200] + "-" +
     base36(abs(java_hash(p)))` and its length is 201 plus the hash length. Use a local base36 helper in the test.
+  - `test_encode_matches_real_cli` (verified 2026-12-10 against a folder Claude Code created):
+    `encode_folder_name(r"C:\Users\mhollier\AppData\Local\Temp\st-long" + "\\😀-" + "padding_" * 20)` ends with
+    `"-padding--bn80uh"` and is 207 characters long.
   - `test_lp_idempotent` and `test_lp_unc`.
   - `test_home_or_drive_root`: `C:\` → True; `home` and its differently cased spelling → True; `home\sub` → False.
+  - `test_canonical_path_casing`: a folder created as `tmp/MixedCase` and passed as `tmp/mixedcase` comes back as
+    `MixedCase`.
 - [ ] **Step 2:** Run `py -3.14 -m pytest tests/test_env.py -q`. Expected: FAIL (module missing).
 - [ ] **Step 3:** Implement `env.py` per Interfaces. Write `plan.md` (current task, next task, decisions) and
   `.claude-project` (`repo`, `lastCommit`, `lastSynced`). The repo is `mhollier117/claude-session-transfer`.
@@ -201,7 +213,13 @@ All carry `cwd = str(launch)` and `sessionId`.
     "redacted_thinking", "image", "document"})`.
   - `class KeyCollisionError(ValueError)`.
   - `transform_value(value, pm: PathMap)`. Recursively rebuilds dicts and lists and maps `str` values and dict
-    keys. It skips any dict whose `type` is in `SKIP_BLOCK_TYPES` and any value under the key `"signature"`.
+    keys. It skips any dict whose `type` is a `str` in `SKIP_BLOCK_TYPES`, and any value under the key
+    `"signature"`. Real transcripts hold dicts whose `type` is itself a dict (JSON schemas), so check it with
+    `isinstance`.
+  - `PathMap.needles() -> list[bytes]` (added to Task 2's class): the lower-cased last component of every old
+    prefix, as UTF-8 bytes. `rewrite_jsonl` skips parsing a line when its lower-cased bytes contain none of them
+    and `new_sid`/`drop_types` can't apply. Dropped records are found by a `"type":"` byte check before
+    parsing. This prefilter is what keeps a 1.7 GB transcript fast.
   - `transform_record(obj: dict, pm: PathMap, new_sid: str | None) -> dict`. If `new_sid` is set and `obj` has a
     top-level `"sessionId"`, it is replaced; then `transform_value` runs.
   - `dumps_compact(obj) -> bytes`. Uses `json.dumps(obj, ensure_ascii=False, separators=(",", ":"))`, encoded
@@ -220,7 +238,9 @@ All carry `cwd = str(launch)` and `sessionId`.
     - the `uuid`/`parentUuid` multisets are equal;
     - every thinking block and `signature` equals the source's;
     - each output line equals `transform_record(source line)`;
-    - no `cwd` still starts with any `old` in `pm.pairs`.
+    - every `cwd` equals `pm.map_text(source cwd)`. It compares against the expected mapping and does not test
+      that the old prefix is absent: a new folder can legitimately sit under an old one, e.g. `C:\claude-code`
+      → `C:\claude-code\x`.
   - `rewrite_text_file(src: Path, dst: Path, pm: PathMap) -> bool`. If the file decodes as strict UTF-8, it
     writes `pm.map_text(text)` (keeping a BOM if present) and returns True. Otherwise it copies the bytes and
     returns False.
@@ -230,6 +250,10 @@ All carry `cwd = str(launch)` and `sessionId`.
   - `test_tool_use_and_result_mapped`.
   - `test_trackedFileBackups_key_mapped` (and `realParentDir`).
   - `test_key_collision`: a dict holding both `old\a` and `new\a` as keys raises `KeyCollisionError`.
+  - `test_non_string_type_key`: `{"type": {"type": "string"}, "path": old}` is walked without error, and `path`
+    is mapped.
+  - `test_prefilter_skips_unrelated_lines`: a line without any needle isn't parsed (patch `json.loads` to
+    count calls) and is still byte-identical.
   - `test_new_sid_top_level_only`: a nested `"sessionId"` inside `message` content is untouched.
   - `test_dropped_types`: none of the `DROP_TYPES` records remain; `stats.dropped == 3` for the default session.
   - `test_unchanged_lines_byte_identical`: `custom-title` lines are byte-identical.
@@ -253,13 +277,25 @@ All carry `cwd = str(launch)` and `sessionId`.
   - `find_sessions(claude_dir: Path, sid: str) -> list[SessionLocation]`: every `projects/*/<sid>.jsonl`.
   - `iter_records(path: Path) -> Iterator[tuple[int, bytes, dict | None]]`: line number, raw bytes, parsed
     object or None.
-  - `launch_cwd(path: Path) -> str | None`: the `cwd` of the first record that has one.
+  - `launch_cwd(path: Path, folder_name: str) -> tuple[str | None, bool]`. Returns the first `cwd` whose
+    `encode_folder_name` equals `folder_name`, and True. If none does, it returns the first `cwd` and False; the
+    exporter then adds warning `"launch-folder-guessed"` and does not stop. Verified 2026-12-10: 2 of 594 real
+    transcripts start with a `cwd` from another folder (for example, one copied from another user's machine). In
+    both, a later `cwd` matches.
   - `is_real_user_prompt(obj: dict) -> bool`. True when `type == "user"` and `isMeta`, `isCompactSummary` and
     `isVisibleInTranscriptOnly` are not true. `message.content` must be a non-empty `str`, or a list with at
     least one `text` block and no `tool_result` block.
-  - `@dataclass class CutPoint: keep_lines: int; cut_after_uuid: str | None; export_prompt_uuid: str | None`.
+  - `@dataclass class CutPoint: keep_lines: int; cut_after_uuid: str | None; export_prompt_uuid: str | None;
+    export_prompt_id: str | None`.
   - `find_cut(path: Path, mode: str) -> CutPoint`.
-    - `mode="last-prompt"`: `keep_lines` is the line index of the last real user prompt.
+    - `mode="last-prompt"` works by **turn**, using `promptId`. Verified 2026-12-10 on this session's transcript:
+      - Every `user` record in a turn carries the `promptId` of the prompt that started it. That includes tool
+        results, injected skill bodies and `isMeta` reminders.
+      - Mid-turn interjections arrive as `queue-operation`/attachment records, not as new `promptId`s.
+      - A background task notification starts a new turn with its own `promptId`.
+    - The export turn is the last `promptId` seen on a `user` record. `keep_lines` is the line index of the first
+      record with that `promptId`, and `export_prompt_uuid` is that record's `uuid`.
+    - Fallback, for older transcripts without `promptId`: the last `is_real_user_prompt` record.
     - `mode="end"`: all complete lines.
     - `cut_after_uuid` is the last kept record with a `uuid`.
     - Raises `ValueError("nothing to export")` when `keep_lines == 0`.
@@ -267,8 +303,10 @@ All carry `cwd = str(launch)` and `sessionId`.
     dropped tail it re-appends the last `custom-title`, `ai-title`, `agent-name` and `tag` records. It drops kept
     `last-prompt`/`summary` records whose `leafUuid` is not a kept uuid. It returns the number of lines written.
   - `message_uuids(path: Path) -> set[str]`: every `uuid` value.
-  - `export_tail_uuids(path: Path, export_prompt_uuid: str) -> set[str]`: the uuids from the record with that
-    uuid up to, but not including, the next real user prompt. Empty if the prompt is not found.
+  - `export_tail_uuids(path: Path, export_prompt_uuid: str, export_prompt_id: str | None) -> set[str]`: the uuids
+    from the record with `export_prompt_uuid` up to, but not including, the first later `user` record whose
+    `promptId` differs from `export_prompt_id`. Without `promptId`, it stops at the next real user prompt. Empty
+    if the record is not found.
   - `session_title(path: Path, session_dir: Path) -> str | None`: the last `custom-title`, else the last
     `ai-title`, else `session_dir/custom-title.json`.
   - `mcp_servers_used(path: Path) -> list[str]`: sorted names `X` from `tool_use` names `mcp__X__...`.
@@ -284,16 +322,21 @@ All carry `cwd = str(launch)` and `sessionId`.
     `last_activity` (the last `timestamp`) and `size`, newest first.
 
 - [ ] **Step 1: Failing tests:**
-  - `test_cut_before_last_prompt`. A transcript has prompt P1, an assistant reply, then prompt P2 followed by an
-    assistant `tool_use` with no result. `find_cut(..., "last-prompt")` keeps the P1 turn, and
-    `export_prompt_uuid == P2.uuid`.
-  - `test_cut_ignores_tool_results_and_meta`.
+  - `test_cut_before_last_prompt`. A transcript has prompt P1 (`promptId` A), an assistant reply, then prompt P2
+    (`promptId` B) followed by an assistant `tool_use` with no result. `find_cut(..., "last-prompt")` keeps the P1
+    turn, and `export_prompt_uuid == P2.uuid`.
+  - `test_cut_turn_with_skill_body_and_tool_results`: the turn B also holds an `isMeta` skill body, tool results
+    and a `queue-operation` interjection, all with `promptId` B. The cut is still at P2.
+  - `test_cut_fallback_without_promptId`.
+  - `test_cut_real_transcript` (marker `realdata`): on a copy of
+    `projects\C--claude-code-cc-claude-improvements-importexport\0ec0c3b5-cc1f-4c77-8e23-7255942848ce.jsonl`, the
+    cut is the first record of the transcript's last `promptId`, and that record is a `user` record.
   - `test_cut_nothing`: a transcript with only P1 under `last-prompt` raises `ValueError`.
   - `test_write_cut_copy_keeps_title`: a `custom-title` written after the cut is re-appended.
   - `test_write_cut_copy_drops_dangling_last_prompt`.
   - `test_cut_half_written_line` (Review Focus 4): a trailing partial line is excluded under `"end"`.
   - `test_export_tail`: the tail includes the export turn's assistant, `tool_result` and attachment uuids, and
-    stops at the next real prompt.
+    stops at the first `user` record with a different `promptId`.
   - `test_candidates`:
     - a `Write` to `C:\tmp\out.txt` outside the root gives `written=True`;
     - a `Read` inside the root is excluded;
@@ -469,8 +512,14 @@ All carry `cwd = str(launch)` and `sessionId`.
     - `memory_actions: list[dict]`;
     - `warnings: list[str]`.
   - `build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "auto", label: str | None = None)
-    -> ImportPlan`. It validates, extracts to `env.staging_root/<id>`, and computes everything; it writes nothing
-    else.
+    -> ImportPlan`. It validates the zip and computes everything **without extracting**:
+    - project-file actions compare manifest sha256 values with hashes of the destination files;
+    - incoming message uuids are read by streaming the transcript entry straight from the zip;
+    - repo identity comes from the manifest's `git` data.
+
+    It writes nothing. `staging` is only the path `run_import` will use.
+  - `ImportPlan.hooks: list[str]`: the hook files (`<repo rel>/.git/hooks/*`, not ending in `.sample`) that a
+    restored `.git` will bring. They are shown in the plan so the user knows they'll run for git commands later.
     - The export tail comes from export notes in `env.claude_dir/session-transfer/exports/` with a matching `sid`,
       using the newest note.
     - `new_sid` is set when the mode resolves to `copy`.
@@ -489,7 +538,9 @@ All carry `cwd = str(launch)` and `sessionId`.
   - `test_plan_live_flag`.
   - `test_plan_pairs_order_and_relocations`.
   - `test_plan_memory_root_dest_inside_repo`.
-  - `test_plan_writes_nothing_outside_staging`: snapshot both machine trees before and after.
+  - `test_plan_writes_nothing`: snapshot both machine trees and the staging root before and after; they are
+    identical.
+  - `test_plan_lists_restored_hooks`.
 - [ ] **Steps 2–5:** FAIL → implement → PASS → commit `"Add import planning"`.
 
 ### Task 10: Import execution, log and verification
@@ -510,6 +561,12 @@ All carry `cwd = str(launch)` and `sessionId`.
   - Import log at `env.claude_dir/session-transfer/imports/<import_id>/log.json`:
     `{import_id, zip, dest, sid, new_sid, entries: [{op: "create"|"backup"|"git-refs"|"history-append",
     path, sha256?, backup?, repo?, prefix?}]}`. Backups go in `.../<import_id>/backups/<n>-<name>`.
+  - **Write-ahead log.** Each entry is appended to `log.json` (rewritten atomically) *before* its action runs. A
+    `create` entry is written with `sha256: null` first and its hash filled in after. `undo` treats a `create`
+    whose file is missing as already undone, and one with a null hash as created by this import (deleted only if
+    the file's hash equals the manifest's).
+  - The destination is `canonical_path(dest)` (Task 1), created first if missing. That exact string is used for
+    `cwd`, the folder name and the resume command.
   - Behaviour, in spec 6.4 "Install order":
     1. Refuse `replace` while `is_live` (raise before writing anything).
     2. Install project files, then git, then Claude side data, then memory. History lines are appended last.
@@ -543,6 +600,12 @@ All carry `cwd = str(launch)` and `sessionId`.
   - `test_memory_merge_index_and_incoming`.
   - `test_long_node_modules_path`: an entry path over 300 characters installs.
   - `test_verification_reports_ok`.
+  - `test_failure_midway_then_undo`: monkeypatch the project-file writer to raise after the third file. The
+    import raises `ImportFailed` with `import_id` in `details`. `undo_import` (Task 11) then leaves both machine
+    trees identical to their pre-import snapshot. Task 11 adds this test to `tests/test_undo.py` once `undo`
+    exists; Task 10 only asserts the raise and that the log lists exactly the files present.
+  - `test_dest_casing_canonical`: `dest` passed in lower case for an existing `MixedCase` folder gives `cwd` and
+    a folder name in `MixedCase`.
 - [ ] **Steps 2–5:** FAIL → implement → PASS → commit `"Add import execution"`.
 
 ### Task 11: apply-incoming and undo
@@ -614,6 +677,8 @@ All carry `cwd = str(launch)` and `sessionId`.
     - the preflight;
     - the conversation flow from spec 6.5, step by step, with the exact CLI calls and how to read their JSON;
     - "ask the export in its own message";
+    - **"Here" is the session's primary working directory** from its environment section, not `$PWD` of the
+      tool shell, which drifts after `Set-Location`. The import skill passes it to `plan`/`import` as `--dest`.
     - the session-critical files step: how Claude judges candidates against the conversation, adds files it
       knows matter, and shows the list with sizes for the user to confirm;
     - AskUserQuestion for every choice;
@@ -648,11 +713,15 @@ All carry `cwd = str(launch)` and `sessionId`.
   - **Import.** Runs `run_import` into `machine("b")` at `tmp/b/work/<name>`.
   - **Asserts:**
     - `verification.ok`;
-    - every installed transcript, outside skipped blocks, contains no occurrence of the old launch folder or the
-      old home in any of the four forms;
+    - every installed transcript string outside skipped blocks equals `PathMap(plan pairs).map_text(source
+      string)`. Absence of old prefixes isn't checked: B's `tmp_path` sits under A's real home, so a new path can
+      legitimately start with an old prefix;
+    - for B's paths outside `tmp`, an independent re-scan with a fresh regex finds no remaining old launch
+      folder or old home (any form) that isn't inside a skipped block, apart from strings under the new paths;
     - thinking/signature counts are equal to the source's.
 - `test_large.py` (marker `slow`, `ST_SLOW=1`): a synthetic 2 GB transcript is rewritten with peak RSS under
-  300 MB, measured with `ctypes GetProcessMemoryInfo`.
+  300 MB, measured with `ctypes GetProcessMemoryInfo`. The synthetic transcript is 90% lines without any needle.
+  The rewrite must finish in under 120 seconds on this machine.
 - [ ] **Step 1:** Write both tests. **Step 2:** Run `ST_REAL_SESSIONS=1 pytest -m realdata -q` and
   `ST_SLOW=1 pytest -m slow -q`. Expected: PASS. Fix the engine for any failure (with a unit test reproducing it
   in the owning module's test file). **Step 3:** Commit `"Add real-data and large-transcript tests"`.
@@ -696,8 +765,9 @@ Steps the script performs, each asserting and printing PASS/FAIL. All folders li
 - [ ] **Step 2:** Dispatch a Fable agent (`Agent` with `model: "fable"`). It reviews the spec, plan, code and
   tests for correctness, data-safety and Windows edge cases, and returns ranked findings. Subagents never push.
 - [ ] **Step 3:** Fix every confirmed finding with a test first. Re-run everything.
-- [ ] **Step 4:** Create the private repo `mhollier117/claude-session-transfer`. Set the workflow token to
-  read-only and turn off "Actions may approve pull requests". Push, then update `.claude-project` and `plan.md`.
+- [ ] **Step 4:** Push to `mhollier117/claude-session-transfer` (created 2026-12-10, private, workflow token
+  read-only). Update `.claude-project` and `plan.md`. Push at each milestone before this one too: after Tasks 7,
+  10, 13 and 15.
 - [ ] **Step 5:** Install the plugin locally from the folder (`/plugin marketplace add <repo folder>`). Run
   `/session-transfer:session-export` on a throwaway session and `/session-transfer:session-import` into a temp
   folder.
