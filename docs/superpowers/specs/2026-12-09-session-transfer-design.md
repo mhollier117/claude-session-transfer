@@ -168,7 +168,8 @@ The engine runs with `python -I` (isolated) from the plugin folder. It never run
 **Python preflight (in both skills).**
 
 - Try `py -3 --version`, then `python --version`.
-- Ignore the Microsoft Store stub (`...\WindowsApps\python.exe`, exit code 9009). Require 3.10 or newer.
+- Ignore the Microsoft Store stub (`...\WindowsApps\python.exe`, exit code 9009). Require 3.12 or newer (the
+  engine uses `os.path.isjunction` and `datetime.UTC`; tests run on 3.12 and 3.14).
 - If missing, ask, then run `winget install -e --id Python.Python.3.13`.
 
 ### 6.2 Engine commands
@@ -221,8 +222,8 @@ JSON `error`. `--claude-dir` and `--home` overrides exist for tests. Defaults: `
   in the zip as file changes, but its conversation isn't.
 - The manifest records `cut_after_uuid` (the last record kept).
 - The exporter's machine keeps an **export note** at `<claude>\session-transfer\exports\<sid>-<time>.json`. It
-  holds `cut_after_uuid`, the export time, and the uuids the exporter's copy holds beyond the cut. Import uses it
-  in the round trip (6.4).
+  holds `cut_after_uuid`, `export_prompt_uuid` (the prompt that asked for the export) and the export time. Import
+  uses it in the round trip (6.4).
 - When exporting a session other than the current one, the cut is at the last complete line.
 
 **Step 3: collect Claude data** (fact 3.11): transcript, session folder, memory folder, `file-history/<sid>`,
@@ -400,8 +401,9 @@ Claude Code writes fresh ones on resume (facts 3.4 to 3.6).
 | `diverged` | Neither contains the other | `copy`: install under a new session ID |
 
 *[call]* **Export tail (the round trip).** When the importer's machine has an export note for this session, the
-uuids recorded in it beyond the cut are left out of the comparison. Those are the export turn and anything
-written while it ran.
+export turn is left out of the comparison. The note gives `cut_after_uuid` and `export_prompt_uuid`. The export
+turn is the existing copy's records from the export prompt up to, but not including, the next real user prompt.
+They're found in the existing transcript at import time, because records keep arriving after the note is written.
 
 - So when A exported, B continued, and A imports B's zip, the status is `incoming_extends`, and A's copy is
   replaced (with a backup).
