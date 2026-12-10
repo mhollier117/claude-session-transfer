@@ -28,10 +28,17 @@ installs in a fixed order with backups, a log and verification.
 - Tests never write under the real `%USERPROFILE%\.claude`, except the opt-in e2e task (Task 15), which cleans up.
 - Every git call goes through `gitops.git()`, which adds `-c core.hooksPath=NUL`.
 - Run extracted content never; Python is always invoked with `-I`.
-- Unchanged transcript lines are written byte for byte. Thinking, `redacted_thinking`, `image` and `document`
-  blocks and every `signature` value are never altered.
+- Unchanged transcript lines are written byte for byte. These are never altered:
+  - blocks of type `thinking`, `redacted_thinking`, `image`, `document`, `server_tool_use`, `mcp_tool_use`,
+    `mcp_tool_result`, `advisor_tool_result`, or any type ending in `_tool_result` other than plain `tool_result`;
+  - any dict holding an `encrypted_content` key;
+  - every `signature` value.
+
+  This list comes from a scan of all 4,702 real transcripts on 2026-12-10. `advisor_tool_result` carries an
+  `encrypted_content` the API verifies.
 - Dropped record types on import (spec 6.4): `api-request`, `api-request-shape`, `api-request-blob`,
-  `session-owner`, `bridge-session`, `dev-mods`.
+  `session-owner`, `bridge-session`, `dev-mods`, `history-suppression`. The last is a Remote Control flag tied to
+  the exporter's account (`cause: restored_owner_mismatch`); it suppresses the remote history view.
 - Zip: zip64 always, DEFLATE level 6, STORED for `.zip .gz .7z .png .jpg .jpeg .gif .webp .mp4 .pdf .docx .xlsx
   .pptx .whl .jar`; UTF-8 names with `/`; `manifest.json` is the last entry.
 - Manifest: `format: "claude-session-transfer"`, `format_version: 1`.
@@ -209,11 +216,14 @@ All carry `cwd = str(launch)` and `sessionId`.
 **Interfaces:**
 - Consumes: `PathMap`.
 - Produces:
-  - `DROP_TYPES: frozenset[str]` (Global Constraints) and `SKIP_BLOCK_TYPES = frozenset({"thinking",
-    "redacted_thinking", "image", "document"})`.
+  - `DROP_TYPES: frozenset[str]` and `SKIP_BLOCK_TYPES` (both exactly as in Global Constraints).
+  - `is_skipped_block(d: dict) -> bool` returns True when any of these holds:
+    - `d["type"]` is a `str` in `SKIP_BLOCK_TYPES`;
+    - `d["type"]` is a `str` ending in `_tool_result` and is not `tool_result`;
+    - `"encrypted_content"` is in `d`.
   - `class KeyCollisionError(ValueError)`.
   - `transform_value(value, pm: PathMap)`. Recursively rebuilds dicts and lists and maps `str` values and dict
-    keys. It skips any dict whose `type` is a `str` in `SKIP_BLOCK_TYPES`, and any value under the key
+    keys. It leaves untouched any dict for which `is_skipped_block` is true, and any value under the key
     `"signature"`. Real transcripts hold dicts whose `type` is itself a dict (JSON schemas), so check it with
     `isinstance`.
   - `PathMap.needles() -> list[bytes]` (added to Task 2's class): the lower-cased last component of every old
@@ -247,6 +257,11 @@ All carry `cwd = str(launch)` and `sessionId`.
 
 - [ ] **Step 1: Failing tests:**
   - `test_thinking_untouched`: thinking text that contains the old root is unchanged; `signature` is unchanged.
+  - `test_server_blocks_untouched`: these blocks containing the old root are unchanged:
+    - `advisor_tool_result` with `encrypted_content`;
+    - `server_tool_use`;
+    - `web_search_tool_result`;
+    - `mcp_tool_result`.
   - `test_tool_use_and_result_mapped`.
   - `test_trackedFileBackups_key_mapped` (and `realParentDir`).
   - `test_key_collision`: a dict holding both `old\a` and `new\a` as keys raises `KeyCollisionError`.
@@ -255,7 +270,8 @@ All carry `cwd = str(launch)` and `sessionId`.
   - `test_prefilter_skips_unrelated_lines`: a line without any needle isn't parsed (patch `json.loads` to
     count calls) and is still byte-identical.
   - `test_new_sid_top_level_only`: a nested `"sessionId"` inside `message` content is untouched.
-  - `test_dropped_types`: none of the `DROP_TYPES` records remain; `stats.dropped == 3` for the default session.
+  - `test_dropped_types`: none of the `DROP_TYPES` records remain; `stats.dropped == 3` for the default session
+    (`session-owner`, `bridge-session`, `api-request-shape`).
   - `test_unchanged_lines_byte_identical`: `custom-title` lines are byte-identical.
   - `test_invalid_line_copied`: a line `{"broken` survives; `stats.invalid == 1`.
   - `test_truncated_final_line` (Review Focus 4): a final line without a newline is copied, not raised.

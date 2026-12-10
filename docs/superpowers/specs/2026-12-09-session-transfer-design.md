@@ -359,7 +359,10 @@ Matching ignores case. A match must sit on a path boundary:
 
 **What is rewritten.** The JSON walk visits every string value and every object key, except:
 
-- content blocks whose `type` is `thinking`, `redacted_thinking`, `image` or `document`, which are skipped whole;
+- content blocks whose `type` is `thinking`, `redacted_thinking`, `image`, `document`, `server_tool_use`,
+  `mcp_tool_use`, `mcp_tool_result`, `advisor_tool_result`, or any `*_tool_result` other than `tool_result`.
+  These are skipped whole. The list comes from a scan of all 4,702 real transcripts;
+- any dict holding `encrypted_content`, which the API verifies;
 - any key named `signature`.
 
 Two keys mapping to the same new key in one object is an error. That applies to:
@@ -377,7 +380,8 @@ exporting machine or account:
 
 - `api-request`, `api-request-shape`, `api-request-blob`;
 - `session-owner`, `bridge-session`;
-- `dev-mods` (it names a local mods folder).
+- `dev-mods` (it names a local mods folder);
+- `history-suppression` (a Remote Control flag tied to the exporter's account).
 
 Claude Code writes fresh ones on resume (facts 3.4 to 3.6).
 
