@@ -1,12 +1,17 @@
 # Session Transfer: design
 
-Date: 2026-12-09. Status: draft for approval.
+Date: 2026-12-09, revised 2026-12-10. Status: for approval.
 
 ## 1. Intent
 
 Hand a Claude Code session to a coworker, and get it back later, by passing one zip file on a USB stick.
 The coworker resumes the conversation on their own Windows machine with everything the session needs:
-the conversation, its side files, the project's memory, and the project folder itself.
+
+- the conversation and its side files;
+- the project's memory;
+- the project folder;
+- any files outside that folder the session depends on.
+
 The tool is for internal use at Bastionpoint, so nothing is redacted.
 
 Two commands, run inside Claude Code:
@@ -19,10 +24,13 @@ Two commands, run inside Claude Code:
 
 Goals
 
-- One zip holds the session and the whole project folder, including secrets, `.git` and `node_modules`.
+- One zip holds the session, the project folder, and the session-critical files from outside it. Secrets, `.git`
+  and `node_modules` are included.
 - After import, `claude --resume <id>` in the destination folder loads the full conversation and continues it.
-- Every path in the session that pointed at the old project folder or the old user's home now points at the new ones.
-- A round trip works: A exports, B imports and continues, B exports, A imports the longer version.
+- Every path in the session that pointed at the old project folder, a relocated outside file, or the old user's
+  home now points at the new location.
+- A round trip works: A exports, B imports and continues, B exports, A imports the longer version, which replaces
+  A's copy.
 - Import never overwrites anything silently. Everything it replaces is backed up, and every import is logged and can
   be undone.
 - Correctness is proven by tests on copies of real sessions and by real `claude --resume` runs.
@@ -43,6 +51,7 @@ Anti-goals (would make it a failure even if it "works")
 - Overwriting a coworker's project files, memory or session without a backup.
 - Corrupting a git repository by overlaying one `.git` onto another.
 - Writing to `~/.claude.json`. Claude Code rewrites it constantly, so this would race.
+- Zipping the user's home folder or a drive root (credentials, all of `.claude`, AppData).
 
 ## 3. Constraints and verified facts
 
@@ -52,30 +61,35 @@ Verified on this machine (Claude Code 2.1.332) during design:
    outside `[A-Za-z0-9]` replaced by `-`. When that is longer than 200 characters, it becomes the first 200
    characters, then `-`, then `Math.abs(h).toString(36)`, where `h` is the Java-style 32-bit string hash of the
    original path (`h = (h<<5) - h + charCode | 0` over UTF-16 code units). This is read from the binary.
-2. **Transcript records** are one JSON object per line. They carry `sessionId` and `cwd` (absolute path), plus
+2. **Memory follows the git repo root, not the launch folder.**
+   - A session started in `importexport\docs\superpowers` uses `projects\C--...-importexport\memory\`.
+   - Outside a repo it is `projects\<encoded launch folder>\memory\`.
+   - Transcripts always live in the launch folder's `projects\<name>\`.
+3. **Transcript records** are one JSON object per line. They carry `sessionId` and `cwd` (absolute path), plus
    `uuid`/`parentUuid` chains. Assistant content can include `thinking`/`redacted_thinking` blocks with a
    `signature`.
-3. **Resuming as another user works.** A copy of a real session was resumed with `claude -p --resume`. The copy
+4. **Resuming as another user works.** A copy of a real session was resumed with `claude -p --resume`. The copy
    had a new session ID, `cwd` rewritten to a new folder, a different account ID in `session-owner` and
    `bridge-session` removed. It loaded the full history, and the environment section showed the new folder.
-4. **Recorded system prompt.** Since `--system-prompt-snapshot on` became the default, `api-request-shape`
+5. **Recorded system prompt.** Since `--system-prompt-snapshot on` became the default, `api-request-shape`
    records store Claude Code's built-in prompt and tool list. They do not store CLAUDE.md, the email or the
    working directory. Resume reuses them. Removing all `api-request`, `api-request-shape` and `api-request-blob`
    records still resumes, and Claude Code records fresh ones for the new user.
-5. **`session-owner`.** Claude Code handles sessions restored with no owner by assigning the current account.
+6. **`session-owner`.** Claude Code handles sessions restored with no owner by assigning the current account.
    It writes a new `session-owner` on resume or fork.
-6. **Forking keeps message IDs.** `--fork-session` copies every message `uuid` unchanged and changes only
-   `sessionId`. So a copy that has only a new session ID is a state Claude Code itself produces.
-7. **`/rewind` backups.** `file-history/<sid>/<name>@v<n>` holds file contents. The backup name is
+7. **Forking keeps message IDs.** `--fork-session` copies every message `uuid` unchanged and changes only
+   `sessionId`. So an imported copy that has only a new session ID is a state Claude Code itself produces.
+   The tool never calls `--fork-session`.
+8. **`/rewind` backups.** `file-history/<sid>/<name>@v<n>` holds file contents. The backup name is
    `sha256(absolute path)[:16]`. `/rewind` reads `backupFileName` from the `file-history-snapshot` and
    `file-history-delta` records, looked up by tracked path. So moving needs the path keys (`trackedFileBackups`
    keys, `trackingPath`, `realParentDir`) rewritten. Backup files are not renamed.
-8. **The current session ID** is in the environment of tool shells as `CLAUDE_CODE_SESSION_ID`.
-9. **Live sessions** are registered in `~/.claude/sessions/<pid>.json` (`pid`, `sessionId`, `cwd`).
-10. **Per-session data locations**:
+9. **The current session ID** is in the environment of tool shells as `CLAUDE_CODE_SESSION_ID`.
+10. **Live sessions** are registered in `~/.claude/sessions/<pid>.json` (`pid`, `sessionId`, `cwd`, `procStart`).
+11. **Per-session data locations**:
     - `projects/<name>/<sid>.jsonl`, the transcript.
     - `projects/<name>/<sid>/`: `subagents/*.jsonl` + `*.meta.json`, `tool-results/*.txt`, `custom-title.json`.
-    - `projects/<name>/memory/`, the project memory, shared by all sessions in that folder.
+    - `projects/<memory name>/memory/`, the project memory (fact 2).
     - `file-history/<sid>/`.
     - `todos/<sid>-agent-*.json`.
     - `tasks/<sid>/`.
@@ -83,9 +97,9 @@ Verified on this machine (Claude Code 2.1.332) during design:
     - `history.jsonl` lines whose `sessionId` is the session (prompt history; `project` field holds the path).
     - `paste-cache/` entries those lines reference.
     - Machine-local, never moved: `session-env/`, `shell-snapshots/`, `sessions/`, `.credentials.json`.
-11. Transcripts can exceed 1.5 GB. Everything streams.
-12. Git for Windows is present wherever Claude Code runs on Windows, since Claude Code requires it.
-13. The removal guard on this machine blocks deleting top-level `C:\` folders. Tests use temp folders below the
+12. Transcripts can exceed 1.5 GB. Everything streams.
+13. Git for Windows is present wherever Claude Code runs on Windows, since Claude Code requires it.
+14. The removal guard on this machine blocks deleting top-level `C:\` folders. Tests use temp folders below the
     user profile.
 
 ## 4. Approaches considered
@@ -100,7 +114,10 @@ Verified on this machine (Claude Code 2.1.332) during design:
 
 ## 5. Decisions made with the user
 
-- Whole project folder goes in the zip, secrets included.
+- **Project folder by default.** The zip holds the folder the session was started in, secrets included.
+- **Session-critical files from outside it.** The exporting session is asked which outside files it depends on.
+  Those are copied into the zipped project folder, and import rewrites the conversation's paths to their new
+  location.
 - `.git` included.
   - Destination has no repo: restore it exactly.
   - Destination has a clone of the same repo: bring branches in through git as `import-<label>/<branch>`,
@@ -114,6 +131,15 @@ Verified on this machine (Claude Code 2.1.332) during design:
 - Windows only. Python engine.
 - Distributed as a plugin in a private GitHub repo under the personal account (mhollier117). It can also be
   installed from a folder on the USB stick.
+
+Calls made by the designer (marked *[call]* where they appear below):
+
+- The export cut point, and the round-trip rule that depends on it (6.3 step 2, 6.4).
+- The home-folder / drive-root exception (6.3 step 1).
+- The handling of a session started inside a larger repo (6.3 step 1).
+- Nested repos and worktrees (6.4 Git).
+- Where outside files go in the zip (6.3 step 5).
+- Moving a session that already exists under another folder (6.4).
 
 ## 6. Design
 
@@ -154,49 +180,113 @@ JSON `error`. `--claude-dir` and `--home` overrides exist for tests. Defaults: `
 | Command | Purpose |
 |---|---|
 | `sessions --project <dir>` | List sessions for a folder: id, title, last activity, size. For picking a session other than the current one. |
-| `export --session <sid> --out <zip> [--no-node-modules] [--no-git] [--dry-run]` | Dry run: sizes and warnings. Otherwise writes the zip and verifies it. |
+| `export --session <sid> --out <zip> [--include-external <path>]... [--session-only] [--no-node-modules] [--no-git] [--dry-run]` | Dry run: sizes, warnings, outside-file candidates. Otherwise writes the zip and verifies it. |
 | `find` | List candidate zips: removable drives (root and one level down), Downloads, Desktop. Only zips with a valid manifest. |
 | `inspect --zip <zip>` | Validate the zip (safety rules below) and summarise it. |
 | `plan --zip <zip> --dest <dir>` | Dry run of an import: every action it would take, conflicts, session-ID status, git action. |
-| `import --zip <zip> --dest <dir> --session-mode <auto\|replace\|copy\|skip> [--label <name>]` | Perform the import. Writes a log and backups, then verifies. |
+| `import --zip <zip> --dest <dir> --session-mode <auto\|replace\|copy\|skip> [--move-existing] [--label <name>]` | Perform the import. Writes a log and backups, then verifies. |
 | `apply-incoming --import <id> [--files ...]` | Replace originals with the incoming copies written beside them, after backing the originals up. |
 | `undo --import <id>` | Reverse an import from its log. |
 
 ### 6.3 Export
 
-1. **Resolve the session.**
-   - Default: `CLAUDE_CODE_SESSION_ID`. The skill can pass another id from `sessions`.
-   - Find `projects/*/<sid>.jsonl`.
-   - The project root is the `cwd` of the first transcript record that has one. Check that its encoded name (rule
-     3.1) equals the folder name. If it doesn't, stop and report.
-2. **Snapshot the transcript.** It is still being appended when exporting the running session. Copy bytes up to
-   the last complete line (ending in `\n`) into a temp file, and export that copy.
-3. **Collect Claude data** (3.10): transcript, session folder, project memory, `file-history/<sid>`,
-   `todos/<sid>-*`, `tasks/<sid>`, plan files whose paths appear in the transcript, matching `history.jsonl`
-   lines, and the paste-cache entries they reference.
-4. **Collect the project folder.**
-   - Walk the project root without following junctions or symlinks; reparse points are listed as skipped.
-   - Exclude any folder containing `pyvenv.cfg`, the output zip itself, and the folders the options turn off.
-   - Unreadable or locked files are listed. Export stops if any exist, unless the skill re-runs with
-     `--skip-unreadable` after the user agrees.
-   - Use `\\?\` paths so `node_modules` paths past 260 characters work.
-5. **Write the zip.**
-   - Format: zip64, DEFLATE level 6. Already-compressed types (`.zip .gz .7z .png .jpg .jpeg .gif .webp .mp4
-     .pdf .docx .xlsx .pptx .whl .jar`) are STORED.
-   - Every file is streamed and hashed (sha256) as it's written.
-   - Entry names use `/` and are UTF-8 (the zip's UTF-8 flag is set).
-6. **Write the manifest** as the last entry (`manifest.json`):
-   - `format: "claude-session-transfer"`, `format_version: 1`, `tool_version`, `created_at`.
-   - `exporter`: Windows username, computer name, home, Claude dir.
-   - `source`: project root, encoded folder, session id, title, Claude Code version from the transcript.
-   - `options`.
-   - `files[]`: `path`, `size`, `sha256`, `mtime_ns`, `kind` (`claude` or `project`), and for `.git`, `git: true`.
-   - `excluded[]` with reasons, plus `external_paths` (paths outside the project root the session touched; info only).
-   - `mcp_servers_used` (from `mcp__<server>__` tool names) and `git` (HEAD branch, origin URL, root commit,
-     whether the tree had uncommitted changes).
-7. **Verify** by reopening the zip: every manifest entry is present with matching size and CRC.
-   - Report the zip path, its size and the 4 GB warning.
-   - Report what was excluded and the external paths.
+**Step 1: resolve the session and its folders.**
+
+- The session is `CLAUDE_CODE_SESSION_ID` by default. The skill can pass another ID from `sessions`.
+- Find `projects/*/<sid>.jsonl`.
+- The **launch folder** is the `cwd` of the first transcript record that has one. Check that its encoded name
+  (fact 3.1) equals the folder name. If it doesn't, stop and report.
+- **Project root = launch folder.**
+- **The memory root** is the git repo root containing the launch folder (`git rev-parse --show-toplevel`; for a
+  worktree, the main repo's root via `--git-common-dir`), else the launch folder. The memory folder is the first
+  of these that exists under `projects\`: the memory root's encoded name, then the launch folder's.
+- *[call]* **Home folder or a drive root as the launch folder.** The project folder isn't zipped, because it
+  would pull in `.claude`, credentials and AppData. The export becomes session-only plus the session-critical
+  outside files (step 4). The skill tells the user why.
+- *[call]* **Launch folder inside a larger repo** (a subfolder, or a worktree whose `.git` is a file).
+  - Only the launch folder is zipped, per the default. The enclosing repo's `.git` isn't.
+  - The manifest records the repo's origin URL, branch, HEAD commit and the launch folder's path inside it.
+  - If that repo has commits not on any remote, export warns that they won't come along unless pushed first.
+- Big folders, other than the home folder or a drive root, are zipped whole by default. The dry run shows their
+  size and the repos inside them, and the skill offers "session only" or leaving out `node_modules`.
+
+**Step 2: cut and snapshot the transcript** *[call]*.
+
+- The transcript is still being appended while the running session is exported. The engine cuts it **before the
+  message that asked for the export**: the last real user prompt, not a tool result or meta record.
+- Everything after that is left out, so the coworker resumes at the end of the previous turn instead of halfway
+  through the export.
+- The cut copy is written to a temp file, up to that record's line.
+- The skill tells the user to ask for the export in its own message. Work done earlier in that same message is
+  in the zip as file changes, but its conversation isn't.
+- The manifest records `cut_after_uuid` (the last record kept).
+- The exporter's machine keeps an **export note** at `<claude>\session-transfer\exports\<sid>-<time>.json`. It
+  holds `cut_after_uuid`, the export time, and the uuids the exporter's copy holds beyond the cut. Import uses it
+  in the round trip (6.4).
+- When exporting a session other than the current one, the cut is at the last complete line.
+
+**Step 3: collect Claude data** (fact 3.11): transcript, session folder, memory folder, `file-history/<sid>`,
+`todos/<sid>-*`, `tasks/<sid>`, plan files whose paths appear in the transcript, matching `history.jsonl` lines,
+and the paste-cache entries they reference.
+
+**Step 4: session-critical files from outside the project root.**
+
+- The dry run lists **candidates**: absolute paths outside the project root that the session used. They come
+  from:
+  - `file_path`, `path` and `notebook_path` inputs of the Read, Write, Edit, NotebookEdit, Glob and Grep tool
+    calls;
+  - the tracked paths in file-history records;
+  - absolute paths found in Bash and PowerShell commands.
+- Each candidate is shown with whether it still exists, its size, and whether the session wrote it.
+- Excluded from candidates: paths inside the Claude dir (already handled in step 3), and system locations
+  (`C:\Windows`, `C:\Program Files*`).
+- The export skill then asks the session itself to choose. Claude, running the skill, reviews the candidates
+  against its knowledge of the conversation, plus any files it knows matter that the list missed. It picks the
+  files and folders the conversation needs in order to continue: scripts it wrote, data it produced or depends
+  on, scratchpad work.
+- The skill shows the user that list with sizes and lets them add or remove items, then passes each one as
+  `--include-external`.
+- When exporting a session other than the current one, Claude has no context for it. The default picks are then
+  the candidates the session wrote that still exist.
+
+**Step 5: collect the project folder.**
+
+- Walk the project root without following junctions or symlinks; reparse points are listed as skipped.
+- Exclude any folder containing `pyvenv.cfg`, the output zip itself, and the folders the options turn off.
+- Unreadable or locked files are listed. Export stops if any exist, unless the skill re-runs with
+  `--skip-unreadable` after the user agrees.
+- Use `\\?\` paths so `node_modules` paths past 260 characters work.
+- *[call]* **Outside files go into the zipped project folder** under `session-files\`, keeping each item's last
+  folder name: `C:\...\scratchpad\spike\make_copy.py` becomes `session-files\scratchpad\spike\make_copy.py`
+  when the item was the `scratchpad` folder. Name clashes get `-2`, `-3`.
+- The manifest records each relocation as `{old_abs, new_rel}`, where `new_rel` is relative to the project root.
+- If the project already has a `session-files` folder, the name becomes `session-files-2`.
+
+**Step 6: write the zip.**
+
+- Format: zip64, DEFLATE level 6. Already-compressed types (`.zip .gz .7z .png .jpg .jpeg .gif .webp .mp4 .pdf
+  .docx .xlsx .pptx .whl .jar`) are STORED.
+- Every file is streamed and hashed (sha256) as it's written.
+- Entry names use `/` and are UTF-8 (the zip's UTF-8 flag is set).
+
+**Step 7: write the manifest** as the last entry (`manifest.json`):
+
+- `format: "claude-session-transfer"`, `format_version: 1`, `tool_version`, `created_at`.
+- `exporter`: Windows username, computer name, home, Claude dir.
+- `source`: launch folder, memory root, encoded folder names, session ID, title, Claude Code version from the
+  transcript, `cut_after_uuid`.
+- `options`.
+- `files[]`: `path`, `size`, `sha256`, `mtime_ns`, `kind` (`claude` or `project`).
+- `relocations[]` (step 5).
+- `excluded[]` with reasons.
+- `mcp_servers_used` (from `mcp__<server>__` tool names).
+- `git`: for the project root and each nested repo, its relative path, HEAD branch, origin URL, root commit and
+  whether its tree had uncommitted changes; plus the enclosing-repo info from step 1.
+
+**Step 8: verify** by reopening the zip: every manifest entry is present with matching size and CRC.
+
+- Report the zip path, its size and the 4 GB warning.
+- Report what was excluded and the outside files included.
 
 Zip layout:
 
@@ -211,7 +301,8 @@ claude/tasks/<sid>/...
 claude/plans/<file>.md
 claude/history.jsonl                only this session's lines
 claude/paste-cache/<file>
-project/...                         relative to the project root, .git included
+project/...                         the launch folder, .git included
+project/session-files/...           session-critical files from outside it
 ```
 
 ### 6.4 Import
@@ -231,21 +322,27 @@ project/...                         relative to the project root, .git included
 
 - "Here" is the cwd of the Claude session running the import skill (the skill passes it explicitly).
 - "Elsewhere" is a path the user gives; it is created if missing.
-- New root = destination.
+- New launch folder = destination.
+- New memory root = the git repo root containing the destination, once git handling is done; else the
+  destination.
 - New home = `%USERPROFILE%`, and the new Claude dir as resolved above.
 
 **Path map.** An ordered list of prefix pairs. Longest old prefix wins, applied in one pass so nothing is mapped
 twice:
 
-1. `<old claude>\projects\<old name>\<old sid>` → `<new claude>\projects\<new name>\<new sid>` (only when the
-   session ID changes)
-2. `<old claude>\projects\<old name>` → `<new claude>\projects\<new name>`
-3. `<old claude>` → `<new claude>`
-4. `<old project root>` → `<new project root>`
-5. `<old home>` → `<new home>`
+1. Each relocation: `<old_abs>` → `<destination>\<new_rel>`.
+2. `<old claude>\projects\<old name>\<old sid>` → `<new claude>\projects\<new name>\<new sid>` (only when the
+   session ID changes).
+3. `<old claude>\projects\<old name>` → `<new claude>\projects\<new name>`.
+4. `<old claude>\projects\<old memory name>` → `<new claude>\projects\<new memory name>`.
+5. `<old claude>` → `<new claude>`.
+6. `<old launch folder>` → `<destination>`.
+7. `<old home>` → `<new home>`.
 
-Pairs whose old and new are equal are dropped. Each Windows prefix is matched in four forms, and the replacement
-keeps the form it found:
+Pairs whose old and new are equal are dropped. If two pairs have the same old prefix with different targets, the
+earlier one in this list wins. This happens, for example, when the launch folder was the home folder.
+
+Each Windows prefix is matched in four forms, and the replacement keeps the form it found:
 
 - backslash (`C:\a\b`)
 - doubled backslash, found inside JSON text held in a string (`C:\\a\\b`)
@@ -264,14 +361,15 @@ Matching ignores case. A match must sit on a path boundary:
 - content blocks whose `type` is `thinking`, `redacted_thinking`, `image` or `document`, which are skipped whole;
 - any key named `signature`.
 
-That applies to:
+Two keys mapping to the same new key in one object is an error. That applies to:
 
 - the transcript and subagent transcripts;
 - `history.jsonl` lines, `todos`, `tasks` and `*.meta.json` files;
 - text in memory `.md` files, plan files and `tool-results/*.txt` (UTF-8 text files only; other files are
   copied as they are).
 
-Never rewritten: `file-history` backups (they are file contents `/rewind` restores) and project files.
+Never rewritten: `file-history` backups (they are file contents `/rewind` restores), project files, and the
+relocated outside files.
 
 **Dropped records.** On import these record types are dropped from every transcript, because they belong to the
 exporting machine or account:
@@ -280,7 +378,7 @@ exporting machine or account:
 - `session-owner`, `bridge-session`;
 - `dev-mods` (it names a local mods folder).
 
-Claude Code writes fresh ones on resume (facts 3.3 to 3.5).
+Claude Code writes fresh ones on resume (facts 3.4 to 3.6).
 
 **Transcript writing.**
 
@@ -290,23 +388,42 @@ Claude Code writes fresh ones on resume (facts 3.3 to 3.5).
   `ensure_ascii=True` for a line holding lone surrogates).
 - A line that isn't valid JSON is copied unchanged and counted in the report.
 
-**Session-ID status** (from `plan`). Look for `<sid>.jsonl` anywhere under the importer's `projects/`, and
-compare message `uuid` sets:
+**Session-ID status** (from `plan`). Look for `<sid>.jsonl` anywhere under the importer's `projects/`. Compare the
+`uuid` sets of the `user`, `assistant`, `system` and `attachment` records:
 
 | Status | Meaning | Default (`auto`) |
 |---|---|---|
 | `new` | Not present | Install with the same ID |
 | `identical` | Same uuids | Skip the session; still offer project files |
-| `incoming_extends` | Existing ⊂ incoming (the round-trip case) | Replace: back up the existing transcript and its side data, install the incoming one |
+| `incoming_extends` | Existing ⊂ incoming, ignoring the existing copy's export tail (below) | Replace: back up the existing transcript and its side data, install the incoming one |
 | `existing_extends` | Incoming ⊂ existing | Skip; offer `copy` |
-| `diverged` | Neither contains the other | `copy`: install under a new session ID, the same way `--fork-session` does |
+| `diverged` | Neither contains the other | `copy`: install under a new session ID |
+
+*[call]* **Export tail (the round trip).** When the importer's machine has an export note for this session, the
+uuids recorded in it beyond the cut are left out of the comparison. Those are the export turn and anything
+written while it ran.
+
+- So when A exported, B continued, and A imports B's zip, the status is `incoming_extends`, and A's copy is
+  replaced (with a backup).
+- If A kept working after exporting, A's later uuids aren't in the note, so the status is `diverged`. The skill
+  shows how many messages each side added, and the user picks replace or copy.
+
+**Rules for `replace` and `copy`.**
 
 - `replace` is refused while that session ID is live: a `sessions/*.json` entry has it, and its `pid` is running
   and started at the recorded `procStart`.
-- `copy` gives a new UUID. It rewrites top-level `sessionId` fields, applies path pair 1, and renames the
+- `copy` gives a new UUID. It rewrites top-level `sessionId` fields, applies path pair 2, and renames the
   session's folder, `file-history`, `todos` and `tasks` entries.
 
-**Project files.** For each incoming `project/` file outside `.git`:
+*[call]* **The session already exists under a different project folder** than the destination's.
+
+- `replace` installs the incoming copy in the destination's folder, and moves the old transcript and its session
+  folder to the backup.
+- For `identical` and `existing_extends`, the skill asks: move the existing copy to the destination (backup
+  kept), or leave it where it is. Leaving it means the printed resume command uses its current folder.
+- One session ID is never left in two project folders.
+
+**Project files.** For each incoming `project/` file that is not inside a `.git`:
 
 | Target state | Action |
 |---|---|
@@ -317,19 +434,22 @@ compare message `uuid` sets:
 The `.incoming` suffix keeps copies inert: a test runner, build glob or module loader won't pick them up. The
 skill shows the list and offers `apply-incoming`, which backs up the originals and moves the incoming copies in.
 
-**Git.**
+**Git**, applied to the root repo and to each nested repo inside the project folder separately *[call]*:
 
-- Destination has no `.git`: install the exported `.git` as it is.
-- Destination has a `.git` sharing the root commit or origin URL:
+- Destination has no `.git` at that spot: install the exported `.git` as it is.
+- Destination has a `.git` there sharing the root commit or origin URL:
   - Extract the incoming `.git` to staging.
-  - Run `git -C <dest> fetch --no-tags <staging repo> "+refs/heads/*:refs/remotes/import-<label>/*"`, where
+  - Run `git -C <repo> fetch --no-tags <staging repo> "+refs/heads/*:refs/remotes/import-<label>/*"`, where
     `label` defaults to the exporter's username.
   - Report the branches, and the exporter's HEAD branch and whether it had uncommitted changes (those changes are
     already in the project files).
-- Destination holds a different repo: skip `.git` and warn.
+- Destination holds a different repo there: skip that `.git` and warn.
+- Files inside any `.git` are never written as `.incoming` copies.
+- A `.git` that is a file (a worktree link) is not installed. Its gitdir points into another repo on the
+  exporter's machine, so it's reported instead.
 - Git operations use `-c core.hooksPath=NUL` so no hook from either repo runs.
 
-**Memory.** For files in `memory/`:
+**Memory** goes to the new memory root's folder. For files in `memory/`:
 
 - A missing file is added.
 - An identical file is skipped.
@@ -345,7 +465,7 @@ skill shows the list and offers `apply-incoming`, which backs up the originals a
 **Install order and atomicity.**
 
 1. Extract and verify everything in staging.
-2. Write the project files.
+2. Write the project files (including `session-files`) and handle git.
 3. Write the Claude side data.
 4. Write the transcript last, via a temp file and an atomic rename, so the session never appears half installed.
 
@@ -378,11 +498,17 @@ print plain summaries. Neither skill needs Plannotator or any other plugin.
 
 1. Preflight Python.
 2. Confirm which session: the current one by title, or pick another via `sessions`.
-3. Run the dry run and show it: project root, file count and size, `.git` / `node_modules` sizes, the
-   excluded `.venv`, warnings.
-4. Ask where to save. Removable drives are listed first. The default filename is
+3. Run the dry run and show it:
+   - launch folder;
+   - file count and size;
+   - `.git` / `node_modules` sizes;
+   - the excluded `.venv`;
+   - warnings: home or drive root, enclosing repo with unpushed commits.
+4. **Session-critical files:** Claude reviews the outside-file candidates against the conversation, adds any it
+   knows matter, and proposes a list with sizes. The user confirms or edits it.
+5. Ask where to save. Removable drives are listed first. The default filename is
    `claude-session-<project>-<title or sid8>-<yyyymmdd-HHMM>.zip`.
-5. Export, then report the zip path, its size and any warnings.
+6. Export, then report the zip path, its size and any warnings.
 
 `/session-import`:
 
@@ -393,6 +519,7 @@ print plain summaries. Neither skill needs Plannotator or any other plugin.
    `<parent of cwd>\<original project folder name>`.
 4. Run `plan` and show it:
    - session-ID status, asking when it isn't `new`;
+   - an existing copy under another folder;
    - conflicts;
    - git action;
    - memory merges.
@@ -410,34 +537,44 @@ exit.
 - **Unit:**
   - folder-name encoding, including the >200 rule with the hash (cross-checked against a real folder Claude Code
     creates for a deep path);
-  - path matching (forms, case, boundaries, longest-first, sentence-final `.`);
+  - memory-root resolution (repo root, subfolder, worktree, no repo);
+  - path matching (forms, case, boundaries, longest-first, sentence-final `.`, relocations);
   - JSON walk exclusions (thinking, signature, images);
   - dict-key mapping and collisions;
   - lone surrogates, invalid lines;
+  - cut-point selection;
+  - outside-file candidate extraction;
   - zip safety rules (crafted malicious zips);
-  - session-ID status logic;
+  - session-ID status logic, including the export tail;
   - memory merge;
   - `.incoming` naming.
 - **Integration** (temp "machines": separate fake home and Claude dirs per user):
   - export, then import into a new folder;
   - import "here" with conflicts;
   - identical files;
-  - git restore, fetch into an existing clone, different repo;
-  - `incoming_extends` replace with backup;
+  - relocated outside files and their rewritten paths;
+  - git restore, fetch into an existing clone, different repo, nested repos, worktree link;
+  - the A → B → A round trip ending in `incoming_extends`;
   - `diverged` copy;
+  - session existing under another folder;
   - live-session refusal;
+  - home-folder launch;
   - `undo`;
   - `apply-incoming`;
   - long paths;
   - a 2 GB synthetic transcript (streaming and memory ceiling).
 - **Real-data:** copies of real sessions from this machine (small, large, with subagents, file-history and
   compaction) go through export → import under a fake home. All the checks in 6.4 must pass.
-- **End to end with the real CLI:** import a real session into a temp folder under the real Claude dir, then run
-  `claude -p --resume <sid>` and confirm it recalls the conversation and reports the new folder. Do the same for
-  a `copy` import and a round-trip `replace`. Clean up afterwards.
+- **End to end with the real CLI:**
+  - Import a real session into a temp folder under the real Claude dir.
+  - Run `claude -p --resume <sid>`, and confirm it recalls the conversation, reports the new folder, and reads a
+    relocated outside file at its new path.
+  - Do the same for a `copy` import and a round-trip `replace`.
+  - Clean up afterwards.
 - **Review:** the finished code and tests go to a Fable agent for an independent review before it's called ready.
 
 ## 8. Left to the builder
 
 Internal module layout, exact JSON field names in command output, the sanity limits' exact numbers, log format
-details, and wording of skill prompts, within the behaviour above.
+details, the candidate-extraction regex for shell commands, and wording of skill prompts, within the behaviour
+above.
