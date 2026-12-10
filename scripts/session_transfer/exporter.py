@@ -40,7 +40,7 @@ from . import FORMAT, FORMAT_VERSION, __version__, gitops
 from . import transcript as tr
 from .archive import UnsafeZipError, ZipBuilder, validate_zip
 from .env import Env, encode_folder_name, is_home_or_drive_root, lp, replace_with_retry
-from .exporter_collect import Collector, Item, TreeStats, plan_files, readable, scan_transcript
+from .exporter_collect import Collector, Item, TreeStats, is_under, plan_files, readable, scan_transcript
 
 WARN_BYTES = 4 * 1024**3
 """A zip larger than this gets warning "over-4gb" (the FAT32 file limit; transfer is by USB)."""
@@ -143,6 +143,23 @@ def _cut_mode(opts: ExportOptions) -> str:
     return opts.cut
 
 
+def _norm(p: Path | str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(p)))).rstrip("\\/")
+
+
+def contains_private_profile(launch: Path, home: Path, claude_dir: Path) -> bool:
+    """True when zipping launch would take the user's private profile along (ruling R14).
+
+    That is: a drive root, the home folder itself, an ancestor of home (e.g. C:\\Users), or the
+    Claude dir or one of its ancestors (CLAUDE_CONFIG_DIR may sit outside home). Case-insensitive,
+    on path-component boundaries.
+    """
+    if is_home_or_drive_root(launch, home):
+        return True
+    root = _norm(launch)
+    return is_under(_norm(home), root) or is_under(_norm(claude_dir), root)
+
+
 def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
     sid = opts.session_id
     warnings: list[str] = []
@@ -182,7 +199,7 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
     if enclosing and enclosing.get("unpushed"):
         warnings.append(f"enclosing-repo-unpushed:{enclosing['unpushed']}")
 
-    if is_home_or_drive_root(launch, env.home):
+    if contains_private_profile(launch, env.home, env.claude_dir):
         included, reason = False, "home-or-drive-root"
         warnings.append("home-or-drive-root")
     elif not exists:
@@ -263,7 +280,8 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
     """Everything the skill shows before exporting. Writes nothing."""
     ctx = _prepare(env, opts)
     col = _collect(env, opts, ctx, None, measure=True)
-    # A home folder or drive root is not zipped, so files the session used there are outside files too.
+    # A home folder, drive root or profile ancestor is not zipped, so files the session used
+    # there are outside files too.
     cand_root = env.claude_dir if ctx.project_reason == "home-or-drive-root" else ctx.launch
     candidates = tr.external_candidates(ctx.loc.transcript, cand_root, env.claude_dir)
     project = {"included": ctx.project_included, "reason": ctx.project_reason, **_stats(col.project)}

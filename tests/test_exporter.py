@@ -7,6 +7,7 @@ import re
 import subprocess
 import zipfile
 from ctypes import wintypes
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -856,14 +857,70 @@ def test_junction_skipped(machine, tmp_path):
     assert {"path": "project/linked", "reason": "reparse-point"} in r["excluded"]
 
 
-def test_claude_dir_inside_project_pruned(machine, tmp_path):
-    """A launch folder above home (e.g. C:\\Users) must not pull in the Claude dir."""
+def _assert_forced_session_only(env, tmp_path, name: str) -> None:
+    d = export_dry_run(env, opts())
+    assert d["project"]["included"] is False
+    assert d["project"]["reason"] == "home-or-drive-root"
+    assert d["project"]["files"] == 0 and d["repos"] == []
+    assert "home-or-drive-root" in d["warnings"]
+    r = run_export(env, opts(out=out_zip(tmp_path, name)))
+    assert not any(n.startswith("project/") for n in names(Path(r["zip"])))
+    assert "home-or-drive-root" in r["warnings"]
+    assert manifest_of(Path(r["zip"]))["options"]["session_only"] is True
+
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_launch_above_home_forces_session_only(machine, tmp_path, upper):
+    """Ruling R14: a C:\\Users-like launch folder would zip the private profile."""
     env = machine("a")
-    launch = env.home.parent  # .../a/Users
     write(env.home / "work.txt", "w")
+    launch = env.home.parent  # .../a/Users
+    if upper:  # compared case-insensitively
+        launch = Path(str(launch).upper())
     make_session(env, launch, SID)
-    r = run_export(env, opts(out=out_zip(tmp_path)))
+    _assert_forced_session_only(env, tmp_path, f"above-home-{upper}.zip")
+
+
+@pytest.mark.parametrize("which", ["ancestor", "equal"])
+def test_launch_above_claude_dir_forces_session_only(machine, tmp_path, which):
+    """Ruling R14: CLAUDE_CONFIG_DIR outside home; a launch folder at or above it is forced too."""
+    base = machine("a")
+    cfg = tmp_path / "cfg"
+    env = replace(base, claude_dir=cfg / "claude-config")
+    for sub in ("projects", "file-history", "todos", "tasks", "plans", "paste-cache"):
+        (env.claude_dir / sub).mkdir(parents=True, exist_ok=True)
+    write(cfg / "notes.txt", "n")
+    launch = cfg if which == "ancestor" else env.claude_dir
+    make_session(env, launch, SID)
+    _assert_forced_session_only(env, tmp_path, f"above-claude-{which}.zip")
+
+
+def test_sibling_of_home_not_forced(machine, tmp_path):
+    """A sibling of home, or a folder whose name is only a string prefix of home's path, is zipped."""
+    env = machine("a")
+    for i, launch in enumerate([env.home.parent / "other", env.home.parent.with_name("Us")]):
+        write(launch / "c.txt", "c")
+        sid = f"{SID[:-1]}{i}"
+        make_session(env, launch, sid)
+        d = export_dry_run(env, opts(sid))
+        assert d["project"]["included"] is True, launch
+        assert "home-or-drive-root" not in d["warnings"]
+        r = run_export(env, opts(sid, out=out_zip(tmp_path, f"sibling{i}.zip")))
+        assert "project/c.txt" in names(Path(r["zip"]))
+
+
+def test_claude_dir_inside_outside_folder_pruned(machine, tmp_path):
+    """An outside folder that contains the Claude dir never pulls the Claude dir into the zip."""
+    base = machine("a")
+    cfg = tmp_path / "cfg"
+    env = replace(base, claude_dir=cfg / "claude-config")
+    for sub in ("projects", "file-history", "todos", "tasks", "plans", "paste-cache"):
+        (env.claude_dir / sub).mkdir(parents=True, exist_ok=True)
+    write(cfg / "notes.txt", "n")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[cfg]))
     got = names(Path(r["zip"]))
-    assert "project/a/work.txt" in got
-    assert not any(n.startswith("project/a/.claude") for n in got)
-    assert {"path": "project/a/.claude", "reason": "claude-dir"} in r["excluded"]
+    assert "project/session-files/cfg/notes.txt" in got
+    assert not any(n.startswith("project/session-files/cfg/claude-config") for n in got)
+    assert {"path": "project/session-files/cfg/claude-config", "reason": "claude-dir"} in r["excluded"]
