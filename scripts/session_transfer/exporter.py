@@ -1,0 +1,465 @@
+"""Export a session to one zip (spec 6.3): dry run, zip, manifest, verification, export note.
+
+What goes into the zip is decided by exporter_collect.Collector before any zip is started. The
+layout (spec 6.3) is:
+
+    claude/transcript/<sid>.jsonl     the cut copy
+    claude/session/<sid>/...          subagents, tool-results, custom-title.json
+    claude/memory/...                 the project memory folder
+    claude/file-history/<sid>/...
+    claude/todos/<file>
+    claude/tasks/<sid>/...
+    claude/plans/<file>.md            plan files the transcript names
+    claude/history.jsonl              only this session's lines
+    claude/paste-cache/<file>         paste-cache files those lines name
+    project/...                       the launch folder, .git included
+    project/<session-files dir>/...   outside files (relocations)
+    manifest.json                     last
+
+Relocation ``new_rel`` values are Windows paths relative to the project root, with backslashes
+(``session-files\\scratchpad``), as in the spec's example.
+"""
+
+from __future__ import annotations
+
+import json
+import ntpath
+import os
+import re
+import shutil
+import tempfile
+import time
+import unicodedata
+import zipfile
+import zlib
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+from . import FORMAT, FORMAT_VERSION, __version__, gitops
+from . import transcript as tr
+from .archive import UnsafeZipError, ZipBuilder, validate_zip
+from .env import Env, encode_folder_name, is_home_or_drive_root, lp, replace_with_retry
+from .exporter_collect import Collector, Item, TreeStats, plan_files, readable, scan_transcript
+
+WARN_BYTES = 4 * 1024**3
+"""A zip larger than this gets warning "over-4gb" (the FAT32 file limit; transfer is by USB)."""
+
+_MAX_NAME = 120
+_ZIP_ATTEMPTS = 3
+_CUT_MODES = ("last-prompt", "end")
+
+
+class ExportError(Exception):
+    def __init__(self, message: str, details: list | None = None):
+        super().__init__(message)
+        self.details: list = list(details or [])
+
+
+@dataclass
+class ExportOptions:
+    session_id: str
+    out: Path | None = None
+    include_external: list[Path] = field(default_factory=list)
+    session_only: bool = False
+    no_node_modules: bool = False
+    no_git: bool = False
+    skip_unreadable: bool = False
+    cut: str = "auto"  # "auto" | "last-prompt" | "end"
+
+
+@dataclass
+class _Ctx:
+    sid: str
+    loc: tr.SessionLocation
+    launch: Path
+    launch_str: str
+    cut_mode: str
+    cut: tr.CutPoint
+    title: str | None
+    memory_root: Path
+    memory_dir: Path | None
+    memory_folder_name: str
+    project_included: bool
+    project_reason: str | None
+    enclosing: dict | None
+    repos: list[gitops.RepoInfo]
+    suggested_name: str
+    out: Path
+    warnings: list[str]
+
+
+# --------------------------------------------------------------------------- names and time
+
+
+def _utc_stamp(now: datetime) -> str:
+    return now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _slug(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+
+
+def suggested_name(launch: str, title: str | None, sid: str, now: datetime) -> str:
+    """claude-session-<project>-<title or sid8>-<yyyymmdd-HHMM>.zip, slugified, at most 120 characters."""
+    project = _slug(ntpath.basename(launch.rstrip("\\/")))[:40].strip("-") or "session"
+    head = f"claude-session-{project}-"
+    tail = f"-{now.strftime('%Y%m%d-%H%M')}.zip"
+    room = _MAX_NAME - len(head) - len(tail)
+    middle = _slug(title or "")[:room].strip("-") or _slug(sid[:8]) or "session"
+    return head + middle + tail
+
+
+def _taken(path: Path) -> bool:
+    return os.path.lexists(lp(path)) or os.path.lexists(lp(path.with_suffix(".partial")))
+
+
+def _output_path(env: Env, opts: ExportOptions, name: str) -> Path:
+    """The zip path to write: never an existing zip, nor one whose .partial exists (-2, -3, ...)."""
+    if opts.out is None:
+        out = env.home / "Desktop" / name
+    else:
+        out = Path(os.path.abspath(str(opts.out)))
+        if os.path.isdir(lp(out)):
+            out = out / name
+    stem, suffix = out.stem, out.suffix
+    candidate = out
+    n = 1
+    while _taken(candidate):
+        n += 1
+        candidate = out.with_name(f"{stem}-{n}{suffix}")
+    return candidate
+
+
+# --------------------------------------------------------------------------- step 1
+
+
+def _cut_mode(opts: ExportOptions) -> str:
+    if opts.cut == "auto":
+        return "last-prompt" if opts.session_id == os.environ.get("CLAUDE_CODE_SESSION_ID") else "end"
+    if opts.cut not in _CUT_MODES:
+        raise ExportError(f"unknown cut mode: {opts.cut!r}", [opts.cut])
+    return opts.cut
+
+
+def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
+    sid = opts.session_id
+    warnings: list[str] = []
+    locs = tr.find_sessions(env.claude_dir, sid)
+    if not locs:
+        raise ExportError("session not found", [sid])
+    if len(locs) > 1:
+        warnings.append(f"session-in-several-folders:{len(locs)}")
+        locs.sort(key=lambda l: os.stat(lp(l.transcript)).st_mtime_ns, reverse=True)
+    loc = locs[0]
+
+    cwd, matched = tr.launch_cwd(loc.transcript, loc.project_dir.name)
+    if cwd is None:
+        raise ExportError("no launch folder recorded in the transcript", [str(loc.transcript)])
+    if not matched:
+        warnings.append("launch-folder-guessed")
+    launch = Path(cwd)
+    exists = os.path.isdir(lp(launch))
+
+    mode = _cut_mode(opts)
+    try:
+        cut = tr.find_cut(loc.transcript, mode)
+    except ValueError as e:
+        raise ExportError(str(e), [sid]) from e
+    title = tr.session_title(loc.transcript, loc.session_dir)
+
+    memory_root = gitops.memory_root(launch) if exists else launch
+    projects = env.claude_dir / "projects"
+    memory_dir = None
+    memory_folder_name = encode_folder_name(str(memory_root))
+    for name in (encode_folder_name(str(memory_root)), encode_folder_name(cwd)):
+        if os.path.isdir(lp(projects / name / "memory")):
+            memory_dir, memory_folder_name = projects / name / "memory", name
+            break
+
+    enclosing = gitops.enclosing_repo(launch) if exists else None
+    if enclosing and enclosing.get("unpushed"):
+        warnings.append(f"enclosing-repo-unpushed:{enclosing['unpushed']}")
+
+    if is_home_or_drive_root(launch, env.home):
+        included, reason = False, "home-or-drive-root"
+        warnings.append("home-or-drive-root")
+    elif not exists:
+        included, reason = False, "launch-folder-missing"
+        warnings.append("launch-folder-missing")
+    elif opts.session_only:
+        included, reason = False, "session-only"
+    else:
+        included, reason = True, None
+    repos = gitops.find_repos(launch) if included else []
+
+    name = suggested_name(cwd, title, sid, datetime.now())
+    return _Ctx(sid, loc, launch, cwd, mode, cut, title, memory_root, memory_dir, memory_folder_name,
+                included, reason, enclosing, repos, name, _output_path(env, opts, name), warnings)
+
+
+# --------------------------------------------------------------------------- steps 3-5
+
+
+def _collect(env: Env, opts: ExportOptions, ctx: _Ctx, tmp: Path | None, *, measure: bool) -> Collector:
+    """Decide every zip entry. With tmp (a real export), the cut transcript and this session's
+    history lines are written there; without it (dry run) nothing is written."""
+    skip = {os.path.normcase(os.path.abspath(str(p))): reason for p, reason in (
+        (ctx.out, "output-zip"), (ctx.out.with_suffix(".partial"), "output-zip"),
+        (env.claude_dir, "claude-dir"),
+    )}
+    col = Collector(skip_paths=skip, no_git=opts.no_git, no_node_modules=opts.no_node_modules, measure=measure)
+    sid, cd = ctx.sid, env.claude_dir
+
+    if tmp is not None:
+        cut_copy = tmp / f"{sid}.jsonl"
+        tr.write_cut_copy(ctx.loc.transcript, cut_copy, ctx.cut)
+        st = os.stat(lp(ctx.loc.transcript))
+        os.utime(lp(cut_copy), ns=(st.st_atime_ns, st.st_mtime_ns))
+        col.claude_file(cut_copy, f"claude/transcript/{sid}.jsonl")
+    else:
+        col.claude_file(ctx.loc.transcript, f"claude/transcript/{sid}.jsonl")
+    col.claude_tree(ctx.loc.session_dir, f"claude/session/{sid}")
+    if ctx.memory_dir is not None:
+        col.claude_tree(ctx.memory_dir, "claude/memory")
+    col.claude_tree(cd / "file-history" / sid, f"claude/file-history/{sid}")
+    col.todos(cd, sid)
+    col.claude_tree(cd / "tasks" / sid, f"claude/tasks/{sid}")
+    plans, col.claude_version = scan_transcript(ctx.loc.transcript, ctx.cut.keep_lines, plan_files(cd))
+    for p in plans:
+        col.claude_file(p, f"claude/plans/{p.name}")
+    col.history(cd, sid, tmp / "history.jsonl" if tmp is not None else None)
+
+    if ctx.project_included:
+        col.walk(str(ctx.launch), "project", "project", col.project, rules=True)
+    col.relocate([Path(str(p)) for p in opts.include_external], ctx.launch, cd, ctx.project_included)
+    return col
+
+
+def _repos(ctx: _Ctx, col: Collector) -> list[dict]:
+    out = []
+    for r in ctx.repos:
+        d = asdict(r)
+        if r.kind == "dir":
+            d["included"] = r.rel in col.project.git_dirs
+        else:
+            link = "project/.git" if r.rel == "." else f"project/{r.rel}/.git"
+            d["included"] = link.casefold() in col.seen
+        out.append(d)
+    return out
+
+
+def _stats(s: TreeStats) -> dict:
+    return {"files": s.files, "bytes": s.bytes, "git_bytes": s.git_bytes,
+            "node_modules_bytes": s.node_modules_bytes, "venvs": s.venvs,
+            "reparse_points": s.reparse_points, "unreadable": s.unreadable}
+
+
+# --------------------------------------------------------------------------- dry run
+
+
+def export_dry_run(env: Env, opts: ExportOptions) -> dict:
+    """Everything the skill shows before exporting. Writes nothing."""
+    ctx = _prepare(env, opts)
+    col = _collect(env, opts, ctx, None, measure=True)
+    # A home folder or drive root is not zipped, so files the session used there are outside files too.
+    cand_root = env.claude_dir if ctx.project_reason == "home-or-drive-root" else ctx.launch
+    candidates = tr.external_candidates(ctx.loc.transcript, cand_root, env.claude_dir)
+    project = {"included": ctx.project_included, "reason": ctx.project_reason, **_stats(col.project)}
+    return {
+        "session": {
+            "sid": ctx.sid,
+            "title": ctx.title,
+            "transcript": str(ctx.loc.transcript),
+            "launch_folder": ctx.launch_str,
+            "memory_folder": str(ctx.memory_dir) if ctx.memory_dir is not None else None,
+        },
+        "project": project,
+        "claude": {"files": col.claude.files, "bytes": col.claude.bytes,
+                   "unreadable": [i.src for i in col.unreadable if i.kind == "claude"]},
+        "relocations": col.relocations,
+        "unreadable": [i.src for i in col.unreadable],
+        "repos": _repos(ctx, col),
+        "enclosing_repo": ctx.enclosing,
+        "candidates": [asdict(c) for c in candidates],
+        "warnings": ctx.warnings + col.warnings,
+        "suggested_name": ctx.suggested_name,
+        "out": str(ctx.out),
+        "cut_mode": ctx.cut_mode,
+        "cut_after_uuid": ctx.cut.cut_after_uuid,
+    }
+
+
+# --------------------------------------------------------------------------- steps 6-8
+
+
+class _AddFailed(Exception):
+    def __init__(self, item: Item):
+        super().__init__(item.src)
+        self.item = item
+
+
+def _manifest(env: Env, opts: ExportOptions, ctx: _Ctx, col: Collector, mcp: list[str],
+              warnings: list[str]) -> dict:
+    return {
+        "format": FORMAT,
+        "format_version": FORMAT_VERSION,
+        "tool_version": __version__,
+        "created_at": _utc_stamp(datetime.now(UTC)),
+        "exporter": {"username": env.username, "computer": env.computer,
+                     "home": str(env.home), "claude_dir": str(env.claude_dir)},
+        "source": {
+            "sid": ctx.sid,
+            "title": ctx.title,
+            "launch_folder": ctx.launch_str,
+            "folder_name": ctx.loc.project_dir.name,
+            "memory_root": str(ctx.memory_root),
+            "memory_folder_name": ctx.memory_folder_name,
+            "memory_included": ctx.memory_dir is not None,
+            "project_included": ctx.project_included,
+            "claude_version": col.claude_version,
+            "cut_mode": ctx.cut_mode,
+            "cut_after_uuid": ctx.cut.cut_after_uuid,
+            "export_prompt_uuid": ctx.cut.export_prompt_uuid,
+            "export_prompt_id": ctx.cut.export_prompt_id,
+        },
+        "options": {
+            "session_only": not ctx.project_included,
+            "session_only_requested": opts.session_only,
+            "no_node_modules": opts.no_node_modules,
+            "no_git": opts.no_git,
+            "skip_unreadable": opts.skip_unreadable,
+            "cut": opts.cut,
+            "include_external": [os.path.abspath(str(p)) for p in opts.include_external],
+        },
+        "relocations": col.relocations,
+        "excluded": col.excluded,
+        "mcp_servers_used": mcp,
+        "git": {"repos": _repos(ctx, col), "enclosing": ctx.enclosing},
+        "warnings": warnings,
+    }
+
+
+def _write_zip(out: Path, col: Collector, skip: set[str], manifest_fn) -> list:
+    with ZipBuilder(out) as zb:
+        for item in col.items:
+            if item.arc in skip:
+                continue
+            try:
+                zb.add_file(Path(item.src), item.arc, item.kind)
+            except OSError as e:
+                if readable(item.src):  # the source is fine: writing failed (disk full, output locked)
+                    raise ExportError("cannot write the zip", [str(e)]) from e
+                raise _AddFailed(item) from e
+        zb.finish(manifest_fn())
+        return list(zb.entries)
+
+
+def _remove(path: Path) -> None:
+    for delay in (0, 0.05, 0.1, 0.2, 0.4, 0.8):
+        time.sleep(delay)
+        try:
+            os.unlink(lp(path))
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            continue
+
+
+def _verify(out: Path, entries: list) -> None:
+    """Reopen the zip: the safe-reader rules, every manifest entry's size and hash, and every CRC."""
+    try:
+        manifest = validate_zip(out)
+        with zipfile.ZipFile(lp(out)) as zf:
+            bad = zf.testzip()
+        if bad is not None:
+            raise UnsafeZipError(f"CRC mismatch in {bad!r}")
+        listed = {e["path"]: (e["size"], e["sha256"]) for e in manifest["files"]}
+        if listed != {e.path: (e.size, e.sha256) for e in entries}:
+            raise UnsafeZipError("the manifest does not match the files written")
+    except (UnsafeZipError, zipfile.BadZipFile, zlib.error, OSError, RuntimeError, ValueError) as e:
+        _remove(out)
+        raise ExportError("verification failed", [str(e)]) from e
+
+
+def _write_note(env: Env, ctx: _Ctx, zip_name: str) -> Path:
+    """The export note the round trip needs (spec 6.3 step 2, ruling R2). Never overwrites one."""
+    folder = env.claude_dir / "session-transfer" / "exports"
+    os.makedirs(lp(folder), exist_ok=True)
+    now = datetime.now(UTC)
+    note = {
+        "sid": ctx.sid,
+        "cut_after_uuid": ctx.cut.cut_after_uuid,
+        "export_prompt_uuid": ctx.cut.export_prompt_uuid,
+        "export_prompt_id": ctx.cut.export_prompt_id,
+        "exported_at": _utc_stamp(now),
+        "zip_name": zip_name,
+    }
+    stamp = now.strftime("%Y%m%d%H%M%S")
+    tmp = folder / f".{ctx.sid}-{stamp}.{os.getpid()}.tmp"
+    with open(lp(tmp), "wb") as f:
+        f.write(json.dumps(note, ensure_ascii=False, indent=2).encode("utf-8"))
+    n = 1
+    path = folder / f"{ctx.sid}-{stamp}.json"
+    while os.path.lexists(lp(path)):
+        n += 1
+        path = folder / f"{ctx.sid}-{stamp}-{n}.json"
+    replace_with_retry(tmp, path)
+    return path
+
+
+def run_export(env: Env, opts: ExportOptions) -> dict:
+    """Write and verify the zip; write the export note when the cut was last-prompt."""
+    ctx = _prepare(env, opts)
+    tmp = Path(tempfile.mkdtemp(prefix="claude-session-export-"))
+    try:
+        col = _collect(env, opts, ctx, tmp, measure=False)
+        if col.unreadable and not opts.skip_unreadable:
+            raise ExportError("unreadable files", [i.src for i in col.unreadable])
+        skipped = [i.src for i in col.unreadable]
+        for i in col.unreadable:
+            col.exclude(i.arc, "unreadable")
+        mcp = tr.mcp_servers_used(tmp / f"{ctx.sid}.jsonl")
+        os.makedirs(lp(ctx.out.parent), exist_ok=True)
+
+        def warnings() -> list[str]:
+            return ctx.warnings + col.warnings + ([f"unreadable-skipped:{len(skipped)}"] if skipped else [])
+
+        skip: set[str] = set()
+        for _ in range(_ZIP_ATTEMPTS):
+            try:
+                entries = _write_zip(ctx.out, col, skip,
+                                     lambda: _manifest(env, opts, ctx, col, mcp, warnings()))
+                break
+            except _AddFailed as f:
+                # Readable a moment ago, not now (locked or deleted meanwhile). The builder has
+                # already removed its .partial; start again without the file, or stop.
+                if not opts.skip_unreadable:
+                    raise ExportError("unreadable files", [f.item.src]) from f.__cause__
+                skip.add(f.item.arc)
+                skipped.append(f.item.src)
+                col.exclude(f.item.arc, "unreadable")
+        else:
+            raise ExportError("unreadable files", skipped)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    _verify(ctx.out, entries)
+    result_warnings = warnings()
+    size = os.stat(lp(ctx.out)).st_size
+    if size > WARN_BYTES:
+        result_warnings.append("over-4gb")
+    note = _write_note(env, ctx, ctx.out.name) if ctx.cut_mode == "last-prompt" else None
+    return {
+        "zip": str(ctx.out),
+        "bytes": size,
+        "files": len(entries),
+        "warnings": result_warnings,
+        "relocations": col.relocations,
+        "excluded": col.excluded,
+        "cut_after_uuid": ctx.cut.cut_after_uuid,
+        "cut_mode": ctx.cut_mode,
+        "export_note": str(note) if note is not None else None,
+    }

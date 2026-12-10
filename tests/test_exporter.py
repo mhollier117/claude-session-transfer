@@ -1,0 +1,869 @@
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import subprocess
+import zipfile
+from ctypes import wintypes
+from pathlib import Path
+
+import pytest
+
+import session_transfer.exporter as exporter
+from session_transfer import FORMAT, FORMAT_VERSION, __version__
+from session_transfer.archive import UnsafeZipError
+from session_transfer.env import encode_folder_name, lp
+from session_transfer.exporter import ExportError, ExportOptions, export_dry_run, run_export
+
+from conftest import default_records, make_session
+
+SID = "11111111-2222-3333-4444-555555555555"
+TS = "2026-12-10T10:00:00.000Z"
+IDENT = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def git(cwd: Path, *args: str) -> str:
+    """Fixture helper: call git directly (ruling R5)."""
+    r = subprocess.run(["git", *IDENT, *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def init_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    (path / "f.txt").write_text("x", encoding="utf-8")
+    git(path, "add", "f.txt")
+    git(path, "commit", "-q", "-m", "first")
+    return path
+
+
+def write(path: Path, text: str = "x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+def names(zip_path: Path) -> list[str]:
+    with zipfile.ZipFile(zip_path) as zf:
+        return [zi.filename for zi in zf.infolist()]
+
+
+def manifest_of(zip_path: Path) -> dict:
+    with zipfile.ZipFile(zip_path) as zf:
+        return json.loads(zf.read("manifest.json"))
+
+
+def member(zip_path: Path, name: str) -> bytes:
+    with zipfile.ZipFile(zip_path) as zf:
+        return zf.read(name)
+
+
+def tool_use(uuid: str, name: str, parent: str, **inp) -> dict:
+    return {"type": "assistant", "uuid": uuid, "parentUuid": parent, "sessionId": SID,
+            "version": "2.1.332", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"toolu_{uuid}", "name": name, "input": inp}]}}
+
+
+def two_turn_records(launch: Path, sid: str = SID) -> list[dict]:
+    """default_records, then a finished second assistant reply and an 'export this' turn."""
+    L = str(launch)
+    recs = default_records(launch, sid)
+    recs += [
+        {"type": "assistant", "uuid": "u-4", "parentUuid": "u-3", "sessionId": sid, "cwd": L,
+         "version": "2.1.332", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}},
+        {"type": "user", "uuid": "u-5", "parentUuid": "u-4", "sessionId": sid, "cwd": L, "promptId": "p-2",
+         "timestamp": TS, "message": {"role": "user", "content": "export this session"}},
+        {"type": "assistant", "uuid": "u-6", "parentUuid": "u-5", "sessionId": sid, "cwd": L,
+         "version": "2.1.332", "message": {"role": "assistant", "content": [{"type": "text", "text": "Exporting."}]}},
+    ]
+    return recs
+
+
+def project(tmp_path: Path, name: str = "myproj") -> Path:
+    launch = tmp_path / "work" / name
+    write(launch / "a.py", "print('a')\n")
+    write(launch / "sub" / "b.txt", "bee")
+    return launch
+
+
+def opts(sid: str = SID, **kw) -> ExportOptions:
+    return ExportOptions(session_id=sid, **kw)
+
+
+def out_zip(tmp_path: Path, name: str = "x.zip") -> Path:
+    return tmp_path / "out" / name
+
+
+def snapshot(root: Path) -> dict[str, tuple[int, int]]:
+    out = {}
+    for dirpath, _dirs, files in os.walk(root):
+        for f in files:
+            p = os.path.join(dirpath, f)
+            st = os.stat(p)
+            out[p] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+# Exclusive (share mode 0) handle, as Excel or a running database might hold.
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                             wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+_k32.CreateFileW.restype = wintypes.HANDLE
+_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32.CloseHandle.restype = wintypes.BOOL
+_INVALID_HANDLE = wintypes.HANDLE(-1).value
+
+
+class exclusive_lock:
+    def __init__(self, path: Path):
+        self.path = path
+        self.handle = None
+
+    def __enter__(self):
+        h = _k32.CreateFileW(str(self.path), 0x80000000, 0, None, 3, 0x80, None)  # GENERIC_READ, OPEN_EXISTING
+        assert h not in (None, 0, _INVALID_HANDLE), ctypes.get_last_error()
+        self.handle = h
+        return self
+
+    def __exit__(self, *exc):
+        _k32.CloseHandle(self.handle)
+
+
+# --------------------------------------------------------------------------- dry run
+
+
+def test_dry_run_counts(machine, tmp_path):
+    env = machine("a")
+    launch = init_repo(project(tmp_path))
+    outside = write(tmp_path / "outside" / "ref.txt", "reference")
+    recs = default_records(launch, SID) + [tool_use("u-9", "Read", "u-3", file_path=str(outside))]
+    transcript = make_session(env, launch, SID, recs)
+    before = snapshot(env.claude_dir)
+
+    r = export_dry_run(env, opts(out=out_zip(tmp_path)))
+
+    assert r["session"]["sid"] == SID
+    assert r["session"]["title"] == "My session"
+    assert r["session"]["transcript"] == str(transcript)
+    assert r["session"]["launch_folder"] == str(launch)
+    assert r["session"]["memory_folder"] is None
+
+    files = [p for p in launch.rglob("*") if p.is_file()]
+    git_files = [p for p in files if ".git" in p.relative_to(launch).parts]
+    p = r["project"]
+    assert p["included"] is True and p["reason"] is None
+    assert p["files"] == len(files)
+    assert p["bytes"] == sum(f.stat().st_size for f in files)
+    assert p["git_bytes"] == sum(f.stat().st_size for f in git_files) > 0
+    assert p["node_modules_bytes"] == 0
+    assert p["venvs"] == [] and p["reparse_points"] == [] and p["unreadable"] == []
+
+    assert [x["rel"] for x in r["repos"]] == ["."]
+    assert r["enclosing_repo"] is None
+    cands = {c["path"]: c for c in r["candidates"]}
+    assert str(outside) in cands and cands[str(outside)]["kind"] == "file"
+    assert not any(c.startswith(str(launch)) for c in cands)  # inside the project: not a candidate
+    assert re.fullmatch(r"claude-session-myproj-my-session-\d{8}-\d{4}\.zip", r["suggested_name"])
+    assert r["warnings"] == []
+    # A dry run writes nothing.
+    assert snapshot(env.claude_dir) == before
+    assert not out_zip(tmp_path).parent.exists()
+
+
+def test_suggested_name_long_title_and_fallback(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path, "Some Project")
+    recs = default_records(launch, SID)
+    recs[7] = {"type": "custom-title", "customTitle": "Ünïcode " + "word " * 60, "sessionId": SID}
+    make_session(env, launch, SID, recs)
+    name = export_dry_run(env, opts())["suggested_name"]
+    assert len(name) <= 120
+    assert re.fullmatch(r"claude-session-some-project-unicode-word-[a-z0-9-]*\d{8}-\d{4}\.zip", name)
+
+    recs[7] = {"type": "custom-title", "customTitle": "!!!", "sessionId": SID}
+    make_session(env, launch, SID, recs)
+    name = export_dry_run(env, opts())["suggested_name"]
+    assert re.fullmatch(r"claude-session-some-project-11111111-\d{8}-\d{4}\.zip", name)
+
+
+# --------------------------------------------------------------------------- layout
+
+
+def full_session(env, launch: Path, records: list[dict]) -> dict:
+    """Claude data in every spec 3.11 location; returns the plan/paste paths used."""
+    transcript = make_session(env, launch, SID, records)
+    sdir = transcript.parent / SID
+    write(sdir / "subagents" / "agent-a1.jsonl", '{"type":"user"}\n')
+    write(sdir / "subagents" / "agent-a1.meta.json", "{}")
+    write(sdir / "tool-results" / "toolu_1.txt", "tool output")
+    write(sdir / "custom-title.json", '{"customTitle":"My session"}')
+    mem = env.claude_dir / "projects" / encode_folder_name(str(launch)) / "memory"
+    write(mem / "MEMORY.md", "- [notes](notes.md)\n")
+    write(mem / "notes.md", "remember this")
+    write(env.claude_dir / "file-history" / SID / "0123456789abcdef@v1", "old a.py")
+    write(env.claude_dir / "file-history" / "other-sid" / "ffffffffffffffff@v1", "not ours")
+    write(env.claude_dir / "todos" / f"{SID}-agent-{SID}.json", "[]")
+    write(env.claude_dir / "todos" / "other-sid-agent-other-sid.json", "[]")
+    write(env.claude_dir / "tasks" / SID / "1.json", "{}")
+    write(env.claude_dir / "tasks" / "other-sid" / "1.json", "{}")
+    write(env.claude_dir / "plans" / "bright-river.md", "# plan A")
+    write(env.claude_dir / "plans" / "calm-lake.md", "# plan B")
+    write(env.claude_dir / "plans" / "unrelated.md", "# not referenced")
+    write(env.claude_dir / "paste-cache" / "1ba319d9dbce3a9b.txt", "pasted text")
+    write(env.claude_dir / "paste-cache" / "aaaaaaaaaaaaaaaa.txt", "other session's paste")
+    L = str(launch)
+    ours = [
+        {"display": "please read a.py", "pastedContents": {}, "timestamp": 1, "project": L, "sessionId": SID},
+        {"display": "[Pasted text #1 +3 lines]", "pastedContents": {"1": {"id": 1, "type": "text",
+         "contentHash": "1ba319d9dbce3a9b"}}, "timestamp": 2, "project": L, "sessionId": SID},
+        {"display": "inline", "pastedContents": {"2": {"id": 2, "type": "text", "content": "x"}},
+         "timestamp": 3, "project": L, "sessionId": SID},
+        {"display": "gone", "pastedContents": {"3": {"id": 3, "type": "text",
+         "contentHash": "bbbbbbbbbbbbbbbb"}}, "timestamp": 4, "project": L, "sessionId": SID},
+        {"display": "evil", "pastedContents": {"4": {"id": 4, "type": "text",
+         "contentHash": "..\\..\\.credentials"}}, "timestamp": 5, "project": L, "sessionId": SID},
+    ]
+    other = {"display": "other", "pastedContents": {"1": {"id": 1, "type": "text",
+             "contentHash": "aaaaaaaaaaaaaaaa"}}, "timestamp": 6, "project": "C:\\x", "sessionId": "other-sid"}
+    lines = [json.dumps(x, ensure_ascii=False).encode("utf-8") + b"\n" for x in [ours[0], other, *ours[1:]]]
+    (env.claude_dir / "history.jsonl").write_bytes(b"".join(lines))
+    return {"history_ours": b"".join(lines[i] for i in (0, 2, 3, 4, 5))}
+
+
+def layout_records(env, launch: Path) -> list[dict]:
+    plan_a = env.claude_dir / "plans" / "bright-river.md"
+    plan_b = env.claude_dir / "plans" / "calm-lake.md"
+    return default_records(launch, SID) + [
+        # JSON-escaped backslashes on disk, and a different case.
+        tool_use("u-7", "Write", "u-3", file_path=str(plan_a).upper(), content="# plan A"),
+        # Forward slashes inside a shell command.
+        tool_use("u-8", "Bash", "u-7", command=f"cat {plan_b.as_posix()}"),
+        tool_use("u-9", "mcp__github__get_issue", "u-8", number=1),
+    ]
+
+
+def test_export_contains_layout(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    info = full_session(env, launch, layout_records(env, launch))
+    transcript = env.claude_dir / "projects" / encode_folder_name(str(launch)) / f"{SID}.jsonl"
+
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+
+    z = Path(r["zip"])
+    assert z == out_zip(tmp_path) and z.is_file()
+    got = names(z)
+    assert got[-1] == "manifest.json"
+    assert set(got) == {
+        f"claude/transcript/{SID}.jsonl",
+        f"claude/session/{SID}/subagents/agent-a1.jsonl",
+        f"claude/session/{SID}/subagents/agent-a1.meta.json",
+        f"claude/session/{SID}/tool-results/toolu_1.txt",
+        f"claude/session/{SID}/custom-title.json",
+        "claude/memory/MEMORY.md",
+        "claude/memory/notes.md",
+        f"claude/file-history/{SID}/0123456789abcdef@v1",
+        f"claude/todos/{SID}-agent-{SID}.json",
+        f"claude/tasks/{SID}/1.json",
+        "claude/plans/bright-river.md",
+        "claude/plans/calm-lake.md",
+        "claude/history.jsonl",
+        "claude/paste-cache/1ba319d9dbce3a9b.txt",
+        "project/a.py",
+        "project/sub/b.txt",
+        "manifest.json",
+    }
+    assert member(z, f"claude/transcript/{SID}.jsonl") == transcript.read_bytes()
+    assert member(z, "claude/history.jsonl") == info["history_ours"]
+    assert "paste-cache-missing:bbbbbbbbbbbbbbbb" in r["warnings"]
+    assert any(w.startswith("paste-cache-unresolved") for w in r["warnings"])
+    assert r["files"] == len(got) - 1
+    assert r["bytes"] == z.stat().st_size
+    assert r["cut_after_uuid"] == "u-9"
+    assert r["export_note"] is None
+
+    m = manifest_of(z)
+    assert m["format"] == FORMAT and m["format_version"] == FORMAT_VERSION
+    assert m["tool_version"] == __version__ and m["created_at"]
+    assert m["exporter"] == {"username": "a", "computer": "A", "home": str(env.home),
+                             "claude_dir": str(env.claude_dir)}
+    s = m["source"]
+    assert s["sid"] == SID and s["title"] == "My session"
+    assert s["launch_folder"] == str(launch)
+    assert s["folder_name"] == encode_folder_name(str(launch))
+    assert s["memory_root"] == str(launch)
+    assert s["memory_folder_name"] == encode_folder_name(str(launch))
+    assert s["claude_version"] == "2.1.332"
+    assert s["cut_after_uuid"] == "u-9"
+    assert s["cut_mode"] == "end"
+    assert m["options"]["session_only"] is False
+    kinds = {f["path"]: f["kind"] for f in m["files"]}
+    assert kinds["project/a.py"] == "project" and kinds["claude/memory/MEMORY.md"] == "claude"
+    assert all(len(f["sha256"]) == 64 for f in m["files"])
+    assert m["relocations"] == [] and m["excluded"] == []
+    assert m["mcp_servers_used"] == ["github"]
+    assert m["git"] == {"repos": [], "enclosing": None}
+
+
+def test_venv_excluded_node_modules_included(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    write(launch / ".venv" / "pyvenv.cfg", "home = C:\\Python")
+    write(launch / ".venv" / "Lib" / "site.py", "x")
+    write(launch / "tools" / "env2" / "pyvenv.cfg", "home = C:\\Python")
+    write(launch / "node_modules" / "pkg" / "index.js", "module.exports = 1;\n")
+    make_session(env, launch, SID)
+
+    d = export_dry_run(env, opts())
+    assert d["project"]["venvs"] == [".venv", "tools/env2"]
+    assert d["project"]["node_modules_bytes"] == len("module.exports = 1;\n")
+
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    got = names(Path(r["zip"]))
+    assert "project/node_modules/pkg/index.js" in got
+    assert not any(n.startswith(("project/.venv", "project/tools/env2")) for n in got)
+    assert {"path": "project/.venv", "reason": "venv"} in r["excluded"]
+    assert {"path": "project/tools/env2", "reason": "venv"} in r["excluded"]
+
+
+def test_no_node_modules_option(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    write(launch / "node_modules" / "pkg" / "index.js", "12345")
+    write(launch / "web" / "node_modules" / "x" / "y.js", "123")
+    make_session(env, launch, SID)
+
+    d = export_dry_run(env, opts(no_node_modules=True))
+    assert d["project"]["node_modules_bytes"] == 8  # still measured, to show the saving
+    assert d["project"]["files"] == 2
+
+    r = run_export(env, opts(out=out_zip(tmp_path), no_node_modules=True))
+    got = names(Path(r["zip"]))
+    assert not any("node_modules" in n for n in got)
+    assert {"path": "project/node_modules", "reason": "no-node-modules"} in r["excluded"]
+    assert {"path": "project/web/node_modules", "reason": "no-node-modules"} in r["excluded"]
+    assert manifest_of(Path(r["zip"]))["options"]["no_node_modules"] is True
+
+
+def test_git_included(machine, tmp_path):
+    env = machine("a")
+    launch = init_repo(project(tmp_path))
+    git(launch, "worktree", "add", "-q", "-b", "wt-branch", str(launch / "wt"))
+    make_session(env, launch, SID)
+
+    r = run_export(env, opts(out=out_zip(tmp_path, "with.zip")))
+    got = names(Path(r["zip"]))
+    assert "project/.git/HEAD" in got and "project/.git/config" in got
+    assert "project/wt/.git" in got  # worktree link file
+    m = manifest_of(Path(r["zip"]))
+    repos = {x["rel"]: x for x in m["git"]["repos"]}
+    assert set(repos) == {".", "wt"}
+    assert repos["."]["kind"] == "dir" and repos["."]["included"] is True
+    assert repos["wt"]["kind"] == "link" and repos["wt"]["head_branch"] == "wt-branch"
+    assert len(repos["."]["root_commits"]) == 1
+
+    r = run_export(env, opts(out=out_zip(tmp_path, "without.zip"), no_git=True))
+    got = names(Path(r["zip"]))
+    assert not any(n.startswith("project/.git/") for n in got)
+    assert "project/wt/.git" in got  # a .git file is always an ordinary file
+    assert {"path": "project/.git", "reason": "no-git"} in r["excluded"]
+    repos = {x["rel"]: x for x in manifest_of(Path(r["zip"]))["git"]["repos"]}
+    assert repos["."]["included"] is False
+
+
+def test_home_root_forces_session_only(machine, tmp_path):
+    env = machine("a")
+    home = env.home
+    write(home / "a.py", "print('home')")
+    write(home / "Documents" / "big.txt", "x" * 100)
+    make_session(env, home, SID)
+
+    d = export_dry_run(env, opts())
+    assert d["project"]["included"] is False
+    assert d["project"]["reason"] == "home-or-drive-root"
+    assert d["project"]["files"] == 0 and d["repos"] == []
+    assert "home-or-drive-root" in d["warnings"]
+    # Nothing under home comes along by default, so files the session used there are candidates.
+    assert str(home / "a.py") in {c["path"] for c in d["candidates"]}
+
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[home / "a.py"]))
+    got = names(Path(r["zip"]))
+    project_entries = [n for n in got if n.startswith("project/")]
+    assert project_entries == ["project/session-files/a.py"]
+    assert "home-or-drive-root" in r["warnings"]
+    m = manifest_of(Path(r["zip"]))
+    assert m["options"]["session_only"] is True
+    assert m["source"]["project_included"] is False
+    assert m["relocations"] == [{"old_abs": str(home / "a.py"), "new_rel": "session-files\\a.py"}]
+
+
+def test_session_only_option(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    r = run_export(env, opts(out=out_zip(tmp_path), session_only=True))
+    assert not any(n.startswith("project/") for n in names(Path(r["zip"])))
+    assert "home-or-drive-root" not in r["warnings"]
+
+
+def test_enclosing_repo_warning(machine, tmp_path):
+    env = machine("a")
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    git(bare, "init", "-q", "--bare", "-b", "main")
+    repo = init_repo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "main")
+    write(repo / "g.txt", "y")
+    git(repo, "add", "g.txt")
+    git(repo, "commit", "-q", "-m", "second")
+    launch = repo / "sub"
+    write(launch / "c.txt", "c")
+    make_session(env, launch, SID)
+
+    d = export_dry_run(env, opts())
+    assert "enclosing-repo-unpushed:1" in d["warnings"]
+    assert d["enclosing_repo"]["rel_launch"] == "sub"
+
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    assert "enclosing-repo-unpushed:1" in r["warnings"]
+    got = names(Path(r["zip"]))
+    assert "project/c.txt" in got
+    assert not any("/.git/" in n for n in got)
+    enc = manifest_of(Path(r["zip"]))["git"]["enclosing"]
+    assert enc["origin"] == str(bare) and enc["head_branch"] == "main"
+    assert enc["head_commit"] == git(repo, "rev-parse", "HEAD")
+
+
+def test_memory_from_repo_root(machine, tmp_path):
+    env = machine("a")
+    repo = init_repo(tmp_path / "repo")
+    launch = repo / "pkg" / "app"
+    write(launch / "main.py", "x")
+    make_session(env, launch, SID)
+    projects = env.claude_dir / "projects"
+    write(projects / encode_folder_name(str(repo)) / "memory" / "MEMORY.md", "repo memory")
+    write(projects / encode_folder_name(str(launch)) / "memory" / "decoy.md", "launch memory")
+
+    d = export_dry_run(env, opts())
+    assert d["session"]["memory_folder"] == str(projects / encode_folder_name(str(repo)) / "memory")
+
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    z = Path(r["zip"])
+    got = names(z)
+    assert member(z, "claude/memory/MEMORY.md") == b"repo memory"
+    assert "claude/memory/decoy.md" not in got
+    s = manifest_of(z)["source"]
+    assert os.path.samefile(s["memory_root"], repo)
+    assert s["memory_folder_name"] == encode_folder_name(str(repo))
+    assert s["folder_name"] == encode_folder_name(str(launch))
+
+
+def test_memory_falls_back_to_launch_folder(machine, tmp_path):
+    env = machine("a")
+    repo = init_repo(tmp_path / "repo")
+    launch = repo / "pkg"
+    write(launch / "main.py", "x")
+    make_session(env, launch, SID)
+    write(env.claude_dir / "projects" / encode_folder_name(str(launch)) / "memory" / "m.md", "m")
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    assert "claude/memory/m.md" in names(Path(r["zip"]))
+    assert manifest_of(Path(r["zip"]))["source"]["memory_folder_name"] == encode_folder_name(str(launch))
+
+
+# --------------------------------------------------------------------------- outside files
+
+
+def test_external_file_and_dir_relocated(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    notes = write(tmp_path / "outside" / "notes.md", "notes")
+    scratch = tmp_path / "outside" / "scratchpad"
+    write(scratch / "spike" / "make_copy.py", "copy")
+    write(scratch / ".venv" / "pyvenv.cfg", "home = x")  # walked like the project
+
+    o = opts(out=out_zip(tmp_path), include_external=[notes, scratch])
+    d = export_dry_run(env, o)
+    expected = [
+        {"old_abs": str(notes), "new_rel": "session-files\\notes.md"},
+        {"old_abs": str(scratch), "new_rel": "session-files\\scratchpad"},
+    ]
+    assert d["relocations"] == expected
+
+    r = run_export(env, o)
+    got = names(Path(r["zip"]))
+    assert "project/session-files/notes.md" in got
+    assert "project/session-files/scratchpad/spike/make_copy.py" in got
+    assert not any(".venv" in n for n in got)
+    assert r["relocations"] == expected
+    assert manifest_of(Path(r["zip"]))["relocations"] == expected
+    assert member(Path(r["zip"]), "project/session-files/notes.md") == b"notes"
+
+
+def test_session_files_name_clash(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    write(launch / "session-files" / "keep.txt", "the project's own")
+    make_session(env, launch, SID)
+    o = tmp_path / "outside"
+    items = [write(o / "a" / "notes.md"), write(o / "b" / "notes.md"), write(o / "c" / "Notes.md")]
+    write(o / "x" / "data" / "1.txt")
+    write(o / "y" / "data" / "2.txt")
+    items += [o / "x" / "data", o / "y" / "data"]
+
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=items))
+    got = names(Path(r["zip"]))
+    assert "project/session-files/keep.txt" in got
+    assert [x["new_rel"] for x in r["relocations"]] == [
+        "session-files-2\\notes.md",
+        "session-files-2\\notes-2.md",
+        "session-files-2\\Notes-3.md",
+        "session-files-2\\data",
+        "session-files-2\\data-2",
+    ]
+    for n in ("notes.md", "notes-2.md", "Notes-3.md", "data/1.txt", "data-2/2.txt"):
+        assert f"project/session-files-2/{n}" in got
+
+
+def test_external_inside_project_not_relocated(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[launch / "a.py"]))
+    assert r["relocations"] == []
+    assert {"path": str(launch / "a.py"), "reason": "inside-project"} in r["excluded"]
+    assert names(Path(r["zip"])).count("project/a.py") == 1
+
+
+# --------------------------------------------------------------------------- unreadable
+
+
+def test_locked_file_stops_export(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    locked = write(launch / "book.xlsx", "PK fake workbook")
+    make_session(env, launch, SID)
+    out = out_zip(tmp_path)
+
+    with exclusive_lock(locked):
+        d = export_dry_run(env, opts(out=out))
+        assert d["project"]["unreadable"] == ["book.xlsx"]
+        with pytest.raises(ExportError) as ei:
+            run_export(env, opts(out=out))
+    assert str(ei.value) == "unreadable files"
+    assert ei.value.details == [str(locked)]
+    leftovers = list(out.parent.iterdir()) if out.parent.exists() else []
+    assert [p for p in leftovers if p.suffix in (".zip", ".partial")] == []
+
+
+def test_locked_claude_file_stops_export(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    todo = write(env.claude_dir / "todos" / f"{SID}-agent-{SID}.json", "[]")
+    with exclusive_lock(todo):
+        with pytest.raises(ExportError) as ei:
+            run_export(env, opts(out=out_zip(tmp_path)))
+    assert ei.value.details == [str(todo)]
+
+
+def test_skip_unreadable_proceeds(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    locked = write(launch / "book.xlsx", "PK fake workbook")
+    make_session(env, launch, SID)
+
+    with exclusive_lock(locked):
+        r = run_export(env, opts(out=out_zip(tmp_path), skip_unreadable=True))
+    got = names(Path(r["zip"]))
+    assert "project/book.xlsx" not in got and "project/a.py" in got
+    assert {"path": "project/book.xlsx", "reason": "unreadable"} in r["excluded"]
+    assert "unreadable-skipped:1" in r["warnings"]
+
+
+def test_file_locked_during_zip_is_unreadable(machine, tmp_path, monkeypatch):
+    """A file that passes the pre-scan but is locked by the time it is zipped: stop, or (with
+    skip_unreadable) start the zip again without it. Never a broken or partial zip."""
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    real_add = exporter.ZipBuilder.add_file
+    victim = launch / "sub" / "b.txt"
+
+    def lock_then_add(self, src, arcname, kind):
+        if arcname == "project/sub/b.txt" and not locks:
+            locks.append(exclusive_lock(victim).__enter__())
+        return real_add(self, src, arcname, kind)
+
+    monkeypatch.setattr(exporter.ZipBuilder, "add_file", lock_then_add)
+    for skip in (False, True):
+        locks: list[exclusive_lock] = []
+        try:
+            if not skip:
+                with pytest.raises(ExportError) as ei:
+                    run_export(env, opts(out=out_zip(tmp_path)))
+                assert str(ei.value) == "unreadable files"
+                assert ei.value.details == [str(victim)]
+                assert not any(out_zip(tmp_path).parent.glob("*.partial"))
+                assert not out_zip(tmp_path).exists()
+            else:
+                r = run_export(env, opts(out=out_zip(tmp_path), skip_unreadable=True))
+                assert "project/sub/b.txt" not in names(Path(r["zip"]))
+                assert "project/a.py" in names(Path(r["zip"]))
+                assert {"path": "project/sub/b.txt", "reason": "unreadable"} in r["excluded"]
+                assert "unreadable-skipped:1" in r["warnings"]
+        finally:
+            for lk in locks:
+                lk.__exit__(None, None, None)
+
+
+def test_write_failure_is_not_reported_as_unreadable(machine, tmp_path, monkeypatch):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+
+    def disk_full(self, src, arcname, kind):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(exporter.ZipBuilder, "add_file", disk_full)
+    with pytest.raises(ExportError, match="cannot write the zip"):
+        run_export(env, opts(out=out_zip(tmp_path), skip_unreadable=True))
+    assert list(out_zip(tmp_path).parent.iterdir()) == []
+
+
+def test_long_path_in_project(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    deep = launch.joinpath("node_modules", *(f"{c}" * 50 for c in "abcde"))
+    os.makedirs(lp(deep))
+    with open(lp(deep / "index.js"), "wb") as f:
+        f.write(b"deep")
+    assert len(str(deep / "index.js")) > 300
+    make_session(env, launch, SID)
+
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    arc = "project/" + (deep / "index.js").relative_to(launch).as_posix()
+    assert member(Path(r["zip"]), arc) == b"deep"
+
+
+# --------------------------------------------------------------------------- cut and note
+
+
+def test_cut_mode_auto_uses_env(machine, tmp_path, monkeypatch):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID, two_turn_records(launch))
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SID)
+    r = run_export(env, opts(out=out_zip(tmp_path, "live.zip")))
+    assert r["cut_after_uuid"] == "u-4"
+    body = member(Path(r["zip"]), f"claude/transcript/{SID}.jsonl")
+    assert b'"u-4"' in body and b'"u-5"' not in body
+    assert manifest_of(Path(r["zip"]))["source"]["cut_mode"] == "last-prompt"
+    assert r["export_note"] is not None
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "some-other-session")
+    r = run_export(env, opts(out=out_zip(tmp_path, "other.zip")))
+    assert r["cut_after_uuid"] == "u-6"
+    assert manifest_of(Path(r["zip"]))["source"]["cut_mode"] == "end"
+    assert r["export_note"] is None
+
+
+def test_export_note_written(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID, two_turn_records(launch))
+    notes = env.claude_dir / "session-transfer" / "exports"
+
+    r = run_export(env, opts(out=out_zip(tmp_path), cut="last-prompt"))
+    files = list(notes.iterdir())
+    assert len(files) == 1 and re.fullmatch(rf"{SID}-\d{{14}}\.json", files[0].name)
+    assert r["export_note"] == str(files[0])
+    note = json.loads(files[0].read_text(encoding="utf-8"))
+    assert set(note) == {"sid", "cut_after_uuid", "export_prompt_uuid", "export_prompt_id", "exported_at",
+                         "zip_name"}
+    assert note["sid"] == SID
+    assert note["cut_after_uuid"] == "u-4"
+    assert note["export_prompt_uuid"] == "u-5"
+    assert note["export_prompt_id"] == "p-2"
+    assert note["zip_name"] == "x.zip"
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z", note["exported_at"])
+
+    # A second export in the same second must not overwrite the first note.
+    run_export(env, opts(out=out_zip(tmp_path), cut="last-prompt"))
+    assert len(list(notes.iterdir())) == 2
+
+    # cut=end writes no note.
+    r = run_export(env, opts(out=out_zip(tmp_path), cut="end"))
+    assert r["export_note"] is None
+    assert len(list(notes.iterdir())) == 2
+
+
+def test_nothing_to_export(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)  # one turn only: cutting before it leaves nothing
+    with pytest.raises(ExportError, match="nothing to export"):
+        run_export(env, opts(out=out_zip(tmp_path), cut="last-prompt"))
+    assert not out_zip(tmp_path).exists()
+
+
+def test_session_not_found(machine, tmp_path):
+    env = machine("a")
+    with pytest.raises(ExportError, match="session not found"):
+        export_dry_run(env, opts("no-such-session"))
+
+
+def test_half_written_last_line(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    t = make_session(env, launch, SID)
+    with open(t, "ab") as f:
+        f.write(b'{"type":"assistant","uuid":"u-half"')
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    body = member(Path(r["zip"]), f"claude/transcript/{SID}.jsonl")
+    assert b"u-half" not in body and body.endswith(b"\n")
+
+
+# --------------------------------------------------------------------------- output
+
+
+def test_second_export_new_name(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    out = out_zip(tmp_path)
+    zips = [Path(run_export(env, opts(out=out))["zip"]) for _ in range(3)]
+    assert [z.name for z in zips] == ["x.zip", "x-2.zip", "x-3.zip"]
+    assert all(z.is_file() for z in zips)
+    # A leftover .partial also reserves its name.
+    (out.parent / "x-4.partial").write_bytes(b"")
+    assert Path(run_export(env, opts(out=out))["zip"]).name == "x-5.zip"
+
+
+def test_default_output_on_desktop(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    r = run_export(env, opts())
+    z = Path(r["zip"])
+    assert z.parent == env.home / "Desktop"
+    assert re.fullmatch(r"claude-session-myproj-my-session-\d{8}-\d{4}\.zip", z.name)
+
+
+def test_output_zip_inside_project_excluded(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    r = run_export(env, opts(out=launch / "handoff.zip"))
+    got = names(Path(r["zip"]))
+    assert "project/a.py" in got
+    assert not any(n.startswith("project/handoff") for n in got)
+
+
+def test_size_warning(machine, tmp_path, monkeypatch):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    r = run_export(env, opts(out=out_zip(tmp_path, "small.zip")))
+    assert "over-4gb" not in r["warnings"]
+    monkeypatch.setattr(exporter, "WARN_BYTES", 10)
+    r = run_export(env, opts(out=out_zip(tmp_path, "big.zip")))
+    assert "over-4gb" in r["warnings"]
+
+
+def test_verification_failure_removes_zip(machine, tmp_path, monkeypatch):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID, two_turn_records(launch))
+
+    def broken(path, *a, **kw):
+        raise UnsafeZipError("simulated")
+
+    monkeypatch.setattr(exporter, "validate_zip", broken)
+    with pytest.raises(ExportError, match="verification failed"):
+        run_export(env, opts(out=out_zip(tmp_path), cut="last-prompt"))
+    assert list(out_zip(tmp_path).parent.iterdir()) == []
+    assert not (env.claude_dir / "session-transfer").exists()  # no note for a failed export
+
+
+# --------------------------------------------------------------------------- paths and names
+
+
+def test_onedrive_style_launch_folder(machine, tmp_path):
+    env = machine("a")
+    od = tmp_path / "OneDrive - Bastionpoint Technology LLC"
+    launch = od / "Mike's Projects" / "Café notes"
+    write(launch / "Résumé draft.md", "cv")
+    write(launch / "sub dir" / "it's here.txt", "q")
+    ext = write(od / "Shared - it's" / "plan v2.md", "plan")
+    make_session(env, launch, SID)
+
+    d = export_dry_run(env, opts(include_external=[ext]))
+    assert d["session"]["launch_folder"] == str(launch)
+    assert d["project"]["files"] == 2
+
+    r = run_export(env, opts(out=out_zip(tmp_path, "Mike's export.zip"), include_external=[ext]))
+    z = Path(r["zip"])
+    got = names(z)
+    assert "project/Résumé draft.md" in got
+    assert "project/sub dir/it's here.txt" in got
+    assert "project/session-files/plan v2.md" in got
+    with zipfile.ZipFile(z) as zf:
+        assert zf.getinfo("project/Résumé draft.md").flag_bits & 0x800  # UTF-8 name flag
+    s = manifest_of(z)["source"]
+    assert s["launch_folder"] == str(launch)
+    assert s["folder_name"] == encode_folder_name(str(launch))
+    assert r["relocations"] == [{"old_abs": str(ext), "new_rel": "session-files\\plan v2.md"}]
+
+
+def test_unsafe_names_excluded(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    write(launch / "draft~1.md", "looks like an 8.3 alias")
+    write(launch / "old~2" / "x.txt", "inside an unsafe folder")
+    make_session(env, launch, SID)
+
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    got = names(Path(r["zip"]))
+    assert "project/a.py" in got
+    assert not any("~" in n for n in got)
+    reasons = {e["path"]: e["reason"] for e in r["excluded"]}
+    assert reasons["project/draft~1.md"].startswith("unsafe-name: ")
+    assert reasons["project/old~2"].startswith("unsafe-name: ")
+
+
+def test_junction_skipped(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    target = write(tmp_path / "elsewhere" / "secret.txt", "s").parent
+    link = launch / "linked"
+    res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    if res.returncode != 0:
+        pytest.skip("cannot create junction")
+    make_session(env, launch, SID)
+
+    d = export_dry_run(env, opts())
+    assert d["project"]["reparse_points"] == ["linked"]
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    assert not any(n.startswith("project/linked") for n in names(Path(r["zip"])))
+    assert {"path": "project/linked", "reason": "reparse-point"} in r["excluded"]
+
+
+def test_claude_dir_inside_project_pruned(machine, tmp_path):
+    """A launch folder above home (e.g. C:\\Users) must not pull in the Claude dir."""
+    env = machine("a")
+    launch = env.home.parent  # .../a/Users
+    write(env.home / "work.txt", "w")
+    make_session(env, launch, SID)
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    got = names(Path(r["zip"]))
+    assert "project/a/work.txt" in got
+    assert not any(n.startswith("project/a/.claude") for n in got)
+    assert {"path": "project/a/.claude", "reason": "claude-dir"} in r["excluded"]
