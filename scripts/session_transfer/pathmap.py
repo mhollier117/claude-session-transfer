@@ -57,6 +57,30 @@ class PathMap:
     def __bool__(self) -> bool:
         return bool(self._pairs)
 
+    def needles(self) -> list[bytes]:
+        """Byte strings for a cheap prefilter (ruling R1): a line whose lower-cased bytes hold
+        none of them cannot contain any old path, so it needs no parsing.
+
+        One needle per effective old prefix: its last component, lower-cased. bytes.lower() only
+        folds ASCII while the path regex folds all of Unicode, so a non-ASCII component yields its
+        longest ASCII run instead, and a component with none (or a bare drive, whose Git Bash form
+        has no colon) yields b"", which matches every line, so the prefilter is never wrong.
+        """
+        out: list[bytes] = []
+        for old, _new in self._pairs:
+            parts = _components(old)
+            comp = parts[-1].lower() if parts else ""
+            if _DRIVE.match(comp):
+                needle = b""
+            elif comp.isascii():
+                needle = comp.encode("ascii")
+            else:
+                runs = re.findall(r"[\x00-\x7f]+", comp)
+                needle = max(runs, key=len).encode("ascii") if runs else b""
+            if needle not in out:
+                out.append(needle)
+        return out
+
     def _build(self) -> re.Pattern[str]:
         alts: list[str] = []
         for i, (old, _new) in enumerate(self._pairs):

@@ -125,3 +125,15 @@ def test_left_boundary_negatives():
     m = pm()
     for s in (r"xC:\a\proj", "/mnt/c/a/proj", r"\xC:\a\proj", r"\\xC:\\a\\proj"):
         assert m.map_text(s) == s
+
+
+def test_needles():
+    p = PathMap([(r"C:\a\Proj", r"D:\w\x"), (r"C:\a\Other\Sub", r"D:\w\y"), (r"E:\q\proj", r"F:\z")])
+    assert p.needles() == [b"sub", b"proj"]
+
+
+def test_needles_unicode_and_drive():
+    assert PathMap([(r"C:\a\Ünï", r"D:\x")]).needles() == [b"n"]
+    assert PathMap([(r"C:\a\ÜÜ", r"D:\x")]).needles() == [b""]
+    assert PathMap([("C:\\", "D:\\")]).needles() == [b""]
+    assert PathMap([]).needles() == []
