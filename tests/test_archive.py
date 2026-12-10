@@ -616,3 +616,81 @@ def test_extract_empty_file(tmp_path):
     staging = tmp_path / "st"
     extract_verified(zp, validate_zip(zp), staging)
     assert (staging / "project" / "empty.txt").read_bytes() == b""
+
+
+# ---------------------------------------------------------------- 8.3 aliases, corrupt input
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["GIT~1", "LONGFI~1.TXT", "AB12C3~1", "PROGRA~1", "GITIGN~1", "LONGDI~1", "git~12"],
+)
+def test_reject_8_3_short_names(tmp_path, name):
+    with pytest.raises(UnsafeZipError, match="8.3"):
+        validate_zip(_only_entry(tmp_path, f"project/{name}"))
+    with pytest.raises(UnsafeZipError, match="8.3"):
+        validate_zip(_only_entry(tmp_path, f"project/{name}/sub/x.txt"))
+
+
+@pytest.mark.parametrize("name", ["foo.txt~", "a~b.txt", ".git", "notes~", "backup~old.txt", "tilde~1abc"])
+def test_accept_names_that_only_resemble_short_names(tmp_path, name):
+    zp = craft(tmp_path / "ok.zip", [(f"project/{name}", b"1")])
+    assert validate_zip(zp)["files"][0]["path"] == f"project/{name}"
+
+
+def test_reject_dir_alias_into_git_hooks(tmp_path):
+    with pytest.raises(UnsafeZipError, match="8.3"):
+        validate_zip(_only_entry(tmp_path, "project/GIT~1/hooks/post-checkout"))
+
+
+def test_builder_rejects_short_name_alias(tmp_path):
+    with ZipBuilder(tmp_path / "o.zip") as zb:
+        with pytest.raises(UnsafeZipError, match="8.3"):
+            zb.add_bytes(b"x", "project/LONGFI~1.TXT", "project")
+
+
+def _corrupt_first_data_byte(zip_path: Path, entry: str) -> None:
+    with zipfile.ZipFile(zip_path) as zf:
+        zi = zf.getinfo(entry)
+        off = zi.header_offset
+    raw = bytearray(zip_path.read_bytes())
+    nlen, elen = struct.unpack("<HH", raw[off + 26 : off + 30])
+    raw[off + 30 + nlen + elen] = 0xFF  # BFINAL=1, BTYPE=3: an invalid DEFLATE block
+    zip_path.write_bytes(bytes(raw))
+
+
+def test_corrupt_deflate_entry_raises_unsafe(tmp_path):
+    zp = craft(tmp_path / "o.zip", [("project/a.txt", b"hello world " * 200)])
+    manifest = validate_zip(zp)
+    _corrupt_first_data_byte(zp, "project/a.txt")
+    staging = tmp_path / "st"
+    with pytest.raises(UnsafeZipError, match="corrupt"):
+        extract_verified(zp, manifest, staging)
+    assert not staging.exists()
+
+
+def test_corrupt_deflate_manifest_raises_unsafe(tmp_path):
+    zp = craft(tmp_path / "o.zip", [("project/a.txt", b"hello world " * 200)])
+    _corrupt_first_data_byte(zp, "manifest.json")
+    with pytest.raises(UnsafeZipError, match="manifest"):
+        read_manifest(zp)
+    with pytest.raises(UnsafeZipError, match="manifest"):
+        validate_zip(zp)
+
+
+def test_non_utf8_name_with_utf8_flag_raises_unsafe(tmp_path):
+    zp = craft(tmp_path / "o.zip", [("project/é.txt", b"x")])
+    raw = zp.read_bytes()
+    assert raw.count("é".encode()) == 2  # local + central header
+    zp.write_bytes(raw.replace("é".encode(), b"\xff\xfe"))
+    with pytest.raises(UnsafeZipError):
+        validate_zip(zp)
+    with pytest.raises(UnsafeZipError):
+        read_manifest(zp)
+
+
+def test_reject_name_over_255_utf16_units(tmp_path):
+    with pytest.raises(UnsafeZipError, match="255"):
+        validate_zip(_only_entry(tmp_path, "project/" + "\U0001f600" * 200))
+    ok = "project/" + "a" * 255
+    assert validate_zip(_only_entry(tmp_path, ok))["files"][0]["path"] == ok

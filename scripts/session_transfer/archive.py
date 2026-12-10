@@ -15,6 +15,7 @@ import shutil
 import stat
 import time
 import zipfile
+import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -87,12 +88,16 @@ def check_entry_name(name: str) -> None:
             raise bad("'.' path component")
         if comp.endswith(".") or comp.endswith(" "):
             raise bad(f"component {comp!r} has a trailing dot or space (Windows strips it)")
-        if len(comp) > 255:
-            raise bad("component longer than 255 characters")
+        if len(comp.encode("utf-16-le")) // 2 > 255:
+            raise bad("component longer than 255 UTF-16 units")
         if any(c in _BAD_CHARS for c in comp):
             raise bad(f"component {comp!r} has a character Windows does not allow")
-        if comp.split(".", 1)[0].rstrip(" ").upper() in _RESERVED:
+        stem, _, ext = comp.partition(".")
+        if stem.rstrip(" ").upper() in _RESERVED:
             raise bad(f"reserved device name {comp!r}")
+        if len(stem) <= 8 and len(ext) <= 3 and re.search(r"~[0-9]+$", stem):
+            # 8.3 aliases (GIT~1) can resolve to an existing folder or file such as .git
+            raise bad(f"component {comp!r} looks like an 8.3 short name")
 
 
 def _is_symlink_attr(zi: zipfile.ZipInfo) -> bool:
@@ -220,7 +225,7 @@ class ZipBuilder:
 def _open_zip(zip_path: Path) -> zipfile.ZipFile:
     try:
         return zipfile.ZipFile(lp(zip_path), "r")
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError) as e:
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, ValueError) as e:
         raise UnsafeZipError(f"not a readable zip file: {e}") from e
 
 
@@ -237,7 +242,7 @@ def _read_manifest(zf: zipfile.ZipFile) -> dict:
         if len(raw) > _MAX_MANIFEST_BYTES:
             raise UnsafeZipError(f"{MANIFEST_NAME} is implausibly large")
         manifest = json.loads(raw.decode("utf-8"))
-    except (zipfile.BadZipFile, UnicodeDecodeError, ValueError, RuntimeError, NotImplementedError) as e:
+    except (zipfile.BadZipFile, zlib.error, UnicodeDecodeError, ValueError, RuntimeError, NotImplementedError) as e:
         raise UnsafeZipError(f"{MANIFEST_NAME} cannot be read: {e}") from e
     if not isinstance(manifest, dict):
         raise UnsafeZipError(f"{MANIFEST_NAME} is not a JSON object")
@@ -397,7 +402,7 @@ def _extract_one(zf: zipfile.ZipFile, zi: zipfile.ZipInfo, e: dict, dest: Path) 
                     raise UnsafeZipError(f"size mismatch for {zi.filename!r}: more than {want_size} bytes")
                 h.update(chunk)
                 fout.write(chunk)
-    except (zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError) as ex:
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError) as ex:
         raise UnsafeZipError(f"corrupt entry {zi.filename!r}: {ex}") from ex
     if written != want_size:
         raise UnsafeZipError(f"size mismatch for {zi.filename!r}: got {written} bytes, manifest says {want_size}")
