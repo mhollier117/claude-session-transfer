@@ -252,7 +252,6 @@ def test_write_cut_copy_keeps_title(machine, tmp_path):
 
 def test_write_cut_copy_drops_dangling_last_prompt(machine, tmp_path):
     records = [
-        {"type": "summary", "summary": "old", "leafUuid": "elsewhere"},
         user("p1", "A"),
         assistant("a1", parent="p1"),
         {"type": "last-prompt", "lastPrompt": "x", "leafUuid": "a1"},
@@ -262,13 +261,31 @@ def test_write_cut_copy_drops_dangling_last_prompt(machine, tmp_path):
     ]
     _, p = sess(machine, tmp_path, records)
     cut = find_cut(p, "last-prompt")
-    assert cut.keep_lines == 5
+    assert cut.keep_lines == 4
     dst = tmp_path / "cut.jsonl"
     n = write_cut_copy(p, dst, cut)
     kinds = [json.loads(line) for line in raw_lines(dst)]
     assert n == len(kinds) == 3
     assert [k["type"] for k in kinds] == ["user", "assistant", "last-prompt"]
     assert kinds[2]["leafUuid"] == "a1"
+
+
+def test_write_cut_copy_keeps_foreign_summary(machine, tmp_path):
+    records = [
+        {"type": "summary", "summary": "from an older session", "leafUuid": "elsewhere"},
+        user("p1", "A"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", parent="a1"),
+        assistant("a2", parent="p2"),
+        {"type": "summary", "summary": "into the tail", "leafUuid": "a2"},
+    ]
+    _, p = sess(machine, tmp_path, records)
+    cut = find_cut(p, "last-prompt")
+    dst = tmp_path / "cut.jsonl"
+    write_cut_copy(p, dst, cut)
+    out = raw_lines(dst)
+    assert out == raw_lines(p)[:3]
+    assert json.loads(out[0])["leafUuid"] == "elsewhere"
 
 
 # ---------------------------------------------------------------- uuids, tail, title, mcp

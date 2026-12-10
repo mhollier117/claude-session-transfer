@@ -208,23 +208,24 @@ def find_cut(path: Path, mode: str) -> CutPoint:
 def write_cut_copy(src: Path, dst: Path, cut: CutPoint) -> int:
     """Write lines < keep_lines of src to dst; return the number of lines written.
 
-    Kept lines are copied byte for byte, except last-prompt/summary records whose leafUuid is
-    not a kept uuid. The last custom-title, ai-title, agent-name and tag records of the dropped
+    Kept lines are copied byte for byte, except last-prompt/summary records whose leafUuid is a
+    uuid of the dropped tail (the cut made them dangle). A leafUuid found nowhere in the file,
+    as in the summaries a resumed transcript carries from older sessions, is kept. The last custom-title, ai-title, agent-name and tag records of the dropped
     tail are appended so a rename done in the export turn survives.
     """
-    kept_uuids: set[str] = set()
+    tail_uuids: set[str] = set()
     tail_last: dict[str, tuple[int, bytes]] = {}
     for n, raw, obj in iter_records(src):
         if not raw.endswith(b"\n"):
             break
         if obj is None:
             continue
-        if n < cut.keep_lines:
+        if n >= cut.keep_lines:
             u = _uuid(obj)
             if u:
-                kept_uuids.add(u)
-        elif obj.get("type") in _TITLE_TYPES:
-            tail_last[obj["type"]] = (n, raw)
+                tail_uuids.add(u)
+            if obj.get("type") in _TITLE_TYPES:
+                tail_last[obj["type"]] = (n, raw)
 
     written = 0
     with open(dst, "wb") as out:
@@ -235,7 +236,7 @@ def write_cut_copy(src: Path, dst: Path, cut: CutPoint) -> int:
                 obj = _parse(raw)
                 if obj and obj.get("type") in ("last-prompt", "summary"):
                     leaf = obj.get("leafUuid")
-                    if isinstance(leaf, str) and leaf and leaf not in kept_uuids:
+                    if isinstance(leaf, str) and leaf and leaf in tail_uuids:
                         continue
             out.write(raw)
             written += 1
