@@ -195,11 +195,30 @@ def _refs(repo_dir: Path, prefix: str) -> list[str]:
     return out.splitlines() if out else []
 
 
-def fetch_into(repo_dir: Path, source_repo_dir: Path, label: str) -> list[str]:
-    """Fetch every branch of source into refs/remotes/import-<label>/*; returns the refs created."""
-    git("fetch", "--no-tags", str(source_repo_dir), f"+refs/heads/*:refs/remotes/import-{label}/*",
-        cwd=repo_dir)
-    return _refs(repo_dir, f"refs/remotes/import-{label}/")
+def ref_label(label: str) -> str:
+    """Make any string (e.g. a Windows username with spaces) safe as part of a ref name."""
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", label)
+    while ".." in s or "--" in s:
+        s = s.replace("..", ".").replace("--", "-")
+    s = s.strip(".-_")
+    if s.endswith(".lock"):
+        s = s[: -len(".lock")]
+    s = s[:40].strip(".-_")
+    return s or "user"
+
+
+def fetch_into(repo_dir: Path, source_repo_dir: Path, label: str) -> tuple[str, list[str]]:
+    """Fetch every branch of source into refs/remotes/import-<ref_label(label)>/*.
+
+    Returns (prefix, refs): the sanitised ref prefix used (with trailing "/", for undo) and every ref
+    currently under it. That includes stale refs from an earlier import with the same label, because
+    the fetch does not prune; it is not only the refs this call created.
+    """
+    prefix = f"refs/remotes/import-{ref_label(label)}/"
+    if git("check-ref-format", f"{prefix}x", cwd=repo_dir, check=False).returncode != 0:
+        raise ValueError(f"label {label!r} does not give a valid ref name ({prefix!r})")
+    git("fetch", "--no-tags", str(source_repo_dir), f"+refs/heads/*:{prefix}*", cwd=repo_dir)
+    return prefix, _refs(repo_dir, prefix)
 
 
 def delete_refs(repo_dir: Path, prefix: str) -> int:

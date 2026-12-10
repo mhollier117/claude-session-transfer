@@ -178,7 +178,8 @@ def test_fetch_into_creates_import_refs(tmp_path):
     run(src, "tag", "v1")
     run(src, "branch", "feature/x")
     dest = init_repo(tmp_path / "dest")
-    refs = gitops.fetch_into(dest, src, "abc")
+    prefix, refs = gitops.fetch_into(dest, src, "abc")
+    assert prefix == "refs/remotes/import-abc/"
     assert sorted(refs) == ["refs/remotes/import-abc/feature/x", "refs/remotes/import-abc/main"]
     assert run(dest, "rev-parse", "refs/remotes/import-abc/main") == run(src, "rev-parse", "main")
     assert run(dest, "tag", "-l") == ""  # --no-tags
@@ -188,6 +189,21 @@ def test_fetch_into_creates_import_refs(tmp_path):
     assert gitops.delete_refs(dest, "refs/remotes/import-abc/") == 0
     with pytest.raises(ValueError):
         gitops.delete_refs(dest, "refs/heads/")
+
+
+@pytest.mark.parametrize("label,slug", [
+    ("John Smith", "John-Smith"), ("a..b", "a.b"), ("x~1", "x-1"), ("a:b", "a-b"),
+    ("", "user"), ("  ", "user"), ("-._", "user"), ("x.lock", "x"), ("a" * 60, "a" * 40),
+    ("Jürgen O'Neil", "J-rgen-O-Neil"),
+])
+def test_fetch_into_sanitises_label(tmp_path, label, slug):
+    assert gitops.ref_label(label) == slug
+    src = init_repo(tmp_path / "src")
+    dest = init_repo(tmp_path / "dest")
+    prefix, refs = gitops.fetch_into(dest, src, label)
+    assert prefix == f"refs/remotes/import-{slug}/"
+    assert refs == [f"{prefix}main"]
+    assert gitops.delete_refs(dest, prefix) == 1
 
 
 def test_hooks_never_run(tmp_path):
