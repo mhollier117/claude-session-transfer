@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -99,7 +98,18 @@ class RewriteStats:
     lines_out: int = 0
     changed: int = 0
     dropped: int = 0
+    # Lines the rewrite parsed and failed to parse. A broken line that the prefilter skips (it ends
+    # in "}\n", holds no needle, no escape and so on) is copied unchanged but never parsed, so it
+    # is not counted. Blank and whitespace-only lines are copied and not counted.
     invalid: int = 0
+
+
+# JSON escape of a printable ASCII character (\u0020-\u007f): the parsed text may hold a path,
+# a key or a type name that the raw bytes do not show.
+_ESCAPED_ASCII = re.compile(rb"\\u00[2-7][0-9a-fA-F]")
+# UTF-8 of the four non-ASCII characters that re.IGNORECASE folds to ASCII letters
+# (U+0130, U+0131, U+017F, U+212A); the path regex may match a path written with them.
+_FOLDING_CHARS = (b"\xc4\xb0", b"\xc4\xb1", b"\xc5\xbf", b"\xe2\x84\xaa")
 
 
 def _drop_regex(drop_types: frozenset[str]) -> re.Pattern[bytes] | None:
@@ -130,7 +140,15 @@ def rewrite_jsonl(
     *,
     new_sid: str | None = None,
     drop_types: frozenset = DROP_TYPES,
+    _prefilter: bool = True,
 ) -> RewriteStats:
+    """Rewrite a transcript line by line. Unchanged lines keep their original bytes.
+
+    A byte prefilter skips parsing for a line that cannot change (no needle, no escaped ASCII,
+    no folding character, no drop type, no sessionId when new_sid is set) and that ends in
+    "}\n" or "}\r\n". It never changes the output bytes. `stats.invalid` counts lines that were
+    parsed and failed to parse; see RewriteStats. `_prefilter=False` is for tests.
+    """
     stats = RewriteStats()
     needles = pm.needles()
     drop_re = _drop_regex(drop_types)
@@ -140,21 +158,19 @@ def rewrite_jsonl(
         with open(src, "rb") as fin, open(tmp, "wb") as fout:
             for raw in fin:
                 stats.lines_in += 1
-                # The prefilter is an optimisation only: a line skips parsing when nothing in it
-                # could be changed or dropped, which is exactly when parse-and-compare would
-                # write the original bytes back.
-                # A line that is not shaped like an object (a cut-off write) is always parsed,
-                # so that it is counted as invalid.
-                if not needles or not any(n in raw.lower() for n in needles):
-                    if (
-                        raw[:1] == b"{"
-                        and raw.rstrip().endswith(b"}")
-                        and (sid_marker is None or sid_marker not in raw)
-                        and (drop_re is None or not drop_re.search(raw))
-                    ):
-                        fout.write(raw)
-                        stats.lines_out += 1
-                        continue
+                if (
+                    _prefilter
+                    and raw[:1] == b"{"
+                    and (raw.endswith(b"}\n") or raw.endswith(b"}\r\n"))
+                    and not (needles and any(n in raw.lower() for n in needles))
+                    and not _ESCAPED_ASCII.search(raw)
+                    and not any(c in raw for c in _FOLDING_CHARS)
+                    and (sid_marker is None or sid_marker not in raw)
+                    and (drop_re is None or not drop_re.search(raw))
+                ):
+                    fout.write(raw)
+                    stats.lines_out += 1
+                    continue
                 if not raw.strip():
                     fout.write(raw)
                     stats.lines_out += 1
@@ -223,20 +239,11 @@ def verify_jsonl(
         else:
             more += 1
 
-    src_ids: Counter[tuple[str, str]] = Counter()
-    dst_ids: Counter[tuple[str, str]] = Counter()
     kept = 0
     dst_count = 0
     try:
         with open(src, "rb") as fs, open(dst, "rb") as fd:
             dst_lines = iter(fd)
-
-            def count_ids(obj: Any, into: Counter) -> None:
-                if isinstance(obj, dict):
-                    for key in ("uuid", "parentUuid"):
-                        v = obj.get(key)
-                        if isinstance(v, str):
-                            into[(key, v)] += 1
 
             for n, sraw in enumerate(fs, 1):
                 ok, sobj = _parse(sraw) if sraw.strip() else (False, None)
@@ -255,8 +262,6 @@ def verify_jsonl(
                 if not dok:
                     err(f"source line {n}: output line is not valid JSON")
                     continue
-                count_ids(sobj, src_ids)
-                count_ids(dobj, dst_ids)
                 try:
                     expected = transform_record(sobj, pm, new_sid)
                 except Exception as e:  # noqa: BLE001 - report, never raise
@@ -268,6 +273,11 @@ def verify_jsonl(
                 _collect_protected(dobj, dp)
                 if sp != dp:
                     err(f"source line {n}: thinking block or signature changed")
+                if isinstance(sobj, dict) and any(
+                    sobj.get(k) != (dobj.get(k) if isinstance(dobj, dict) else None)
+                    for k in ("uuid", "parentUuid")
+                ):
+                    err(f"source line {n}: uuid/parentUuid changed")
                 if dobj != expected:
                     err(f"source line {n}: output differs from the expected transform")
                 if isinstance(sobj, dict) and isinstance(sobj.get("cwd"), str):
@@ -282,8 +292,6 @@ def verify_jsonl(
 
     if dst_count != kept:
         err(f"line count: output has {dst_count}, expected {kept} (source minus dropped)")
-    if src_ids != dst_ids:
-        err("uuid/parentUuid multisets differ between source and output")
     if more:
         errors.append(f"... and {more} more errors")
     return errors

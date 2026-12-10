@@ -59,24 +59,26 @@ class PathMap:
 
     def needles(self) -> list[bytes]:
         """Byte strings for a cheap prefilter (ruling R1): a line whose lower-cased bytes hold
-        none of them cannot contain any old path, so it needs no parsing.
+        none of them cannot contain an old path written in plain ASCII or UTF-8.
 
-        One needle per effective old prefix: its last component, lower-cased. bytes.lower() only
-        folds ASCII while the path regex folds all of Unicode, so a non-ASCII component yields its
-        longest ASCII run instead, and a component with none (or a bare drive, whose Git Bash form
-        has no colon) yields b"", which matches every line, so the prefilter is never wrong.
+        One needle per effective old prefix: its last component, lower-cased. A non-ASCII
+        component yields its longest ASCII run (taken from the original-case name, then lower-cased
+        as bytes), and a component with none, or a bare drive (its Git Bash form has no colon),
+        yields b"", which matches every line. This alone is not enough for exactness: the path
+        regex also folds U+0130, U+0131, U+017F and U+212A to ASCII letters and a line can write a
+        letter as a JSON escape. The caller (jsonl.rewrite_jsonl) guards both.
         """
         out: list[bytes] = []
         for old, _new in self._pairs:
             parts = _components(old)
-            comp = parts[-1].lower() if parts else ""
+            comp = parts[-1] if parts else ""
             if _DRIVE.match(comp):
                 needle = b""
             elif comp.isascii():
-                needle = comp.encode("ascii")
+                needle = comp.lower().encode("ascii")
             else:
                 runs = re.findall(r"[\x00-\x7f]+", comp)
-                needle = max(runs, key=len).encode("ascii") if runs else b""
+                needle = max(runs, key=len).lower().encode("ascii") if runs else b""
             if needle not in out:
                 out.append(needle)
         return out

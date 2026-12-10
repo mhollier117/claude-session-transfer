@@ -285,3 +285,71 @@ def test_binary_file_copied(world, tmp_path):
     src.write_bytes(b"\xff\xfe\x00" + str(old).encode())
     assert rewrite_text_file(src, dst, pm) is False
     assert dst.read_bytes() == src.read_bytes()
+
+
+def _both(pm, data: bytes, tmp_path, new_sid=None):
+    src = tmp_path / "in.jsonl"
+    src.write_bytes(data)
+    on, off = tmp_path / "on.jsonl", tmp_path / "off.jsonl"
+    s_on = rewrite_jsonl(src, on, pm, new_sid=new_sid)
+    s_off = rewrite_jsonl(src, off, pm, new_sid=new_sid, _prefilter=False)
+    return on.read_bytes(), off.read_bytes(), s_on, s_off
+
+
+def _esc(p) -> str:
+    return str(p).replace("\\", "\\\\")
+
+
+def test_prefilter_differential(machine, tmp_path):
+    a = machine("a")
+    new = a.home / "newproj"
+    K, DOTI = "K", "İ"
+    plain = b'{"type":"user","uuid":"x","message":{"content":"nothing"}}\n'
+    ansi = b'{"type":"user","message":{"content":"\\u001b[0m done"}}\n'
+    cases = []  # (old folder name, lines, new_sid)
+    old = a.home / "oldproj"
+    cases.append(("oldproj", [
+        plain, ansi, b"\n", b'{"a":1}\r\n',
+        ('{"cwd":"' + _esc(old).replace("oldproj", "old\u0070roj") + '"}\n').encode(),  # escaped letter
+        b'{"type":"session\\u002downer","a":1}\n',  # escaped drop type
+        b'{"session\\u0049d":"old","x":1}\n',  # escaped sessionId key
+        b'{"a":{"b":1}',  # unterminated final line, no newline
+    ], NEW_SID))
+    low = a.home / "kit"
+    cases.append(("kit", [
+        plain, ('{"cwd":"' + _esc(low).replace("kit", K + "it") + '"}\n').encode("utf-8"),
+    ], None))
+    cases.append(("Kit", [
+        plain, ('{"cwd":"' + _esc(a.home / "kit") + '"}\n').encode("utf-8"),
+    ], None))
+    cases.append((DOTI + "x", [
+        plain, ('{"cwd":"' + _esc(a.home / "ix") + '"}\n').encode("utf-8"),
+    ], None))
+    cases.append(("proj", [plain, ('{"cwd":"' + _esc(a.home / "PROJ") + '"}\n').encode()], None))
+    for name, lines, sid in cases:
+        pm = PathMap([(str(a.home / name), str(new))])
+        on, off, s_on, s_off = _both(pm, b"".join(lines), tmp_path, sid)
+        assert on == off, name
+        assert s_on == s_off, name
+
+
+def test_prefilter_invalid_counts_parsed_lines_only(world, tmp_path):
+    _a, _old, _new, pm = world
+    # an unterminated final line is always parsed, so it is counted
+    _on, _off, s_on, _ = _both(pm, b'{"a":1}\n{"a":{"b":1}', tmp_path)
+    assert s_on.invalid == 1
+    # a broken mid-file line ending in "}\n" may be skipped: bytes stay identical, count may differ
+    data = b'{"a":{"b":1}\n{"a":1}\n'
+    on, off, _s_on, _s_off = _both(pm, data, tmp_path)
+    assert on == off == data
+
+
+def test_verify_detects_uuid_change(world):
+    a, old, _new, pm = world
+    src = make_session(a, old, SID)
+    dst = src.with_name("out.jsonl")
+    rewrite_jsonl(src, dst, pm)
+    data = dst.read_bytes()
+    assert b'"uuid":"u-2"' in data
+    dst.write_bytes(data.replace(b'"uuid":"u-2"', b'"uuid":"u-9"', 1))
+    assert any("uuid" in e for e in verify_jsonl(src, dst, pm))
