@@ -1,0 +1,504 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from session_transfer.env import encode_folder_name
+from session_transfer.transcript import (
+    CutPoint,
+    external_candidates,
+    export_tail_uuids,
+    find_cut,
+    find_sessions,
+    is_real_user_prompt,
+    iter_records,
+    launch_cwd,
+    list_sessions,
+    mcp_servers_used,
+    message_uuids,
+    session_title,
+    write_cut_copy,
+)
+import session_transfer.transcript as transcript_mod
+
+from conftest import make_session
+
+TS = "2026-12-10T10:00:00.000Z"
+
+
+def user(uuid, pid, content="hello", parent=None, **extra):
+    rec = {"type": "user", "uuid": uuid, "parentUuid": parent, "timestamp": TS,
+           "message": {"role": "user", "content": content}}
+    if pid is not None:
+        rec["promptId"] = pid
+    rec.update(extra)
+    return rec
+
+
+def tool_result(uuid, pid, tool_id="t1"):
+    return user(uuid, pid, [{"type": "tool_result", "tool_use_id": tool_id, "content": "ok"}])
+
+
+def assistant(uuid, blocks=None, parent=None):
+    return {"type": "assistant", "uuid": uuid, "parentUuid": parent, "timestamp": TS,
+            "message": {"role": "assistant",
+                        "content": blocks if blocks is not None else [{"type": "text", "text": "hi"}]}}
+
+
+def tool_use(name, tool_id="t1", **inp):
+    return {"type": "tool_use", "id": tool_id, "name": name, "input": inp}
+
+
+def raw_lines(path: Path) -> list[bytes]:
+    return path.read_bytes().splitlines(keepends=True)
+
+
+def sess(machine, tmp_path, records, sid="s1"):
+    env = machine("alice")
+    return env, make_session(env, tmp_path / "proj", sid, records)
+
+
+# ---------------------------------------------------------------- sessions / records
+
+
+def test_find_sessions_multiple_folders(machine, tmp_path):
+    env = machine("alice")
+    a = make_session(env, tmp_path / "one", "sid-1", [user("u1", "p1")])
+    b = make_session(env, tmp_path / "two", "sid-1", [user("u1", "p1")])
+    make_session(env, tmp_path / "two", "other", [user("u1", "p1")])
+    found = find_sessions(env.claude_dir, "sid-1")
+    assert sorted(s.transcript for s in found) == sorted([a, b])
+    for s in found:
+        assert s.sid == "sid-1"
+        assert s.project_dir == s.transcript.parent
+        assert s.session_dir == s.project_dir / "sid-1"
+    assert find_sessions(env.claude_dir, "missing") == []
+    assert find_sessions(env.claude_dir, "..\\x") == []
+
+
+def test_iter_records_numbers_bytes_and_bad_lines(tmp_path):
+    p = tmp_path / "t.jsonl"
+    p.write_bytes(b'{"a":1}\nnot json\n[1,2]\n\n{"b":2}\n{"half":')
+    out = list(iter_records(p))
+    assert [n for n, _, _ in out] == [0, 1, 2, 3, 4, 5]
+    assert out[0][1] == b'{"a":1}\n' and out[0][2] == {"a": 1}
+    assert out[1][2] is None and out[2][2] is None and out[3][2] is None
+    assert out[4][2] == {"b": 2}
+    assert out[5][1] == b'{"half":' and out[5][2] is None
+
+
+def test_launch_cwd_prefers_matching_folder(tmp_path):
+    here = tmp_path / "here"
+    other = tmp_path / "elsewhere"
+    p = tmp_path / "t.jsonl"
+    recs = [{"type": "x"}, {"cwd": str(other)}, {"cwd": str(here)}, {"cwd": str(other)}]
+    p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    assert launch_cwd(p, encode_folder_name(str(here))) == (str(here), True)
+    assert launch_cwd(p, "no-match") == (str(other), False)
+    empty = tmp_path / "e.jsonl"
+    empty.write_text('{"type":"x"}\n', encoding="utf-8")
+    assert launch_cwd(empty, "x") == (None, False)
+
+
+def test_is_real_user_prompt():
+    assert is_real_user_prompt(user("u", "p", "hi"))
+    assert is_real_user_prompt(user("u", "p", [{"type": "text", "text": "hi"}]))
+    assert is_real_user_prompt(user("u", "p", [{"type": "image"}, {"type": "text", "text": "hi"}]))
+    assert not is_real_user_prompt(user("u", "p", ""))
+    assert not is_real_user_prompt(user("u", "p", []))
+    assert not is_real_user_prompt(user("u", "p", [{"type": "image"}]))
+    assert not is_real_user_prompt(tool_result("u", "p"))
+    assert not is_real_user_prompt(user("u", "p", [{"type": "text", "text": "x"},
+                                                   {"type": "tool_result", "tool_use_id": "t"}]))
+    for flag in ("isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"):
+        assert not is_real_user_prompt(user("u", "p", "hi", **{flag: True}))
+    assert not is_real_user_prompt(assistant("a"))
+    assert not is_real_user_prompt({"type": "user", "message": "nope"})
+
+
+# ---------------------------------------------------------------- cut
+
+
+def test_cut_before_last_prompt(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A", "first"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "export please", parent="a1"),
+        assistant("a2", [tool_use("Bash", command="x")], parent="p2"),
+    ])
+    cut = find_cut(p, "last-prompt")
+    assert cut == CutPoint(keep_lines=2, cut_after_uuid="a1", export_prompt_uuid="p2", export_prompt_id="B")
+
+
+def test_cut_turn_with_skill_body_and_tool_results(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        {"type": "file-history-snapshot", "messageId": "p1", "snapshot": {"trackedFileBackups": {}}},
+        user("p1", "A", "first"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "export please", parent="a1"),
+        assistant("a2", [tool_use("Skill", skill="x")], parent="p2"),
+        user("m1", "B", "skill body", parent="a2", isMeta=True),
+        tool_result("r1", "B"),
+        {"type": "queue-operation", "operation": "enqueue", "content": "also do y"},
+        {"type": "attachment", "uuid": "att1", "attachment": {"type": "queued_command"}},
+        assistant("a3", parent="r1"),
+    ])
+    cut = find_cut(p, "last-prompt")
+    assert cut.keep_lines == 3
+    assert cut.export_prompt_uuid == "p2"
+    assert cut.export_prompt_id == "B"
+    assert cut.cut_after_uuid == "a1"
+
+
+def test_cut_fallback_without_promptId(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        user("p1", None, "first"),
+        assistant("a1", [tool_use("Read", file_path="x")], parent="p1"),
+        user("r1", None, [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}], parent="a1"),
+        assistant("a2", parent="r1"),
+        user("p2", None, "second", parent="a2"),
+        assistant("a3", parent="p2"),
+        user("m1", None, "meta", parent="a3", isMeta=True),
+    ])
+    cut = find_cut(p, "last-prompt")
+    assert cut == CutPoint(keep_lines=4, cut_after_uuid="a2", export_prompt_uuid="p2", export_prompt_id=None)
+
+
+def test_cut_nothing(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [user("p1", "A"), assistant("a1", parent="p1")])
+    with pytest.raises(ValueError, match="nothing to export"):
+        find_cut(p, "last-prompt")
+    _, empty = sess(machine, tmp_path, [], sid="empty")
+    with pytest.raises(ValueError, match="nothing to export"):
+        find_cut(empty, "end")
+
+
+def test_cut_nothing_when_only_non_conversation_records_precede(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        {"type": "file-history-snapshot", "messageId": "p1", "snapshot": {"trackedFileBackups": {}}},
+        user("p1", "A"),
+        assistant("a1", parent="p1"),
+    ])
+    with pytest.raises(ValueError, match="nothing to export"):
+        find_cut(p, "last-prompt")
+
+
+def test_cut_end_and_half_written_line(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [user("p1", "A"), assistant("a1", parent="p1")])
+    with open(p, "ab") as f:
+        f.write(b'{"type":"assistant","uuid":"a2","mess')
+    cut = find_cut(p, "end")
+    assert cut.keep_lines == 2
+    assert cut.cut_after_uuid == "a1"
+    assert cut.export_prompt_uuid is None and cut.export_prompt_id is None
+    dst = tmp_path / "cut.jsonl"
+    assert write_cut_copy(p, dst, cut) == 2
+    data = dst.read_bytes()
+    assert data.endswith(b"\n") and b"a2" not in data
+    # half line also ignored when it would be the last prompt
+    with open(p, "ab") as f:
+        f.write(b'age":{}}')  # now complete JSON-ish but no trailing newline
+    assert find_cut(p, "end").keep_lines == 2
+
+
+def test_cut_half_written_line(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A"), assistant("a1", parent="p1"), user("p2", "B", parent="a1"),
+    ])
+    with open(p, "ab") as f:
+        f.write(b'{"type":"user","uuid":"p3","promptId":"C","mess')
+    cut = find_cut(p, "last-prompt")
+    assert cut.export_prompt_uuid == "p2" and cut.keep_lines == 2
+
+
+def test_cut_unknown_mode(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [user("p1", "A")])
+    with pytest.raises(ValueError):
+        find_cut(p, "bogus")
+
+
+def test_write_cut_copy_keeps_title(machine, tmp_path):
+    records = [
+        user("p1", "A"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", parent="a1"),
+        assistant("a2", parent="p2"),
+        {"type": "custom-title", "customTitle": "Old", "sessionId": "s1"},
+        {"type": "custom-title", "customTitle": "Newest", "sessionId": "s1"},
+        {"type": "ai-title", "aiTitle": "AI"},
+        {"type": "agent-name", "agentName": "bob"},
+        {"type": "tag", "tag": "t"},
+        {"type": "mode", "mode": "x"},
+    ]
+    _, p = sess(machine, tmp_path, records)
+    cut = find_cut(p, "last-prompt")
+    dst = tmp_path / "out" / "cut.jsonl"
+    dst.parent.mkdir()
+    n = write_cut_copy(p, dst, cut)
+    src_lines = raw_lines(p)
+    out = raw_lines(dst)
+    assert n == len(out) == 2 + 4
+    assert out[:2] == src_lines[:2]  # byte for byte
+    assert out[2] == src_lines[5]    # last custom-title, not the older one
+    assert out[3] == src_lines[6]
+    assert out[4] == src_lines[7]
+    assert out[5] == src_lines[8]
+    assert b"Old" not in dst.read_bytes()
+
+
+def test_write_cut_copy_drops_dangling_last_prompt(machine, tmp_path):
+    records = [
+        {"type": "summary", "summary": "old", "leafUuid": "elsewhere"},
+        user("p1", "A"),
+        assistant("a1", parent="p1"),
+        {"type": "last-prompt", "lastPrompt": "x", "leafUuid": "a1"},
+        {"type": "last-prompt", "lastPrompt": "y", "leafUuid": "a2"},
+        user("p2", "B", parent="a1"),
+        assistant("a2", parent="p2"),
+    ]
+    _, p = sess(machine, tmp_path, records)
+    cut = find_cut(p, "last-prompt")
+    assert cut.keep_lines == 5
+    dst = tmp_path / "cut.jsonl"
+    n = write_cut_copy(p, dst, cut)
+    kinds = [json.loads(line) for line in raw_lines(dst)]
+    assert n == len(kinds) == 3
+    assert [k["type"] for k in kinds] == ["user", "assistant", "last-prompt"]
+    assert kinds[2]["leafUuid"] == "a1"
+
+
+# ---------------------------------------------------------------- uuids, tail, title, mcp
+
+
+def test_message_uuids(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [user("p1", "A"), {"type": "queue-operation"}, assistant("a1")])
+    assert message_uuids(p) == {"p1", "a1"}
+
+
+def test_export_tail(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", parent="a1"),
+        assistant("a2", [tool_use("Bash", command="x")], parent="p2"),
+        tool_result("r1", "B"),
+        {"type": "queue-operation", "content": "x"},
+        {"type": "attachment", "uuid": "att1"},
+        assistant("a3", parent="r1"),
+        user("p3", "C", parent="a3"),
+        assistant("a4", parent="p3"),
+    ])
+    assert export_tail_uuids(p, "p2", "B") == {"p2", "a2", "r1", "att1", "a3"}
+    assert export_tail_uuids(p, "nope", "B") == set()
+    # last turn runs to the end
+    assert export_tail_uuids(p, "p3", "C") == {"p3", "a4"}
+
+
+def test_export_tail_without_promptid(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        user("p1", None), assistant("a1", parent="p1"),
+        user("p2", None, parent="a1"),
+        assistant("a2", [tool_use("Bash", command="x")], parent="p2"),
+        user("r1", None, [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}], parent="a2"),
+        user("p3", None, parent="r1"),
+    ])
+    assert export_tail_uuids(p, "p2", None) == {"p2", "a2", "r1"}
+
+
+def test_session_title(machine, tmp_path):
+    env = machine("alice")
+    sdir = tmp_path / "sdir"
+    sdir.mkdir()
+    p = make_session(env, tmp_path / "proj", "s1", [
+        user("p1", "A"),
+        {"type": "ai-title", "aiTitle": "AI one"},
+        {"type": "custom-title", "customTitle": "Custom one"},
+        {"type": "ai-title", "aiTitle": "AI two"},
+        {"type": "custom-title", "customTitle": "Custom two"},
+    ])
+    assert session_title(p, sdir) == "Custom two"
+    p2 = make_session(env, tmp_path / "proj", "s2", [
+        user("p1", "A"), {"type": "ai-title", "aiTitle": "AI one"}, {"type": "ai-title", "aiTitle": "AI two"},
+    ])
+    assert session_title(p2, sdir) == "AI two"
+    p3 = make_session(env, tmp_path / "proj", "s3", [user("p1", "A")])
+    assert session_title(p3, sdir) is None
+    (sdir / "custom-title.json").write_text(json.dumps({"customTitle": "From json"}), encoding="utf-8")
+    assert session_title(p3, sdir) == "From json"
+    assert session_title(p3, tmp_path / "nonexistent") is None
+
+
+def test_mcp_servers_used(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A"),
+        assistant("a1", [
+            tool_use("mcp__zeta__do_it"),
+            tool_use("mcp__alpha__x__y", tool_id="t2"),
+            tool_use("mcp__plugin_bifrost-agent_bifrost__go", tool_id="t3"),
+            tool_use("Read", tool_id="t4", file_path="x"),
+            {"type": "text", "text": "mcp__notatool__x"},
+        ]),
+        assistant("a2", [tool_use("mcp__zeta__again", tool_id="t5")]),
+    ])
+    assert mcp_servers_used(p) == ["alpha", "plugin_bifrost-agent_bifrost", "zeta"]
+
+
+# ---------------------------------------------------------------- candidates
+
+
+def test_candidates(machine, tmp_path):
+    env = machine("alice")
+    root = tmp_path / "proj"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "out.txt").write_bytes(b"12345")
+    datadir = tmp_path / "datadir"
+    datadir.mkdir()
+    (datadir / "a.bin").write_bytes(b"123")
+    (datadir / "b.bin").write_bytes(b"1234")
+    tracked = outside / "tracked.py"
+    tracked.write_bytes(b"x" * 7)
+    inside = root / "a.py"
+    in_claude = env.claude_dir / "projects" / "x" / "y.jsonl"
+    records = [
+        user("p1", "A"),
+        assistant("a1", [
+            tool_use("Write", tool_id="t1", file_path=str(outside / "out.txt")),
+            tool_use("Read", tool_id="t2", file_path=str(inside)),
+            tool_use("Read", tool_id="t3", file_path=str(in_claude)),
+            tool_use("Read", tool_id="t4", file_path=str(root).upper() + "\\sub\\b.py"),
+            tool_use("Read", tool_id="t5", file_path=str(outside / "OUT.TXT")),
+            tool_use("Bash", tool_id="t6", command='type "D:\\data\\in.csv" && echo hi'),
+            tool_use("Glob", tool_id="t7", path=str(datadir), pattern="*.bin"),
+            tool_use("Read", tool_id="t8", file_path="C:\\Windows\\System32\\x.dll"),
+            tool_use("Read", tool_id="t9", file_path="C:\\Program Files\\App\\a.txt"),
+            tool_use("PowerShell", tool_id="t10", command="Get-Content /c/zzz-nope/Dir/f.txt; ls relative\\x"),
+            tool_use("Edit", tool_id="t11", file_path="relative\\only.txt"),
+            tool_use("Bash", tool_id="t12", command="curl https://example.com/a/b/c.txt"),
+        ]),
+        {"type": "file-history-snapshot", "messageId": "p1",
+         "snapshot": {"trackedFileBackups": {str(tracked): {"backupFileName": "x@v1"},
+                                             str(inside): {"backupFileName": "y@v1"}}}},
+        {"type": "file-history-delta", "trackingPath": "C:\\zzz-nope\\delta.txt",
+         "backup": {"realParentDir": "C:\\zzz-nope"}},
+    ]
+    p = make_session(env, root, "s1", records)
+    cands = {c.path.lower(): c for c in external_candidates(p, root, env.claude_dir)}
+
+    out = cands[str(outside / "out.txt").lower()]
+    assert (out.kind, out.size, out.written) == ("file", 5, True)
+    assert out.path == str(outside / "out.txt")  # first-seen casing, Windows form
+    assert "Write" in out.sources and "Read" in out.sources
+
+    d = cands["d:\\data\\in.csv"]
+    assert (d.kind, d.size, d.written) == ("missing", 0, False)
+    assert d.path == "D:\\data\\in.csv"
+    assert "Bash" in d.sources
+
+    dd = cands[str(datadir).lower()]
+    assert (dd.kind, dd.size, dd.written) == ("dir", 7, False)
+
+    tr = cands[str(tracked).lower()]
+    assert (tr.kind, tr.size, tr.written) == ("file", 7, True)
+    assert "file-history" in tr.sources
+
+    g = cands["c:\\zzz-nope\\dir\\f.txt"]
+    assert g.path == "C:\\zzz-nope\\Dir\\f.txt" and g.kind == "missing" and not g.written
+    assert cands["c:\\zzz-nope\\delta.txt"].written
+
+    joined = " ".join(cands)
+    assert str(inside).lower() not in cands
+    assert str(root).lower() not in joined
+    assert "projects" not in joined          # claude dir
+    assert "windows" not in joined and "program files" not in joined
+    assert "relative" not in joined
+    assert "example.com" not in joined and "u:\\" not in joined
+
+
+def test_candidates_quoted_path_with_spaces_and_trailing_punctuation(machine, tmp_path):
+    env = machine("alice")
+    root = tmp_path / "proj"
+    p = make_session(env, root, "s1", [
+        assistant("a1", [
+            tool_use("Bash", tool_id="t1", command='copy "E:\\My Docs\\Plan 1.txt" F:\\out\\x.txt, then (G:\\y\\z.log).'),
+        ]),
+    ])
+    paths = {c.path for c in external_candidates(p, root, env.claude_dir)}
+    assert paths == {"E:\\My Docs\\Plan 1.txt", "F:\\out\\x.txt", "G:\\y\\z.log"}
+
+
+def test_candidates_dir_size_cap(machine, tmp_path, monkeypatch):
+    env = machine("alice")
+    root = tmp_path / "proj"
+    big = tmp_path / "big"
+    big.mkdir()
+    for i in range(5):
+        (big / f"f{i}").write_bytes(b"ab")
+    p = make_session(env, root, "s1", [assistant("a1", [tool_use("Glob", path=str(big), pattern="*")])])
+    monkeypatch.setattr(transcript_mod, "DIR_FILE_CAP", 3)
+    (c,) = external_candidates(p, root, env.claude_dir)
+    assert c.kind == "dir" and "capped" in c.sources and 0 < c.size <= 10
+
+
+# ---------------------------------------------------------------- list_sessions
+
+
+def test_list_sessions_order(machine, tmp_path):
+    env = machine("alice")
+    root = tmp_path / "proj"
+
+    def rec(ts):
+        return {**user("p1", "A"), "timestamp": ts}
+
+    make_session(env, root, "old", [rec("2026-01-01T00:00:00.000Z"), {"type": "ai-title", "aiTitle": "Old one"}])
+    make_session(env, root, "new", [rec("2026-03-01T00:00:00.000Z"),
+                                    {**assistant("a1"), "timestamp": "2026-03-02T00:00:00.000Z"},
+                                    {"type": "custom-title", "customTitle": "New one"}])
+    make_session(env, root, "mid", [rec("2026-02-01T00:00:00.000Z")])
+    make_session(env, tmp_path / "unrelated", "zzz", [rec("2027-01-01T00:00:00.000Z")])
+    out = list_sessions(env.claude_dir, root)
+    assert [s["sid"] for s in out] == ["new", "mid", "old"]
+    assert out[0]["title"] == "New one"
+    assert out[0]["last_activity"] == "2026-03-02T00:00:00.000Z"
+    assert out[1]["title"] is None
+    assert out[2]["title"] == "Old one"
+    folder = env.claude_dir / "projects" / encode_folder_name(str(root))
+    assert out[0]["size"] == (folder / "new.jsonl").stat().st_size
+    assert list_sessions(env.claude_dir, tmp_path / "nothing") == []
+
+
+# ---------------------------------------------------------------- real data (opt-in)
+
+
+@pytest.mark.realdata
+@pytest.mark.skipif(os.environ.get("ST_REAL_SESSIONS") != "1", reason="set ST_REAL_SESSIONS=1 to run")
+def test_cut_real_transcript(tmp_path):
+    home = Path(os.environ["USERPROFILE"])
+    real = (home / ".claude" / "projects" / "C--claude-code-cc-claude-improvements-importexport"
+            / "0ec0c3b5-cc1f-4c77-8e23-7255942848ce.jsonl")
+    if not real.is_file():
+        pytest.skip("real transcript not on this machine")
+    copy = tmp_path / "copy.jsonl"
+    shutil.copyfile(real, copy)  # read-only on the real file; everything below uses the copy
+    cut = find_cut(copy, "last-prompt")
+    first_idx: dict[str, int] = {}
+    last_pid = None
+    records: dict[int, dict] = {}
+    for n, raw, obj in iter_records(copy):
+        if obj and obj.get("type") == "user" and obj.get("promptId") and raw.endswith(b"\n"):
+            last_pid = obj["promptId"]
+            first_idx.setdefault(last_pid, n)
+            records[n] = obj
+    assert last_pid is not None
+    assert cut.export_prompt_id == last_pid
+    assert cut.keep_lines == first_idx[last_pid]
+    assert records[cut.keep_lines]["uuid"] == cut.export_prompt_uuid
+    assert records[cut.keep_lines]["type"] == "user"
+    dst = tmp_path / "cut.jsonl"
+    n = write_cut_copy(copy, dst, cut)
+    assert n >= cut.keep_lines - 1
+    assert cut.export_prompt_uuid not in message_uuids(dst)

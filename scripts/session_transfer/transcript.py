@@ -1,0 +1,542 @@
+"""Transcript analysis (spec 6.3).
+
+Claude Code transcripts are JSONL, sometimes over 1.5 GB, so every function here streams the
+file line by line and never loads it whole. A line that does not end in a newline is a
+half-written tail (the running session, or a crash) and is never treated as a record to keep.
+
+Line numbers are 0-based: ``keep_lines`` is both the count of lines kept and the index of the
+first line dropped.
+"""
+
+from __future__ import annotations
+
+import json
+import ntpath
+import os
+import re
+import stat
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterator
+
+from .env import encode_folder_name
+
+DIR_FILE_CAP = 20_000
+"""A directory candidate's size is summed over at most this many files."""
+
+_TITLE_TYPES = ("custom-title", "ai-title", "agent-name", "tag")
+_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+_FILE_TOOLS = frozenset({"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep"})
+_SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
+_PATH_KEYS = ("file_path", "path", "notebook_path")
+
+_SYSTEM_DIRS = (
+    "C:\\Windows",
+    "C:\\Program Files",
+    "C:\\Program Files (x86)",
+    "C:\\ProgramData",
+)
+
+_STOP = r"\s\"'`|<>*?\r\n"
+# A drive path or a Git Bash /c/x path. Not preceded by a word character, dot, slash or colon,
+# so "https://host/a/b" and "xC:\" do not match.
+_WIN_RE = re.compile(rf"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^{_STOP}]+")
+_GIT_RE = re.compile(rf"(?<![\w./:\\-])/[a-z]/[^{_STOP}]+")
+# A quoted path may hold spaces; it is lifted out before the unquoted scan.
+_QUOTED_RES = (
+    re.compile(r'"((?:[A-Za-z]:[\\/]|/[a-z]/)[^"\r\n]*)"'),
+    re.compile(r"'((?:[A-Za-z]:[\\/]|/[a-z]/)[^'\r\n]*)'"),
+)
+_GIT_PATH = re.compile(r"^/([A-Za-z])(?:/(.*))?$", re.DOTALL)
+_DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+_TRIM = ".,;:)"
+
+
+@dataclass
+class SessionLocation:
+    sid: str
+    transcript: Path
+    project_dir: Path
+    session_dir: Path
+
+
+@dataclass
+class CutPoint:
+    keep_lines: int
+    cut_after_uuid: str | None
+    export_prompt_uuid: str | None
+    export_prompt_id: str | None
+
+
+@dataclass
+class Candidate:
+    path: str
+    kind: str  # "file" | "dir" | "missing"
+    size: int
+    written: bool
+    sources: list[str] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- basics
+
+
+def find_sessions(claude_dir: Path, sid: str) -> list[SessionLocation]:
+    """Every projects/*/<sid>.jsonl."""
+    if not sid or any(c in sid for c in "/\\") or sid in (".", ".."):
+        return []
+    projects = Path(claude_dir) / "projects"
+    out: list[SessionLocation] = []
+    try:
+        folders = sorted(p for p in projects.iterdir() if p.is_dir())
+    except OSError:
+        return []
+    for folder in folders:
+        transcript = folder / f"{sid}.jsonl"
+        if transcript.is_file():
+            out.append(SessionLocation(sid, transcript, folder, folder / sid))
+    return out
+
+
+def _parse(raw: bytes) -> dict | None:
+    try:
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def iter_records(path: Path) -> Iterator[tuple[int, bytes, dict | None]]:
+    """Yield (0-based line number, raw line bytes incl. newline, parsed object or None)."""
+    with open(path, "rb") as f:
+        for n, raw in enumerate(f):
+            yield n, raw, _parse(raw)
+
+
+def _uuid(obj: dict) -> str | None:
+    u = obj.get("uuid")
+    return u if isinstance(u, str) and u else None
+
+
+def launch_cwd(path: Path, folder_name: str) -> tuple[str | None, bool]:
+    """First cwd whose encoded name is folder_name -> (cwd, True); else (first cwd, False)."""
+    first: str | None = None
+    encoded: dict[str, str] = {}
+    with open(path, "rb") as f:
+        for raw in f:
+            if b'"cwd"' not in raw:
+                continue
+            obj = _parse(raw)
+            cwd = obj.get("cwd") if obj else None
+            if not isinstance(cwd, str) or not cwd:
+                continue
+            if first is None:
+                first = cwd
+            name = encoded.get(cwd)
+            if name is None:
+                name = encoded[cwd] = encode_folder_name(cwd)
+            if name == folder_name:
+                return cwd, True
+    return first, False
+
+
+def is_real_user_prompt(obj: dict) -> bool:
+    if obj.get("type") != "user":
+        return False
+    if obj.get("isMeta") is True or obj.get("isCompactSummary") is True:
+        return False
+    if obj.get("isVisibleInTranscriptOnly") is True:
+        return False
+    msg = obj.get("message")
+    if not isinstance(msg, dict):
+        return False
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content != ""
+    if isinstance(content, list):
+        types = [b.get("type") for b in content if isinstance(b, dict)]
+        return "text" in types and "tool_result" not in types
+    return False
+
+
+# --------------------------------------------------------------------------- cut
+
+
+def find_cut(path: Path, mode: str) -> CutPoint:
+    """Where to cut the transcript for export. See spec 6.3 step 2."""
+    if mode not in ("last-prompt", "end"):
+        raise ValueError(f"unknown cut mode: {mode!r}")
+    complete = 0
+    last_uuid: str | None = None
+    first_of: dict[str, tuple[int, str | None, str | None]] = {}
+    last_pid: str | None = None
+    fallback: tuple[int, str | None, str | None] | None = None
+    for n, raw, obj in iter_records(path):
+        if not raw.endswith(b"\n"):
+            break  # half-written tail
+        complete = n + 1
+        if obj is None:
+            continue
+        if obj.get("type") == "user":
+            pid = obj.get("promptId")
+            if isinstance(pid, str) and pid:
+                if pid not in first_of:
+                    first_of[pid] = (n, _uuid(obj), last_uuid)
+                last_pid = pid
+            if is_real_user_prompt(obj):
+                fallback = (n, _uuid(obj), last_uuid)
+        u = _uuid(obj)
+        if u:
+            last_uuid = u
+
+    if mode == "end":
+        cut = CutPoint(complete, last_uuid, None, None)
+    else:
+        if last_pid is not None:
+            idx, uuid, before = first_of[last_pid]
+            cut = CutPoint(idx, before, uuid, last_pid)
+        elif fallback is not None:
+            idx, uuid, before = fallback
+            cut = CutPoint(idx, before, uuid, None)
+        else:
+            raise ValueError("nothing to export")
+    # Nothing kept, or nothing kept that is a conversation record: no session to resume.
+    if cut.keep_lines == 0 or cut.cut_after_uuid is None:
+        raise ValueError("nothing to export")
+    return cut
+
+
+def write_cut_copy(src: Path, dst: Path, cut: CutPoint) -> int:
+    """Write lines < keep_lines of src to dst; return the number of lines written.
+
+    Kept lines are copied byte for byte, except last-prompt/summary records whose leafUuid is
+    not a kept uuid. The last custom-title, ai-title, agent-name and tag records of the dropped
+    tail are appended so a rename done in the export turn survives.
+    """
+    kept_uuids: set[str] = set()
+    tail_last: dict[str, tuple[int, bytes]] = {}
+    for n, raw, obj in iter_records(src):
+        if not raw.endswith(b"\n"):
+            break
+        if obj is None:
+            continue
+        if n < cut.keep_lines:
+            u = _uuid(obj)
+            if u:
+                kept_uuids.add(u)
+        elif obj.get("type") in _TITLE_TYPES:
+            tail_last[obj["type"]] = (n, raw)
+
+    written = 0
+    with open(dst, "wb") as out:
+        for n, raw in enumerate(_lines(src)):
+            if n >= cut.keep_lines or not raw.endswith(b"\n"):
+                break
+            if b'"leafUuid"' in raw:
+                obj = _parse(raw)
+                if obj and obj.get("type") in ("last-prompt", "summary"):
+                    leaf = obj.get("leafUuid")
+                    if isinstance(leaf, str) and leaf and leaf not in kept_uuids:
+                        continue
+            out.write(raw)
+            written += 1
+        for _, raw in sorted(tail_last.values()):
+            out.write(raw)
+            written += 1
+    return written
+
+
+# --------------------------------------------------------------------------- uuids and tail
+
+
+def message_uuids(path: Path) -> set[str]:
+    out: set[str] = set()
+    for _, raw, obj in iter_records(path):
+        if obj is not None:
+            u = _uuid(obj)
+            if u:
+                out.add(u)
+    return out
+
+
+def export_tail_uuids(path: Path, export_prompt_uuid: str, export_prompt_id: str | None) -> set[str]:
+    """Uuids of the export turn: from the export prompt up to the next turn."""
+    needle = export_prompt_uuid.encode("utf-8")
+    out: set[str] = set()
+    started = False
+    for _, raw, obj in iter_records(path):
+        if not raw.endswith(b"\n"):
+            break
+        if not started:
+            if needle not in raw or obj is None or _uuid(obj) != export_prompt_uuid:
+                continue
+            started = True
+            out.add(export_prompt_uuid)
+            continue
+        if obj is None:
+            continue
+        if obj.get("type") == "user":
+            if export_prompt_id is not None:
+                pid = obj.get("promptId")
+                if isinstance(pid, str) and pid and pid != export_prompt_id:
+                    break
+            elif is_real_user_prompt(obj):
+                break
+        u = _uuid(obj)
+        if u:
+            out.add(u)
+    return out
+
+
+# --------------------------------------------------------------------------- title, MCP
+
+
+def session_title(path: Path, session_dir: Path) -> str | None:
+    custom: str | None = None
+    ai: str | None = None
+    with open(path, "rb") as f:
+        for raw in f:
+            if b'-title"' not in raw:
+                continue
+            obj = _parse(raw)
+            if not obj:
+                continue
+            if obj.get("type") == "custom-title":
+                v = obj.get("customTitle")
+                if isinstance(v, str) and v:
+                    custom = v
+            elif obj.get("type") == "ai-title":
+                v = obj.get("aiTitle")
+                if isinstance(v, str) and v:
+                    ai = v
+    if custom:
+        return custom
+    if ai:
+        return ai
+    try:
+        data = json.loads((Path(session_dir) / "custom-title.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict):
+        v = data.get("customTitle")
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
+def _blocks(obj: dict) -> Iterator[dict]:
+    msg = obj.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict):
+                yield b
+
+
+def mcp_servers_used(path: Path) -> list[str]:
+    servers: set[str] = set()
+    for raw in _lines(path):
+        if b"mcp__" not in raw and b"mcp_tool_use" not in raw:
+            continue
+        obj = _parse(raw)
+        if not obj:
+            continue
+        for b in _blocks(obj):
+            t = b.get("type")
+            name = b.get("name")
+            if t == "tool_use" and isinstance(name, str) and name.startswith("mcp__"):
+                parts = name.split("__", 2)
+                if len(parts) >= 2 and parts[1]:
+                    servers.add(parts[1])
+            elif t == "mcp_tool_use" and isinstance(b.get("server_name"), str) and b["server_name"]:
+                servers.add(b["server_name"])
+    return sorted(servers)
+
+
+def _lines(path: Path) -> Iterator[bytes]:
+    with open(path, "rb") as f:
+        yield from f
+
+
+# --------------------------------------------------------------------------- outside files
+
+
+def _normalise(p: str) -> str | None:
+    """Windows form of an absolute path (drive or Git Bash /c/x), else None."""
+    m = _GIT_PATH.match(p)
+    if m:
+        p = f"{m.group(1).upper()}:\\" + (m.group(2) or "")
+    elif not _DRIVE_PATH.match(p):
+        return None
+    try:
+        p = ntpath.normpath(p)
+    except (ValueError, TypeError):
+        return None
+    if len(p) > 3:
+        p = p.rstrip("\\")
+    return p if _DRIVE_PATH.match(p) else None
+
+
+def _key(p: str) -> str:
+    return p.lower()
+
+
+def _is_under(child: str, parent: str) -> bool:
+    """Both are lower-cased normalised paths; compare on component boundaries."""
+    parent = parent.rstrip("\\")
+    return child == parent or child.startswith(parent + "\\")
+
+
+def _shell_paths(command: str) -> Iterator[str]:
+    def lift(rx: re.Pattern[str], text: str, found: list[str]) -> str:
+        def sub(m: re.Match[str]) -> str:
+            found.append(m.group(1).rstrip())
+            return " "
+
+        return rx.sub(sub, text)
+
+    quoted: list[str] = []
+    for rx in _QUOTED_RES:
+        command = lift(rx, command, quoted)
+    yield from quoted
+    for rx in (_WIN_RE, _GIT_RE):
+        for m in rx.finditer(command):
+            yield m.group(0).rstrip(_TRIM)
+
+
+def _measure(path: str) -> tuple[str, int, bool]:
+    """(kind, size, capped). Any path this machine cannot resolve is "missing"."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return "missing", 0, False
+    if not stat.S_ISDIR(st.st_mode):
+        return "file", st.st_size, False
+    total = 0
+    count = 0
+    try:
+        for dirpath, _dirs, files in os.walk(path, followlinks=False):
+            for name in files:
+                if count >= DIR_FILE_CAP:
+                    return "dir", total, True
+                count += 1
+                try:
+                    total += os.lstat(os.path.join(dirpath, name)).st_size
+                except (OSError, ValueError):
+                    pass
+    except (OSError, ValueError):
+        pass
+    return "dir", total, False
+
+
+def external_candidates(path: Path, project_root: Path, claude_dir: Path) -> list[Candidate]:
+    """Absolute paths outside the project root that the session used (spec 6.3 step 4)."""
+    root_key = _key(ntpath.normpath(str(project_root)))
+    excluded = [_key(ntpath.normpath(str(claude_dir)))] + [_key(d) for d in _SYSTEM_DIRS]
+
+    found: dict[str, Candidate] = {}
+
+    def add(raw_path: str, source: str, written: bool) -> None:
+        norm = _normalise(raw_path)
+        if norm is None:
+            return
+        k = _key(norm)
+        if _is_under(k, root_key) or any(_is_under(k, e) for e in excluded):
+            return
+        c = found.get(k)
+        if c is None:
+            c = found[k] = Candidate(norm, "missing", 0, False, [])
+        c.written = c.written or written
+        if source not in c.sources:
+            c.sources.append(source)
+
+    for raw in _lines(path):
+        if b"tool_use" in raw:
+            obj = _parse(raw)
+            if obj:
+                for b in _blocks(obj):
+                    if b.get("type") != "tool_use":
+                        continue
+                    name = b.get("name")
+                    inp = b.get("input")
+                    if not isinstance(name, str) or not isinstance(inp, dict):
+                        continue
+                    if name in _FILE_TOOLS:
+                        for key in _PATH_KEYS:
+                            v = inp.get(key)
+                            if isinstance(v, str) and v:
+                                add(v, name, name in _WRITE_TOOLS)
+                    elif name in _SHELL_TOOLS:
+                        cmd = inp.get("command")
+                        if isinstance(cmd, str):
+                            for p in _shell_paths(cmd):
+                                add(p, name, False)
+        if b"file-history" in raw:
+            obj = _parse(raw)
+            if not obj:
+                continue
+            if obj.get("type") == "file-history-snapshot":
+                snap = obj.get("snapshot")
+                backups = snap.get("trackedFileBackups") if isinstance(snap, dict) else None
+                if isinstance(backups, dict):
+                    for p in backups:
+                        if isinstance(p, str):
+                            add(p, "file-history", True)
+            elif obj.get("type") == "file-history-delta":
+                p = obj.get("trackingPath")
+                if isinstance(p, str):
+                    add(p, "file-history", True)
+
+    out = list(found.values())
+    for c in out:
+        kind, size, capped = _measure(c.path)
+        c.kind, c.size = kind, size
+        if capped:
+            c.sources.append("capped")
+    return out
+
+
+# --------------------------------------------------------------------------- listing
+
+
+def _last_timestamp(path: Path) -> str | None:
+    """Timestamp of the last record that has one, reading from the end of the file."""
+    size = path.stat().st_size
+    chunk = 64 * 1024
+    with open(path, "rb") as f:
+        while True:
+            start = max(0, size - chunk)
+            f.seek(start)
+            lines = f.read(size - start).split(b"\n")
+            if start > 0:
+                lines = lines[1:]  # first line may be cut off
+            for raw in reversed(lines):
+                if b'"timestamp"' not in raw:
+                    continue
+                obj = _parse(raw)
+                ts = obj.get("timestamp") if obj else None
+                if isinstance(ts, str) and ts:
+                    return ts
+            if start == 0:
+                return None
+            chunk *= 4
+
+
+def list_sessions(claude_dir: Path, project_root: Path) -> list[dict]:
+    """Sessions launched in project_root: sid, title, last_activity, size; newest first."""
+    folder = Path(claude_dir) / "projects" / encode_folder_name(str(project_root))
+    try:
+        files = [p for p in folder.glob("*.jsonl") if p.is_file()]
+    except OSError:
+        return []
+    rows: list[tuple[str, float, dict]] = []
+    for p in files:
+        st = p.stat()
+        last = _last_timestamp(p)
+        rows.append((last or "", st.st_mtime, {
+            "sid": p.stem,
+            "title": session_title(p, folder / p.stem),
+            "last_activity": last,
+            "size": st.st_size,
+        }))
+    rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    return [r[2] for r in rows]
