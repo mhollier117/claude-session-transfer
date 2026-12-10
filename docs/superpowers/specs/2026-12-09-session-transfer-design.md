@@ -352,7 +352,11 @@ Each Windows prefix is matched in four forms, and the replacement keeps the form
 
 Matching ignores case. A match must sit on a path boundary:
 
-- Before it: not a letter, digit, `_`, `.`, `-` or `/`.
+- Before it: not a letter, digit, `_`, `.`, `-` or `/`. Two exceptions count as a boundary:
+  - a JSON escape `\n`, `\r`, `\t`, `\b` or `\f` directly before the path, as in `line1\nC:\\a\\b` inside JSON
+    text held in a string;
+  - for the drive-letter forms only, a `/` directly before the drive, as in `file:///C:/a/b`. The Git Bash form
+    keeps the `/` exclusion, so `/mnt/c/...` is never mapped.
 - After it: the end, the same separator, or a character that can't continue a file name. A `.` counts as a
   boundary only when no name character follows it, so `importexport.` at the end of a sentence maps but
   `importexport.zip` doesn't.
