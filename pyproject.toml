@@ -1,0 +1,8 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts"]
+markers = [
+    "realdata: reads real Claude Code data on this machine (opt-in)",
+    "e2e: end-to-end run against the real CLI (opt-in)",
+    "slow: slow test",
+]
