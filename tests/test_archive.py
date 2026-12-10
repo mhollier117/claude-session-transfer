@@ -121,7 +121,7 @@ def test_stored_ext_is_case_insensitive(tmp_path):
         assert zf.getinfo("project/Photo.JPG").compress_type == zipfile.ZIP_STORED
 
 
-def test_deflate_level_6_zip64_and_utf8_flag_on_every_entry(tmp_path):
+def test_deflate_level_6_and_zip64_local_header(tmp_path):
     payload = (b"def f(x):\n    return x * 2  # some text to compress\n" * 400)
     zp = tmp_path / "o.zip"
     with ZipBuilder(zp) as zb:
@@ -131,14 +131,29 @@ def test_deflate_level_6_zip64_and_utf8_flag_on_every_entry(tmp_path):
     expected = len(co.compress(payload) + co.flush())
     with zipfile.ZipFile(zp) as zf:
         zi = zf.getinfo("project/a.py")
-        assert zi.compress_size == expected  # level 6, not the zipfile default
-        assert zi.flag_bits & 0x800 and zf.getinfo("manifest.json").flag_bits & 0x800
+        assert zi.compress_size == expected  # zlib default == level 6
     raw = zp.read_bytes()
-    # local header: signature, version, flags
-    assert raw[:4] == b"PK\x03\x04" and struct.unpack("<H", raw[6:8])[0] & 0x800
+    assert raw[:4] == b"PK"
     # force_zip64: the local header carries a zip64 extra field even for a tiny entry
     name_len, extra_len = struct.unpack("<HH", raw[26:30])
     assert extra_len >= 4 and struct.unpack("<H", raw[30 + name_len : 32 + name_len])[0] == 1
+
+
+def test_non_ascii_name_sets_utf8_flag(tmp_path):
+    name = "project/é 😀.txt"
+    zp = tmp_path / "o.zip"
+    with ZipBuilder(zp) as zb:
+        zb.add_bytes(b"hi", name, "project")
+        zb.finish(base_manifest([]))
+    with zipfile.ZipFile(zp) as zf:
+        assert zf.getinfo(name).flag_bits & 0x800
+    raw = zp.read_bytes()
+    assert struct.unpack("<H", raw[6:8])[0] & 0x800  # local header too
+    manifest = read_manifest(zp)
+    assert manifest["files"][0]["path"] == name
+    st = tmp_path / "st"
+    extract_verified(zp, manifest, st)
+    assert (st / "project" / "é 😀.txt").read_bytes() == b"hi"
 
 
 def test_unicode_and_space_names(tmp_path):

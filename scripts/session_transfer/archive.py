@@ -31,7 +31,6 @@ MANIFEST_NAME = "manifest.json"
 _CHUNK = 1024 * 1024
 _MAX_MANIFEST_BYTES = 256 * 1024 * 1024
 _DEFAULT_MAX_TOTAL = 300 * 1024**3
-_DEFLATE_LEVEL = 6
 _KINDS = frozenset({"claude", "project"})
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _DRIVE_RE = re.compile(r"[A-Za-z]:")
@@ -103,19 +102,6 @@ def _is_symlink_attr(zi: zipfile.ZipInfo) -> bool:
 # ------------------------------------------------------------------ writer
 
 
-class _Utf8ZipInfo(zipfile.ZipInfo):
-    """ZipInfo that always writes the UTF-8 name flag (0x800), in local and central headers.
-
-    ZipFile resets flag_bits when it opens an entry for writing and only sets 0x800 for non-ASCII
-    names, so the flag has to come from the header encoder.
-    """
-
-    __slots__ = ()
-
-    def _encodeFilenameFlags(self):  # noqa: N802 - stdlib hook name
-        return self.filename.encode("utf-8"), self.flag_bits | 0x800
-
-
 def _zip_date(mtime_ns: int) -> tuple[int, int, int, int, int, int]:
     try:
         t = time.localtime(mtime_ns // 1_000_000_000)
@@ -130,15 +116,12 @@ def _zip_date(mtime_ns: int) -> tuple[int, int, int, int, int, int]:
 
 
 def _new_info(arcname: str, mtime_ns: int) -> zipfile.ZipInfo:
-    zi = _Utf8ZipInfo(arcname, date_time=_zip_date(mtime_ns))
+    zi = zipfile.ZipInfo(arcname, date_time=_zip_date(mtime_ns))
     if os.path.splitext(arcname)[1].lower() in STORED_EXTS:
         zi.compress_type = zipfile.ZIP_STORED
     else:
+        # No per-entry level: zipfile then uses zlib's default, which is level 6.
         zi.compress_type = zipfile.ZIP_DEFLATED
-        if hasattr(zipfile.ZipInfo, "compress_level"):  # 3.13+
-            zi.compress_level = _DEFLATE_LEVEL
-        else:
-            zi._compresslevel = _DEFLATE_LEVEL
     zi.external_attr = 0o100644 << 16
     return zi
 
@@ -154,7 +137,7 @@ class ZipBuilder:
         self._finished = False
         self._closed = False
         self._zf = zipfile.ZipFile(
-            lp(self.partial), "w", zipfile.ZIP_DEFLATED, allowZip64=True, compresslevel=_DEFLATE_LEVEL
+            lp(self.partial), "w", zipfile.ZIP_DEFLATED, allowZip64=True
         )
 
     def __enter__(self) -> ZipBuilder:
