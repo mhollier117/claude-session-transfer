@@ -4,8 +4,11 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from .env import lp
 
 # Config overrides prepended to every call:
 #   core.hooksPath=NUL       exported/imported repos are untrusted: never run their hooks.
@@ -13,10 +16,39 @@ from pathlib import Path
 #                            otherwise trip git's "dubious ownership" check and every call would fail.
 #   core.fsmonitor=false     a copied repo may name an fsmonitor program (a way to run code, and a
 #                            daemon that would also keep the folder locked); we never want one started.
-_CONFIG = ("-c", "core.hooksPath=NUL", "-c", "safe.directory=*", "-c", "core.fsmonitor=false")
+#   core.longpaths=true      files inside a repo (objects, refs) may pass 260 characters even when
+#                            the repo folder itself is short enough for git (see LONG_PATH).
+_CONFIG = ("-c", "core.hooksPath=NUL", "-c", "safe.directory=*", "-c", "core.fsmonitor=false",
+           "-c", "core.longpaths=true")
 
 _SKIP_DIRS = {".git", "node_modules"}
 _IMPORT_REF_PREFIX = "refs/remotes/import-"
+
+LONG_PATH = 240
+"""Ruling R27: a folder path this long or longer is never git's working directory.
+
+CreateProcess rejects a cwd past about 258 characters (WinError 267), `git -C` cannot change to
+it, and Git for Windows refuses a $GIT_DIR past about 220 characters in every form (--git-dir,
+GIT_DIR, relative or \\\\?\\; checked with 2.56.1). So git cannot run against such a repo at all:
+repo_root and memory_root walk up for .git in Python instead, git() reports failure instead of
+crashing, and callers skip the git work (the planner's "skip-long-path")."""
+
+GIT_DIR_LIMIT = 200
+"""A git dir passed to git as an argument (a fetch source) must be shorter than this (git's own
+limit is about 220)."""
+
+
+def _strip(s: str) -> str:
+    if s.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + s[len("\\\\?\\UNC\\"):]
+    if s.startswith("\\\\?\\"):
+        return s[len("\\\\?\\"):]
+    return s
+
+
+def is_long(path) -> bool:
+    """True when path is too long to be git's working directory (R27)."""
+    return len(os.path.abspath(_strip(str(path)))) >= LONG_PATH
 
 
 def _env() -> dict[str, str]:
@@ -31,8 +63,15 @@ def git(*args: str, cwd: Path, check: bool = True) -> subprocess.CompletedProces
     """Run git with a list argv (never a shell). A missing git yields returncode 127, never an exception.
 
     With check=True a non-zero exit raises CalledProcessError (except 127, which is returned).
+    A cwd of LONG_PATH characters or more is never handed to CreateProcess: the call fails with
+    returncode 128, as git itself would (ruling R27).
     """
     argv = ["git", *_CONFIG, *args]
+    if is_long(cwd):
+        proc = subprocess.CompletedProcess(argv, 128, "", f"fatal: path too long for git (R27): {cwd}")
+        if check:
+            raise subprocess.CalledProcessError(128, argv, proc.stdout, proc.stderr)
+        return proc
     try:
         proc = subprocess.run(
             argv, cwd=str(cwd), env=_env(), stdin=subprocess.DEVNULL, capture_output=True,
@@ -51,7 +90,59 @@ def _out(*args: str, cwd: Path) -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def _read_text(path: str, limit: int = 4096) -> str | None:
+    try:
+        with open(lp(path), "rb") as f:
+            return f.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def _walk_up(path) -> tuple[str, str] | None:
+    """(work tree, git dir) of the repo holding path, found without git (R27).
+
+    Walks up from path: a .git folder holding HEAD is a repo root; a .git file is a worktree or
+    submodule link whose "gitdir:" line names its git dir (relative to the folder when not
+    absolute). An unreadable or malformed .git file ends the walk with None, as git fails there.
+    """
+    d = os.path.abspath(_strip(str(path)))
+    while True:
+        g = os.path.join(d, ".git")
+        if os.path.isdir(lp(g)):
+            if os.path.isfile(lp(os.path.join(g, "HEAD"))):
+                return d, g
+        elif os.path.isfile(lp(g)):
+            text = _read_text(g)
+            line = text.splitlines()[0].strip() if text and text.strip() else ""
+            if not line.startswith("gitdir:") or not line[len("gitdir:"):].strip():
+                return None
+            return d, os.path.normpath(os.path.join(d, line[len("gitdir:"):].strip()))
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def _memory_root_walk(launch: Path) -> Path:
+    """memory_root without git: the repo root, or for a worktree (its git dir has a commondir file)
+    the main repo's root."""
+    found = _walk_up(launch)
+    if found is None:
+        return launch
+    top, git_dir = found
+    common = git_dir
+    rel = _read_text(os.path.join(git_dir, "commondir"))
+    if rel and rel.strip():
+        common = os.path.normpath(os.path.join(git_dir, rel.strip()))
+    if os.path.normcase(common) == os.path.normcase(git_dir):
+        return Path(top)
+    return Path(common).parent
+
+
 def repo_root(path: Path) -> Path | None:
+    if is_long(path):
+        found = _walk_up(path)
+        return Path(found[0]) if found else None
     out = _out("rev-parse", "--show-toplevel", cwd=path)
     return Path(out) if out else None
 
@@ -62,6 +153,8 @@ def _same_path(a: str, b: str) -> bool:
 
 def memory_root(launch: Path) -> Path:
     """Where Claude Code keys project memory: the repo root, or for a worktree the main repo's root."""
+    if is_long(launch):
+        return _memory_root_walk(launch)
     out = _out("rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir", cwd=launch)
     if not out:
         return launch
@@ -195,6 +288,20 @@ def _refs(repo_dir: Path, prefix: str) -> list[str]:
     return out.splitlines() if out else []
 
 
+def list_refs(repo_dir: Path, *patterns: str) -> dict[str, str] | None:
+    """{refname: sha} of the refs matching patterns (prefixes such as "refs/heads"); None when git
+    cannot list them (a path past LONG_PATH, no repo, no git)."""
+    r = git("for-each-ref", "--format=%(objectname) %(refname)", *patterns, cwd=repo_dir, check=False)
+    if r.returncode != 0:
+        return None
+    out: dict[str, str] = {}
+    for line in r.stdout.splitlines():
+        sha, _, ref = line.partition(" ")
+        if ref:
+            out[ref] = sha
+    return out
+
+
 def ref_label(label: str) -> str:
     """Make any string (e.g. a Windows username with spaces) safe as part of a ref name."""
     s = re.sub(r"[^A-Za-z0-9._-]+", "-", label)
@@ -215,7 +322,8 @@ def fetch_into(repo_dir: Path, source_repo_dir: Path, label: str) -> tuple[str, 
     the fetch does not prune; it is not only the refs this call created.
     """
     prefix = f"refs/remotes/import-{ref_label(label)}/"
-    if git("check-ref-format", f"{prefix}x", cwd=repo_dir, check=False).returncode != 0:
+    # check-ref-format needs no repo: a short cwd keeps a long repo_dir from reading as a bad label.
+    if git("check-ref-format", f"{prefix}x", cwd=Path(tempfile.gettempdir()), check=False).returncode != 0:
         raise ValueError(f"label {label!r} does not give a valid ref name ({prefix!r})")
     git("fetch", "--no-tags", str(source_repo_dir), f"+refs/heads/*:{prefix}*", cwd=repo_dir)
     return prefix, _refs(repo_dir, prefix)

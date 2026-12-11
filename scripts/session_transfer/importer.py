@@ -14,14 +14,20 @@ run_import(env, zip, dest) plans the import with planner.build_plan (which write
 
 Import log: <claude>/session-transfer/imports/<import_id>/log.json, a write-ahead log for undo:
 
-    {import_id, zip, dest, sid, new_sid, status, session_action, label, created_at, finished,
-     created_dirs: [path], entries: [...], error?, verification?}
+    {import_id, zip_identity, source_sid, zip, dest, sid, new_sid, status, session_action, label,
+     created_at, finished, created_dirs: [path], entries: [...], error?, verification?}
+
+`zip_identity` is the sha256 of the zip's manifest.json bytes and `source_sid` the session id it
+holds (ruling R26): a re-import of a zip that was already installed as a copy finds that copy
+through them instead of making another one.
 
 Entries, in the order their actions ran:
 
-    {"op": "create", "path", "sha256", "kind", "expected"?, "rel"?, "original"?}
+    {"op": "create", "path", "sha256", "kind", "expected"?, "atomic"?, "rel"?, "original"?}
     {"op": "backup", "path", "backup"}         path was moved to backup (backups/<n>-<name>)
-    {"op": "git-refs", "repo", "prefix"}       a fetch into repo under prefix (refs/remotes/import-*/)
+    {"op": "git-refs", "repo", "prefix", "refs_before"}
+                                               a fetch into repo under prefix (refs/remotes/import-*/);
+                                               refs_before: {ref: sha} under prefix before it (R25)
     {"op": "history-append", "path", "count"}  lines appended to history.jsonl
 
 - Every entry is in log.json (rewritten atomically) before its action runs. Creates are logged in
@@ -31,7 +37,10 @@ Entries, in the order their actions ran:
 - A create only ever happens at a free path: copies use exclusive create, and a file in the way
   is moved to a backup first (a "backup" entry, then the "create").
 - `expected` is the content's hash known before writing: the manifest's, or the path-mapped
-  text's. A transcript has none.
+  text's. A transcript has none; it is `"atomic": true` instead. Transcripts (the main one and
+  subagents) are written to a temp file and renamed into place, and the log is saved with their
+  hash right after each one, so only a hard stop between the rename and that save leaves a present
+  atomic create with a null hash.
 - `kind` is one of project, incoming, git, session, file-history, todos, tasks, plans,
   paste-cache, memory, memory-incoming, transcript. `rel` is the project- or memory-relative
   name, and `original` names the file an .incoming copy sits beside.
@@ -46,14 +55,19 @@ Undo order. A replace moves whole folders (the session folder, file-history/<sid
 backups, and creates then make them again at the same paths. A folder cannot be renamed onto an
 existing one, so undo must run in phases, not as one interleaved reverse walk:
 
-1. creates, newest first: delete the file if its hash still matches (sha256, or `expected` when
-   sha256 is null); otherwise keep it and report it as changed;
+1. creates, newest first, when the file is present: delete it if its hash still matches (sha256,
+   or `expected` when sha256 is null). A present create with a null hash and no `expected` is
+   `atomic`: it can only have arrived by an atomic rename into a path that was free or had just
+   been backed up (a hard stop before the log was saved again), so delete it. Otherwise keep the
+   file and report it as changed. A missing file is already undone;
 2. created_dirs, in reverse list order (deepest first): remove each one that is empty;
 3. backups, newest first: move each backup back to its path (a path still taken is a conflict to
    report: a changed create was kept there);
-4. git-refs: gitops.delete_refs(repo, prefix). history-append lines are left.
+4. git-refs: restore refs_before under the prefix and delete the other refs there (only refs the
+   import created; a ref it moved goes back). history-append lines are left.
 
-This order restores a replace import exactly (checked against a file, byte and folder snapshot).
+This order restores a replace import exactly (checked against a file, byte and folder snapshot),
+also after a hard stop right after a transcript's rename (test_hard_stop_after_transcript_rename).
 """
 
 from __future__ import annotations
@@ -64,6 +78,7 @@ import os
 import re
 import shutil
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -72,7 +87,7 @@ from typing import Callable
 
 from . import gitops
 from . import transcript as tr
-from .archive import _remove_tree, extract_verified, open_member
+from .archive import MANIFEST_NAME, UnsafeZipError, _remove_tree, extract_verified, open_member
 from .env import Env, encode_folder_name, lp, replace_with_retry
 from .jsonl import (DROP_TYPES, RewriteStats, dumps_compact, rewrite_jsonl, rewrite_text_file,
                     transform_record, verify_jsonl)
@@ -86,6 +101,10 @@ _SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _HEADS = "refs/heads/"
 _NO_DROP: frozenset[str] = frozenset()
 _INSTALLS = ("install", "replace", "copy")
+_SOURCE_LIMIT = gitops.GIT_DIR_LIMIT  # a staged .git this long is moved to a short name before a fetch
+_IMPORTS = ("session-transfer", "imports")
+_LOG_HEAD = 16 * 1024  # zip_identity sits near the top of a log.json
+_MAX_MANIFEST = 256 * 1024 * 1024
 
 
 class ImportFailed(Exception):
@@ -251,6 +270,8 @@ class _Log:
                 except BaseException:
                     del self.entries[start + k:]
                     raise
+                if e.get("atomic"):
+                    self.save()  # a renamed-in transcript is hashed in the log at once
             self.save()
 
     def backup(self, path: Path) -> Path:
@@ -267,8 +288,8 @@ class _Log:
         self._known = {x for x in self._known if x != k and not x.startswith(k + "\\")}
         return dst
 
-    def git_refs(self, repo: Path, prefix: str) -> dict:
-        entry = {"op": "git-refs", "repo": str(repo), "prefix": prefix}
+    def git_refs(self, repo: Path, prefix: str, refs_before: dict[str, str]) -> dict:
+        entry = {"op": "git-refs", "repo": str(repo), "prefix": prefix, "refs_before": refs_before}
         self.entries.append(entry)
         self.save()
         return entry
@@ -340,6 +361,7 @@ class _Ctx:
     counts: dict[str, int] = field(default_factory=dict)
     transcript_stats: RewriteStats | None = None
     _scratch_n: int = 0
+    _git_n: int = 0
 
     def count(self, what: str, n: int) -> None:
         self.counts[what] = self.counts.get(what, 0) + n
@@ -412,16 +434,7 @@ def _incoming_heads(zip_path: Path, files: list[dict], arc_prefix: str) -> dict[
 
 
 def _repo_refs(repo: Path, prefix: str) -> dict[str, str] | None:
-    r = gitops.git("for-each-ref", "--format=%(objectname) %(refname)", _HEADS.rstrip("/"),
-                   prefix.rstrip("/"), cwd=repo, check=False)
-    if r.returncode != 0:
-        return None
-    out: dict[str, str] = {}
-    for line in r.stdout.splitlines():
-        sha, _, ref = line.partition(" ")
-        if ref:
-            out[ref] = sha
-    return out
+    return gitops.list_refs(repo, _HEADS.rstrip("/"), prefix.rstrip("/"))
 
 
 def _import_prefix(label: str) -> str:
@@ -524,17 +537,41 @@ def _install_git(c: _Ctx, fetch: dict[str, bool]) -> None:
                 c.count("git", len(jobs))
                 entry["files"] = len(jobs)
         elif g["action"] == "fetch":
-            if not fetch.get(g["rel"], True):
+            repo = g["target"].parent
+            needed = fetch.get(g["rel"], True)
+            source = None if not needed or gitops.is_long(repo) else _fetch_source(c, g)
+            if not needed:
                 entry["action"] = "up-to-date"
+            elif source is None:
+                # R27: git cannot run against the repo or the staged source; the files came in anyway.
+                entry["action"] = "skip-long-path"
+                c.warnings.append(f"git-long-path:{g['rel']}")
             else:
-                repo = g["target"].parent
-                logged = c.log.git_refs(repo, _import_prefix(plan.label))
-                prefix, refs = gitops.fetch_into(repo, c.staged(g["arc_prefix"].rstrip("/")), plan.label)
-                if prefix != logged["prefix"]:
-                    logged["prefix"] = prefix
+                prefix = _import_prefix(plan.label)
+                before = gitops.list_refs(repo, prefix.rstrip("/"))  # R25: what undo puts back
+                if before is None:
+                    raise RuntimeError(f"cannot list the refs of {repo}")
+                logged = c.log.git_refs(repo, prefix, before)
+                got, refs = gitops.fetch_into(repo, source, plan.label)
+                if got != logged["prefix"]:
+                    logged["prefix"] = got
                     c.log.save()
-                entry["prefix"], entry["refs"] = prefix, refs
+                entry["prefix"], entry["refs"] = got, refs
         c.git.append(entry)
+
+
+def _fetch_source(c: _Ctx, g: dict) -> Path | None:
+    """The staged .git to fetch from, at a path git accepts: a deep one is first moved to a short
+    name inside staging (never logged; it goes with the staging folder). None if none fits (R27)."""
+    src = c.staged(g["arc_prefix"].rstrip("/"))
+    if len(str(src)) < _SOURCE_LIMIT:
+        return src
+    c._git_n += 1
+    short = c.plan.staging / f"git-{c._git_n}"
+    if len(str(short)) >= gitops.GIT_DIR_LIMIT:
+        return None
+    replace_with_retry(lp(src), lp(short))
+    return short
 
 
 def _mode_for(name: str) -> str:
@@ -555,7 +592,7 @@ def _install_side(c: _Ctx, items: list[_Side], pm: PathMap, new_sid: str | None,
             if os.path.lexists(lp(target)):
                 c.log.backup(target)
             jobs.append(_Job(target, partial(_jsonl_job, c, it.src, target, pm, new_sid, drop),
-                             {"kind": it.kind, **it.extra}))
+                             {"kind": it.kind, "atomic": True, **it.extra}))
             c.transcripts.append((it.src, target, pm, new_sid, drop))
             continue
         if it.mode == "paste" and os.path.lexists(lp(target)):
@@ -681,13 +718,14 @@ def _install_session_side(c: _Ctx, moves) -> tuple[Path, PathMap, str | None, fr
     if moves is None:
         return None
     source, to_backup = moves
+    # Before any backup: the map reads the copy's launch folder and its repo (R27).
+    pm = _move_map(c, source, source.transcript) if source is not None else None
     backed = {_key(loc.transcript): _backup_copy(c, loc) for loc in to_backup}
-    if source is None:
+    if source is None or pm is None:
         return None
     t_backup, s_backup = backed[_key(source.transcript)]
     if t_backup is None:
         return None
-    pm = _move_map(c, source, t_backup)
     if s_backup is not None:
         # The importer's own records: nothing is dropped.
         _install_side(c, _tree_items(s_backup, plan.target_project_dir / plan.sid, "session"), pm, None, _NO_DROP)
@@ -819,7 +857,7 @@ def _install_transcript(c: _Ctx, source) -> None:
         c.transcript_stats = _rewrite_jsonl_file(src, dst, pm, new_sid, drop)
         return _sha256(dst)
 
-    c.log.creates([_Job(dst, run, {"kind": "transcript"})])
+    c.log.creates([_Job(dst, run, {"kind": "transcript", "atomic": True})])
     c.transcripts.append((src, dst, pm, new_sid, drop))
 
 
@@ -875,24 +913,124 @@ def _report(plan: ImportPlan, *, changed: bool, import_id: str | None, log: Path
     }
 
 
+# --------------------------------------------------------------------------- earlier copies (R26)
+
+
+def _zip_identity(zip_path: Path) -> tuple[str, str | None]:
+    """Ruling R26: (sha256 of the zip's manifest.json bytes, the session id it names or None)."""
+    with open_member(zip_path, MANIFEST_NAME) as f:
+        data = f.read(_MAX_MANIFEST + 1)
+    if len(data) > _MAX_MANIFEST:
+        raise UnsafeZipError(f"{MANIFEST_NAME} is implausibly large")
+    sid = None
+    try:
+        source = json.loads(data).get("source")
+        sid = source.get("sid") if isinstance(source, dict) else None
+    except (ValueError, AttributeError, RecursionError):
+        pass
+    return hashlib.sha256(data).hexdigest(), sid if isinstance(sid, str) else None
+
+
+@dataclass
+class _Prior:
+    sid: str
+    locations: list[tr.SessionLocation]
+    import_id: str
+
+
+def _prior_copy(env: Env, identity: str, source_sid: str | None) -> _Prior | None:
+    """The newest finished, not undone import of this same zip (zip_identity and source_sid) that
+    installed the session as a copy whose transcript is still on this machine."""
+    if not source_sid:
+        return None
+    folder = env.claude_dir.joinpath(*_IMPORTS)
+    try:
+        with os.scandir(lp(folder)) as it:
+            names = sorted((e.name for e in it if e.is_dir(follow_symlinks=False)), reverse=True)
+    except OSError:
+        return None
+    needle = identity.encode("ascii")
+    for name in names:  # import ids start with the time: newest first
+        try:
+            with open(lp(folder / name / "log.json"), "rb") as f:
+                if needle not in f.read(_LOG_HEAD):
+                    continue
+                f.seek(0)
+                log = json.loads(f.read())
+        except (OSError, ValueError, RecursionError):
+            continue
+        if (not isinstance(log, dict) or log.get("zip_identity") != identity
+                or log.get("source_sid") != source_sid or log.get("finished") is not True
+                or log.get("undone") or log.get("session_action") != "copy"):
+            continue
+        new_sid = log.get("new_sid")
+        try:
+            if not isinstance(new_sid, str) or str(uuid.UUID(new_sid)) != new_sid:
+                continue
+        except ValueError:
+            continue
+        locations = tr.find_sessions(env.claude_dir, new_sid)
+        if locations:
+            return _Prior(new_sid, locations, name)
+    return None
+
+
+def _prior_folder(plan: ImportPlan, prior: _Prior) -> Path | None:
+    """Where `claude --resume` finds the earlier copy."""
+    if any(_key(loc.project_dir) == _key(plan.target_project_dir) for loc in prior.locations):
+        return plan.dest
+    loc = prior.locations[0]
+    try:
+        cwd, _ = tr.launch_cwd(loc.transcript, loc.project_dir.name)
+    except OSError:
+        return None
+    return Path(cwd) if cwd else None
+
+
 # --------------------------------------------------------------------------- run
+
+
+def _not_started(what: str, e: Exception) -> ImportFailed:
+    """An error before anything was written, in the one shape the skill reads."""
+    return ImportFailed(f"{what}: {_describe(e)}", {"import_id": None, "log": None, "stage": what.split()[0],
+                                                     "error": _describe(e)})
 
 
 def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "auto", move_existing: bool = False,
                label: str | None = None) -> dict:
     """Import a session zip into dest (spec 6.4). See the module docstring.
 
-    Raises ImportFailed (details: import_id, log, error) when the import stops after writing began,
-    and before writing anything when a replace (or a move) would touch a session that is live.
+    Raises ImportFailed for every failure. Before anything is written (details: import_id None,
+    and stage "plan" or "extract", or reason "session-live" when a replace or a move would touch a
+    running session); after writing began, details hold import_id, log and error.
     """
-    plan = build_plan(env, Path(zip_path), Path(dest), session_mode=session_mode, label=label)
+    zip_path, dest = Path(zip_path), Path(dest)
+    try:
+        identity, zip_sid = _zip_identity(zip_path)
+        prior = _prior_copy(env, identity, zip_sid)
+        plan = build_plan(env, zip_path, dest, session_mode=session_mode, label=label,
+                          new_sid=prior.sid if prior else None)
+    except Exception as e:
+        raise _not_started("plan failed", e) from e
     live_details = {"import_id": None, "reason": "session-live", "sid": plan.sid, "status": plan.status}
     if plan.session_action == "replace" and plan.live:
         raise ImportFailed(f"session {plan.sid} is running; it cannot be replaced while it is live", live_details)
-    moves = _move_plan(plan) if move_existing else None
+    # R26: this zip was already installed here as a copy, and that copy is still here: it is the
+    # copy this import would make, so the session counts as identical to it (no second copy).
+    duplicate = prior is not None and plan.session_action == "copy" and plan.new_sid == prior.sid
+    if duplicate:
+        plan.status, plan.session_action = "identical", "skip"
+        plan.warnings.append(f"already-imported-as:{prior.sid}")
+    moves = _move_plan(plan) if move_existing and not duplicate else None
     if moves is not None and plan.live:
         raise ImportFailed(f"session {plan.sid} is running; it cannot be moved while it is live", live_details)
-    fetch = {g["rel"]: _fetch_needed(plan, g) for g in plan.git_actions if g["action"] == "fetch"}
+    try:
+        fetch = {g["rel"]: _fetch_needed(plan, g) for g in plan.git_actions if g["action"] == "fetch"}
+    except Exception as e:
+        raise _not_started("plan failed", e) from e
+
+    def resume_at(moved: bool) -> Path | None:
+        return _prior_folder(plan, prior) if duplicate else _resume_folder(plan, moved)
 
     if not _has_work(plan, moves, fetch):
         git = []
@@ -902,15 +1040,18 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
                 entry["action"] = "up-to-date"
             git.append(entry)
         return _report(plan, changed=False, import_id=None, log=None, c=None, git=git,
-                       resume_at=_resume_folder(plan, False), verification={"ok": True, "errors": []},
-                       staging=None)
+                       resume_at=resume_at(False), verification={"ok": True, "errors": []}, staging=None)
 
-    extract_verified(plan.zip_path, plan.manifest, plan.staging)
+    try:
+        extract_verified(plan.zip_path, plan.manifest, plan.staging)
+    except Exception as e:
+        raise _not_started("extract failed", e) from e
     keep = os.environ.get("ST_KEEP_STAGING") == "1"
     log: _Log | None = None
     try:
-        log = _Log(env.claude_dir / "session-transfer" / "imports" / plan.import_id, {
-            "import_id": plan.import_id, "zip": str(plan.zip_path), "dest": str(plan.dest), "sid": plan.sid,
+        log = _Log(env.claude_dir.joinpath(*_IMPORTS, plan.import_id), {
+            "import_id": plan.import_id, "zip_identity": identity, "source_sid": plan.sid,
+            "zip": str(plan.zip_path), "dest": str(plan.dest), "sid": plan.sid,
             "new_sid": plan.new_sid, "status": plan.status, "session_action": plan.session_action,
             "label": plan.label, "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         })
@@ -941,5 +1082,5 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         if not keep:
             _remove_tree(plan.staging)
     return _report(plan, changed=True, import_id=plan.import_id, log=log.path, c=c, git=c.git,
-                   resume_at=_resume_folder(plan, moves is not None), verification=verification,
+                   resume_at=resume_at(moves is not None), verification=verification,
                    staging=plan.staging if keep else None)

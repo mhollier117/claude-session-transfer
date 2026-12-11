@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import subprocess
 import uuid
 import zipfile
@@ -14,11 +15,12 @@ from pathlib import Path
 import pytest
 
 from session_transfer.archive import UnsafeZipError
-from session_transfer.env import canonical_path, encode_folder_name
+from session_transfer.env import canonical_path, encode_folder_name, lp
 from session_transfer.exporter import ExportOptions, run_export
 from session_transfer.liveness import process_start_filetime
 from session_transfer.pathmap import PathMap
 from session_transfer.planner import (
+    GIT_ACTIONS,
     ImportPlan,
     build_plan,
     memory_index_missing_lines,
@@ -637,6 +639,45 @@ def test_plan_finds_long_path_session(machine, tmp_path, legacy_long_paths, monk
     plan = build_plan(b, z, dest)
     assert plan.status == "identical" and [x.transcript for x in plan.existing] == [existing]
     assert plan.existing[0].project_dir == plan.target_project_dir
+
+
+def test_plan_long_existing_repo_skips_git(machine, tmp_path):
+    """R27: an existing destination past 260 characters is planned without running git there; a
+    repo in it cannot be compared or fetched into (skip-long-path) and still keys memory."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(tmp_path / "a" / "work" / "myproj")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path.joinpath("b", "work", "d" * 120, "e" * 120)
+    os.makedirs(lp(dest))
+
+    plan = build_plan(b, z, dest)  # no repo there yet: the .git is installed (copied as files)
+    assert by_rel(plan.git_actions) == {".": "install"} and plan.memory_root == canonical_path(dest)
+
+    shutil.copytree(lp(launch / ".git"), lp(dest / ".git"))
+    plan = build_plan(b, z, dest)
+    assert "skip-long-path" in GIT_ACTIONS
+    assert by_rel(plan.git_actions) == {".": "skip-long-path"}
+    assert "git-long-path:." in plan.warnings and not any(w.startswith("git-different") for w in plan.warnings)
+    assert plan.memory_root == canonical_path(dest)
+    assert by_rel(plan.project_actions)["f.txt"] == "write"  # files still come in
+
+
+def test_plan_copy_takes_a_given_new_sid(machine, tmp_path):
+    """R26: run_import passes an earlier copy's id; it must be a canonical uuid (it names files)."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    given = str(uuid.uuid4())
+    plan = build_plan(b, z, dest, session_mode="copy", new_sid=given)
+    assert plan.new_sid == given
+    assert any(new.endswith(given) for _old, new in plan.pathmap_pairs)
+    assert build_plan(b, z, dest, new_sid=given).new_sid is None  # not a copy: no new id
+    for bad in ("..\\x", given.upper(), "not-a-uuid"):
+        with pytest.raises(ValueError):
+            build_plan(b, z, dest, session_mode="copy", new_sid=bad)
 
 
 # --------------------------------------------------------------------------- the private profile (R21)

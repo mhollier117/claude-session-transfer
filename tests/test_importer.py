@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import _winapi
+import hashlib
 import json
 import os
+import shutil
+import stat
 import subprocess
 import zipfile
 from pathlib import Path
@@ -10,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import session_transfer.importer as importer_mod
+from session_transfer.archive import UnsafeZipError
 from session_transfer.env import canonical_path, encode_folder_name, lp
 from session_transfer.exporter import ExportOptions, run_export
 from session_transfer.importer import ImportFailed, run_import
@@ -165,15 +169,67 @@ def creates(log: dict) -> list[dict]:
 
 
 def tree(root: Path) -> dict[str, tuple]:
-    """Every folder and file below root, with sizes and modified times."""
+    """Every folder and file below root, with sizes and modified times (long paths too)."""
     out: dict[str, tuple] = {}
-    for dirpath, _dirs, files in os.walk(root):
+    for dirpath, _dirs, files in os.walk(lp(root)):
         out[dirpath] = ("dir", os.stat(dirpath).st_mtime_ns)
         for f in files:
             p = os.path.join(dirpath, f)
             st = os.stat(p)
             out[p] = (st.st_size, st.st_mtime_ns)
     return out
+
+
+def snapshot(root: Path, *exclude: Path) -> dict[str, object]:
+    """Every folder, and every file's bytes, below root, except below the excluded folders."""
+    ex = [os.path.normcase(lp(p)) for p in exclude]
+    out: dict[str, object] = {}
+    for dirpath, dirs, files in os.walk(lp(root)):
+        k = os.path.normcase(dirpath)
+        if any(k == e or k.startswith(e + "\\") for e in ex):
+            dirs[:] = []
+            continue
+        out[dirpath] = "dir"
+        for f in files:
+            with open(os.path.join(dirpath, f), "rb") as fh:
+                out[os.path.join(dirpath, f)] = fh.read()
+    return out
+
+
+def sha256_of(path) -> str:
+    with open(lp(path), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def phased_undo(log: dict) -> list[str]:
+    """The undo the log promises (module docstring; Task 11 owns the real one): creates, then
+    created_dirs, then backups. Returns the problems met; [] when it could undo everything."""
+    problems = []
+    for e in reversed(log["entries"]):
+        if e["op"] != "create" or not os.path.lexists(lp(e["path"])):
+            continue
+        want = e["sha256"] or e.get("expected")
+        if want is None and not e.get("atomic"):
+            problems.append(f"no hash: {e['path']}")
+        elif want is None or sha256_of(e["path"]) == want:
+            os.unlink(lp(e["path"]))
+        else:
+            problems.append(f"changed: {e['path']}")
+    for d in reversed(log["created_dirs"]):
+        try:
+            os.rmdir(lp(d))
+        except OSError:
+            pass
+    for e in reversed(log["entries"]):
+        if e["op"] != "backup":
+            continue
+        if not os.path.lexists(lp(e["backup"])):
+            problems.append(f"backup missing: {e['backup']}")
+        elif os.path.lexists(lp(e["path"])):
+            problems.append(f"conflict: {e['path']}")
+        else:
+            os.replace(lp(e["backup"]), lp(e["path"]))
+    return problems
 
 
 def register_live(env, sid: str) -> None:
@@ -393,12 +449,23 @@ def test_import_git_fetch_into_clone(machine, tmp_path):
     assert git(dest, "rev-parse", "refs/remotes/import-Ann-K/main") == git(launch, "rev-parse", "main")
     assert git(dest, "rev-parse", "main") == first  # b's own branch is not touched
     log = load_log(r)
-    assert {"op": "git-refs", "repo": str(dest), "prefix": "refs/remotes/import-Ann-K/"} in log["entries"]
+    assert {"op": "git-refs", "repo": str(dest), "prefix": "refs/remotes/import-Ann-K/",
+            "refs_before": {}} in log["entries"]
     # The incoming .git is never written into the clone; a differing file comes in beside the original.
     assert not any(e["kind"] == "git" for e in creates(log))
     assert (dest / "f.txt").read_text(encoding="utf-8") == "x"
     assert (dest / "f.txt.incoming").read_text(encoding="utf-8") == "changed on a"
     assert r["incoming_files"] == ["f.txt"] and r["verification"]["ok"] is True
+
+    # R25: a later fetch under the same prefix records what was there, so undo can put it back.
+    old = {ref: git(dest, "rev-parse", ref) for ref in g["refs"]}
+    write(launch / "g.txt", "third")
+    git(launch, "add", "g.txt")
+    git(launch, "commit", "-q", "-m", "third")
+    r2 = run_import(b, export_zip(a, tmp_path, "second.zip"), dest, label="Ann K")
+    entry = next(e for e in load_log(r2)["entries"] if e["op"] == "git-refs")
+    assert entry["refs_before"] == old
+    assert git(dest, "rev-parse", "refs/remotes/import-Ann-K/main") == git(launch, "rev-parse", "main")
 
 
 # --------------------------------------------------------------------------- round trip
@@ -454,20 +521,25 @@ def test_round_trip_incoming_extends(machine, tmp_path):
     assert (a_transcript.parent / SID / "subagents" / "agent-a1.jsonl").is_file()
 
 
-def test_round_trip_diverged_copy(machine, tmp_path):
+def diverged(machine, tmp_path) -> tuple:
+    """A exports, then keeps working; B imports, continues and exports: (a, launch, z2, A's transcript)."""
     a, b = machine("a"), machine("b")
     launch = project(tmp_path)
     a_transcript = full_session(a, launch, two_turn_records(launch))
     z1 = export_zip(a, tmp_path, "a.zip", cut="last-prompt")
     # A keeps working after the export: a real prompt the zip never saw.
     append_records(a_transcript, turn(launch, "u-9", "u-10", "u-6", "p-4", "more work on a"))
-    a_before = a_transcript.read_bytes()
-
     destb = tmp_path / "b" / "work" / "proj"
     run_import(b, z1, destb)
     DB = canonical_path(destb)
     append_records(folder_of(b, DB) / f"{SID}.jsonl", turn(DB, "u-7", "u-8", "u-4", "p-3", "continue on b"))
     z2 = export_zip(b, tmp_path, "b.zip", cut="end")
+    return a, launch, z2, a_transcript
+
+
+def test_round_trip_diverged_copy(machine, tmp_path):
+    a, launch, z2, a_transcript = diverged(machine, tmp_path)
+    a_before = a_transcript.read_bytes()
 
     r = run_import(a, z2, launch)
 
@@ -490,6 +562,99 @@ def test_round_trip_diverged_copy(machine, tmp_path):
     assert (folder / SID / "subagents" / "agent-a1.jsonl").is_file()
     assert (a.claude_dir / "file-history" / SID / "0123456789abcdef@v1").is_file()
     assert not any(e["op"] == "backup" for e in load_log(r)["entries"])
+
+
+def test_reimport_after_diverged_copy_noop(machine, tmp_path):
+    """Review Focus 5 / R26: the same diverged zip again finds the copy it made; no second copy."""
+    a, launch, z2, _ = diverged(machine, tmp_path)
+    first = run_import(a, z2, launch)
+    new = first["sid"]
+    log = load_log(first)
+    with zipfile.ZipFile(z2) as zf:
+        assert log["zip_identity"] == hashlib.sha256(zf.read("manifest.json")).hexdigest()
+    assert log["source_sid"] == SID and log["new_sid"] == new
+    before = tree(tmp_path)
+
+    r = run_import(a, z2, launch)
+
+    assert (r["status"], r["session_action"], r["changed"], r["sid"]) == ("identical", "skip", False, new)
+    assert r["import_id"] is None and r["log"] is None
+    assert r["resume_command"] == resume(launch, new)
+    assert f"already-imported-as:{new}" in r["warnings"]
+    assert tree(tmp_path) == before
+
+    # Once that copy is gone, or its import was undone, a re-import makes a copy again.
+    log["undone"] = True
+    Path(first["log"]).write_text(json.dumps(log), encoding="utf-8")
+    again = run_import(a, z2, launch)
+    assert (again["session_action"], again["changed"]) == ("copy", True) and again["sid"] not in (SID, new)
+
+
+# --------------------------------------------------------------------------- hard stop (undo contract)
+
+
+def rich_replace(machine, tmp_path) -> tuple:
+    """A round trip whose A-side import replaces A's session (folder, file-history, todos, tasks)
+    and also merges MEMORY.md, adds a memory .incoming.md and a project .incoming copy:
+    (a, z2, launch)."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    mem = folder_of(a, launch) / "memory"
+    write(mem / "MEMORY.md", "- [notes](notes.md)\n")
+    write(mem / "notes.md", "remember")
+    full_session(a, launch, two_turn_records(launch))
+    z1 = export_zip(a, tmp_path, "a.zip", cut="last-prompt")
+    destb = tmp_path / "b" / "work" / "proj"
+    run_import(b, z1, destb)
+    DB = canonical_path(destb)
+    append_records(folder_of(b, DB) / f"{SID}.jsonl", turn(DB, "u-7", "u-8", "u-4", "p-3", "continue on b"))
+    with open(folder_of(b, DB) / "memory" / "MEMORY.md", "ab") as f:
+        f.write(b"- [b-only](b.md)\n")
+    write(folder_of(b, DB) / "memory" / "notes.md", "b changed notes")
+    write(DB / "a.py", "print('b')\n")
+    return a, export_zip(b, tmp_path, "b.zip", cut="end"), launch
+
+
+class Died(BaseException):
+    """The process dies: none of the importer's handlers get to tidy the log."""
+
+
+@pytest.mark.parametrize("name", ["agent-a1.jsonl", f"{SID}.jsonl"])
+def test_hard_stop_after_transcript_rename(machine, tmp_path, monkeypatch, name):
+    """Important 2: a hard stop after a transcript (subagent or main) is renamed into place but
+    before the log is saved again still leaves a log that undoes the import exactly."""
+    a, z2, launch = rich_replace(machine, tmp_path)
+    imports = a.claude_dir / "session-transfer" / "imports"
+    before = snapshot(tmp_path / "a", imports, a.staging_root)
+    real = importer_mod.rewrite_jsonl
+
+    def die_after_rename(src, dst, pm, **kw):
+        stats = real(src, dst, pm, **kw)  # the temp file is written and renamed into place
+        if Path(dst).name == name:
+            raise Died()
+        return stats
+
+    monkeypatch.setattr(importer_mod, "rewrite_jsonl", die_after_rename)
+    monkeypatch.setattr(importer_mod._Log, "fail", lambda self, error: None)  # nothing tidies after a death
+    with pytest.raises(Died):
+        run_import(a, z2, launch)
+
+    [log_path] = imports.glob("*/log.json")
+    log = json.loads(log_path.read_text(encoding="utf-8"))
+    kinds = {e.get("kind") for e in log["entries"]}
+    if name == f"{SID}.jsonl":  # everything before the transcript ran
+        assert {"incoming", "memory", "memory-incoming", "session", "file-history", "todos"} <= kinds
+    else:  # stopped inside the side data: memory not reached
+        assert {"incoming", "session"} <= kinds and "memory" not in kinds
+    assert any(e["op"] == "backup" and Path(e["path"]).name == SID for e in log["entries"])  # the session folder
+    dead = next(e for e in creates(log) if Path(e["path"]).name == name)
+    assert dead["atomic"] is True and dead["sha256"] is None and os.path.isfile(lp(dead["path"]))
+    if name == f"{SID}.jsonl":  # the subagent before it was saved with its hash at once
+        sub = next(e for e in creates(log) if Path(e["path"]).name == "agent-a1.jsonl")
+        assert sub["atomic"] is True and sub["sha256"] == sha256_of(sub["path"])
+
+    assert phased_undo(log) == []
+    assert snapshot(tmp_path / "a", imports, a.staging_root) == before
 
 
 # --------------------------------------------------------------------------- live sessions (Review Focus 3)
@@ -791,6 +956,146 @@ def test_long_node_modules_path(machine, tmp_path, legacy_long_paths):
         assert f.read() == b"deep"
     assert r["verification"] == {"ok": True, "errors": []}
     assert any(e["path"] == str(target) for e in creates(json.loads(open(lp(r["log"]), "rb").read())))
+
+
+def long_dir(base: Path) -> Path:
+    """An existing folder whose path is past 260 characters."""
+    path = base.joinpath("d" * 120, "e" * 120)
+    os.makedirs(lp(path), exist_ok=True)
+    return path
+
+
+def test_import_into_long_existing_dest(machine, tmp_path):
+    """Important 3 / R27: an existing destination past 260 characters plans and imports (git never
+    runs there), and a re-import is a no-op."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = long_dir(tmp_path / "b" / "work")
+    assert len(str(dest)) > 260
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert (r["status"], r["verification"]) == ("new", {"ok": True, "errors": []})
+    assert [(g["rel"], g["action"]) for g in r["git"]] == [(".", "install")]  # copied as files
+    with open(lp(D / "a.py"), "rb") as f:
+        assert f.read() == b"print('a')\n"
+    assert os.path.isfile(lp(D / ".git" / "HEAD"))
+    assert {x["cwd"] for x in records(folder_of(b, D) / f"{SID}.jsonl") if "cwd" in x} == {str(D)}
+    before = tree(tmp_path)
+
+    again = run_import(b, z, dest)
+
+    assert again["changed"] is False and again["status"] == "identical"
+    assert [(g["rel"], g["action"]) for g in again["git"]] == [(".", "skip-long-path")]
+    assert "git-long-path:." in again["warnings"]
+    assert tree(tmp_path) == before
+
+
+def test_import_into_long_clone_skips_git(machine, tmp_path):
+    """R27: a repo too deep for git cannot be compared or fetched into: skip-long-path, with the
+    project files still installed."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = long_dir(tmp_path / "b" / "work")
+    shutil.copytree(lp(launch / ".git"), lp(dest / ".git"))  # b's clone of the repo
+    with open(lp(dest / "a.py"), "wb") as f:
+        f.write(b"b's a.py")
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert [(g["rel"], g["action"]) for g in r["git"]] == [(".", "skip-long-path")]
+    assert "git-long-path:." in r["warnings"] and r["verification"]["ok"] is True
+    assert r["status"] == "new" and r["incoming_files"] == ["a.py"]
+    with open(lp(D / "a.py.incoming"), "rb") as f:
+        assert f.read() == b"print('a')\n"
+    assert not any(e["op"] == "git-refs" for e in load_log(r)["entries"])
+    assert build_plan(b, z, dest).memory_root == D  # the repo is found by walking up, without git
+
+
+def test_move_existing_from_long_old_folder(machine, tmp_path):
+    """R27: move_existing from an old launch folder past 260 characters (its memory root is looked
+    up without git, before any backup)."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    old = canonical_path(long_dir(tmp_path / "b" / "work"))
+    loc = make_session(b, old, SID, default_records(old, SID))
+    with open(lp(loc), "rb") as f:
+        old_bytes = f.read()
+    new = tmp_path / "b" / "work" / "new-place"
+
+    r = run_import(b, z, new, move_existing=True)
+
+    N = canonical_path(new)
+    moved = folder_of(b, N) / f"{SID}.jsonl"
+    assert r["verification"]["ok"] is True and r["resume_command"] == resume(N, SID)
+    assert not os.path.lexists(lp(loc))
+    assert {x["cwd"] for x in records(moved) if "cwd" in x} == {str(N)}
+    backups = {e["path"]: e["backup"] for e in load_log(r)["entries"] if e["op"] == "backup"}
+    with open(lp(backups[str(loc)]), "rb") as f:
+        assert f.read() == old_bytes
+
+
+def test_errors_before_writing_are_import_failed(machine, tmp_path, monkeypatch):
+    """One error shape for the skill: a bad zip, a bad destination or a failed extraction is an
+    ImportFailed with no import id, and nothing is written."""
+    a, b = machine("a"), machine("b")
+    with pytest.raises(ImportFailed) as ei:
+        run_import(b, write(tmp_path / "zips" / "garbage.zip", "not a zip"), tmp_path / "b" / "work" / "proj")
+    assert (ei.value.details["stage"], ei.value.details["import_id"]) == ("plan", None)
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    with pytest.raises(ImportFailed, match="not a folder") as ei:
+        run_import(b, z, write(tmp_path / "b" / "a-file", "x"))
+    assert ei.value.details["stage"] == "plan"
+
+    def broken(*args, **kw):
+        raise UnsafeZipError("sha256 mismatch for 'project/a.py'")
+
+    monkeypatch.setattr(importer_mod, "extract_verified", broken)
+    with pytest.raises(ImportFailed, match="sha256 mismatch") as ei:
+        run_import(b, z, tmp_path / "b" / "work" / "proj")
+    assert (ei.value.details["stage"], ei.value.details["import_id"]) == ("extract", None)
+    assert not (b.claude_dir / "session-transfer").exists()
+    assert not (tmp_path / "b" / "work" / "proj").exists()
+
+
+def test_fetch_from_a_deep_staged_repo(machine, tmp_path, monkeypatch):
+    """R27: a staged .git too deep for git is moved to a short name in staging before the fetch;
+    when even that is too long, the fetch is skipped and the files still come in."""
+    a, b, c = machine("a"), machine("b"), machine("c")
+    launch = init_repo(project(tmp_path))
+    dest_b = canonical_path(clone(launch, tmp_path / "b" / "work" / "clone"))
+    dest_c = canonical_path(clone(launch, tmp_path / "c" / "work" / "clone"))
+    write(launch / "f.txt", "changed on a")
+    git(launch, "commit", "-q", "-am", "second")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    monkeypatch.setattr(importer_mod, "_SOURCE_LIMIT", 10)  # every staged .git counts as deep
+    monkeypatch.setenv("ST_KEEP_STAGING", "1")
+
+    r = run_import(b, z, dest_b)
+
+    assert r["git"][0]["action"] == "fetch"
+    assert git(dest_b, "rev-parse", "refs/remotes/import-a/main") == git(launch, "rev-parse", "main")
+    staging = Path(r["staging"])
+    assert (staging / "git-1" / "HEAD").is_file() and not (staging / "project" / ".git").exists()
+
+    monkeypatch.setattr(importer_mod.gitops, "GIT_DIR_LIMIT", 10)  # and no short name fits either
+    r = run_import(c, z, dest_c)
+
+    assert r["git"][0]["action"] == "skip-long-path" and "git-long-path:." in r["warnings"]
+    assert not any(e["op"] == "git-refs" for e in load_log(r)["entries"])
+    assert (dest_c / "f.txt.incoming").read_text(encoding="utf-8") == "changed on a"
+    assert r["verification"]["ok"] is True
 
 
 # --------------------------------------------------------------------------- verification

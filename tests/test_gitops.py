@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from session_transfer import gitops
+from session_transfer.env import lp
 from session_transfer.gitops import RepoInfo
 
 IDENT = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
@@ -222,6 +224,77 @@ def test_hooks_never_run(tmp_path):
     run(repo, "add", "g.txt")
     subprocess.run(["git", *IDENT, "commit", "-q", "-m", "m2"], cwd=repo, check=True, capture_output=True)
     assert marker.exists()
+
+
+# --------------------------------------------------------------------------- long paths (R27)
+
+
+def long_copy(repo: Path, dst: Path) -> Path:
+    """A copy of repo's .git in a folder too deep for git to run in."""
+    os.makedirs(lp(dst), exist_ok=True)
+    shutil.copytree(lp(repo / ".git"), lp(dst / ".git"))
+    return dst
+
+
+def test_long_repo_found_without_git(tmp_path):
+    repo = init_repo(tmp_path / "short")
+    deep = long_copy(repo, tmp_path.joinpath("d" * 120, "e" * 120))
+    sub = deep / "sub" / "x"
+    os.makedirs(lp(sub))
+    assert gitops.is_long(deep) and gitops.is_long(lp(deep)) and not gitops.is_long(repo)
+    assert gitops.repo_root(sub) == deep
+    assert gitops.memory_root(sub) == deep
+    plain = tmp_path.joinpath("p" * 120, "q" * 120)
+    os.makedirs(lp(plain))
+    assert gitops.repo_root(plain) is None and gitops.memory_root(plain) == plain
+    # A folder named .git without HEAD is not a repo: the walk goes on up past it.
+    fake = tmp_path.joinpath("f" * 120, "g" * 120)
+    os.makedirs(lp(fake / ".git"))
+    assert gitops.repo_root(fake) is None
+
+    # git never gets the deep folder as its cwd: a failure, not WinError 267.
+    r = gitops.git("status", cwd=deep, check=False)
+    assert r.returncode == 128 and "too long" in r.stderr
+    with pytest.raises(subprocess.CalledProcessError):
+        gitops.git("status", cwd=deep)
+    with pytest.raises(subprocess.CalledProcessError):
+        gitops.fetch_into(deep, repo, "x")
+    assert gitops.list_refs(deep, "refs/heads") is None
+    assert gitops.list_refs(repo, "refs/heads") == {"refs/heads/main": run(repo, "rev-parse", "main")}
+    assert gitops.list_refs(repo, "refs/remotes/import-x") == {}
+
+
+def test_long_worktree_and_submodule_links(tmp_path):
+    main = init_repo(tmp_path / "main repo")
+    gitdir = main / ".git" / "worktrees" / "w"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    (gitdir / "HEAD").write_text("ref: refs/heads/w\n", encoding="utf-8")
+    wt = tmp_path.joinpath("w" * 120, "t" * 120)
+    os.makedirs(lp(wt / "deep"))
+    with open(lp(wt / ".git"), "w", encoding="utf-8") as f:
+        f.write(f"gitdir: {gitdir}\n")
+    assert gitops.repo_root(wt / "deep") == wt
+    assert gitops.memory_root(wt / "deep") == main  # a worktree's memory is its main repo's
+
+    # A submodule link (its git dir has no commondir) is its own memory root; relative gitdir works.
+    sub = tmp_path.joinpath("s" * 120, "m" * 120)
+    os.makedirs(lp(sub))
+    modules = sub.parent / "modules" / "m"
+    os.makedirs(lp(modules))
+    with open(lp(sub / ".git"), "w", encoding="utf-8") as f:
+        f.write("gitdir: ../modules/m\n")
+    assert gitops.memory_root(sub) == sub
+    # A malformed link file ends the search: git fails there too.
+    bad = tmp_path.joinpath("b" * 120, "c" * 120)
+    os.makedirs(lp(bad))
+    with open(lp(bad / ".git"), "w", encoding="utf-8") as f:
+        f.write("not a link\n")
+    assert gitops.repo_root(bad) is None and gitops.memory_root(bad) == bad
+
+
+def test_git_always_enables_long_paths():
+    assert "core.longpaths=true" in gitops._CONFIG
 
 
 def test_git_missing_and_check(tmp_path, monkeypatch):

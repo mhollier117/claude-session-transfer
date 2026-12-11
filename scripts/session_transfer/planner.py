@@ -36,7 +36,8 @@ SESSION_MODES = ("auto", "replace", "copy", "skip")
 STATUSES = ("new", "identical", "incoming_extends", "existing_extends", "diverged")
 SESSION_ACTIONS = ("install", "replace", "copy", "skip")
 PROJECT_ACTIONS = ("write", "skip", "incoming", "blocked")
-GIT_ACTIONS = ("install", "fetch", "skip-different", "skip-link", "not-included", "skip-home-root", "blocked")
+GIT_ACTIONS = ("install", "fetch", "skip-different", "skip-link", "not-included", "skip-home-root", "blocked",
+               "skip-long-path")
 MEMORY_ACTIONS = ("write", "skip", "merge-index", "incoming")
 
 # spec 6.4 table, "Default (auto)" column.
@@ -444,8 +445,14 @@ def _git_actions(src: _Source, dest: Path, label: str, private: _Private, home_r
             action = "blocked"
             warnings.append(f"blocked-claude-dir:{prefix[len(_PROJECT):].rstrip('/')}")
         elif os.path.lexists(lp(base / ".git")):
-            # Reads the destination repo only (root commits, origin); never the zip's .git.
-            action = "fetch" if gitops.same_repo(r, base) else "skip-different"
+            if gitops.is_long(base):
+                # R27: git cannot run against a repo this deep, so it can neither be compared nor
+                # fetched into. Its files still come in (as project files do); the .git stays as is.
+                action = "skip-long-path"
+                warnings.append(f"git-long-path:{rel}")
+            else:
+                # Reads the destination repo only (root commits, origin); never the zip's .git.
+                action = "fetch" if gitops.same_repo(r, base) else "skip-different"
         else:
             action = "install"
         d = {"rel": rel, "action": action, "target": base / ".git", "kind": r["kind"], "included": included,
@@ -717,10 +724,16 @@ def _mcp(manifest: dict) -> list[str]:
 
 
 def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "auto",
-               label: str | None = None) -> ImportPlan:
-    """Validate the zip and decide every action of the import. Writes nothing (spec 6.4)."""
+               label: str | None = None, new_sid: str | None = None) -> ImportPlan:
+    """Validate the zip and decide every action of the import. Writes nothing (spec 6.4).
+
+    new_sid is the session id a copy gets (default: a fresh uuid4). run_import passes the id of an
+    earlier copy of the same zip (ruling R26), so its paths map exactly as they did then.
+    """
     if session_mode not in SESSION_MODES:
         raise ValueError(f"unknown session mode {session_mode!r} (expected one of {', '.join(SESSION_MODES)})")
+    if new_sid is not None and str(uuid.UUID(new_sid)) != new_sid:  # becomes a file and folder name
+        raise ValueError(f"new_sid {new_sid!r} is not a canonical uuid")
     zip_path = Path(zip_path)
     manifest = validate_zip(zip_path)
     src = _read_source(manifest)
@@ -765,7 +778,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         incoming_only, existing_only = len(incoming - mine), len(mine - incoming)
     live = is_live(env.claude_dir, sid)
     session_action = _session_action(status, session_mode)
-    new_sid = str(uuid.uuid4()) if session_action == "copy" else None
+    new_sid = (new_sid or str(uuid.uuid4())) if session_action == "copy" else None
     if session_action == "replace" and live:
         warnings.append("replace-refused-live")  # run_import raises; the skill explains
 
