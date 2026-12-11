@@ -36,6 +36,16 @@ _SYSTEM_DIRS = (
     "C:\\Program Files (x86)",
     "C:\\ProgramData",
 )
+# Under home, never offered as outside files (rulings R15-R17): Claude Code's account file and its
+# backup, and the AppData roots that hold browser cookies and credential stores.
+_HOME_PRIVATE = (
+    ".claude.json",
+    ".claude.json.backup",
+    "AppData",
+    "AppData\\Local",
+    "AppData\\Roaming",
+    "AppData\\LocalLow",
+)
 
 _STOP = r"\s\"'`|<>*?\r\n"
 # A drive path or a Git Bash /c/x path. Not preceded by a word character, dot, slash or colon,
@@ -433,19 +443,21 @@ def external_candidates(path: Path, project_root: Path, claude_dir: Path, *,
                         home: Path | None = None) -> list[Candidate]:
     """Absolute paths outside the project root that the session used (spec 6.3 step 4).
 
-    With home given (ruling R15), the user's private profile is never offered: ~/.claude.json,
-    home itself, and any ancestor of home (a drive root included).
+    With home given (rulings R15-R17), the user's private profile is never offered: home itself,
+    any ancestor of home (a drive root included), ~/.claude.json, ~/.claude.json.backup, and the
+    AppData, AppData\\Local, AppData\\Roaming and AppData\\LocalLow roots (not their subfolders).
     """
     root_key = _key(ntpath.normpath(str(project_root)))
     excluded = [_key(ntpath.normpath(str(claude_dir)))] + [_key(d) for d in _SYSTEM_DIRS]
     home_key = _key(ntpath.normpath(str(home))).rstrip("\\") if home is not None else None
+    home_private = {f"{home_key}\\{_key(n)}" for n in _HOME_PRIVATE} if home_key is not None else set()
 
     found: dict[str, Candidate] = {}
 
     def private(k: str) -> bool:
         if home_key is None:
             return False
-        return k == home_key + "\\.claude.json" or _is_under(home_key, k)
+        return k in home_private or _is_under(home_key, k)
 
     def add(raw_path: str, source: str, written: bool) -> None:
         norm = _normalise(raw_path)

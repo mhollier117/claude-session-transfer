@@ -449,7 +449,8 @@ def test_candidates_quoted_path_with_spaces_and_trailing_punctuation(machine, tm
 
 
 def test_candidates_skip_home_ancestors_and_claude_json(machine, tmp_path):
-    """Ruling R15: with home given, never offer ~/.claude.json, home itself, or an ancestor of home."""
+    """Rulings R15-R17: with home given, never offer ~/.claude.json, ~/.claude.json.backup, home
+    itself, an ancestor of home, or the AppData roots (their subfolders are fine)."""
     env = machine("alice")
     root = tmp_path / "proj"
     home = env.home
@@ -457,6 +458,8 @@ def test_candidates_skip_home_ancestors_and_claude_json(machine, tmp_path):
     docs.mkdir()
     (docs / "keep.txt").write_bytes(b"k")
     (home / ".claude.json").write_bytes(b"{}")
+    roaming_x = home / "AppData" / "Roaming" / "x"
+    roaming_x.mkdir(parents=True)
     records = [
         user("p1", "A"),
         assistant("a1", [
@@ -464,13 +467,19 @@ def test_candidates_skip_home_ancestors_and_claude_json(machine, tmp_path):
             tool_use("Read", tool_id="t2", file_path=str(home / ".CLAUDE.JSON")),
             tool_use("Glob", tool_id="t3", path=str(home), pattern="*"),
             tool_use("Glob", tool_id="t4", path=str(home.parent).upper(), pattern="*"),
+            tool_use("Read", tool_id="t5", file_path=str(home / ".claude.json.backup")),
+            tool_use("Glob", tool_id="t7", path=str(home / "AppData"), pattern="*"),
+            tool_use("Glob", tool_id="t8", path=str(home / "AppData" / "Local"), pattern="*"),
+            tool_use("Glob", tool_id="t9", path=str(home / "appdata" / "roaming"), pattern="*"),
+            tool_use("Glob", tool_id="t10", path=str(home / "AppData" / "LocalLow"), pattern="*"),
+            tool_use("Glob", tool_id="t11", path=str(roaming_x), pattern="*"),
             tool_use("Read", tool_id="t6", file_path=str(docs / "keep.txt")),
         ]),
     ]
     p = make_session(env, root, "s1", records)
 
     paths = {c.path.lower() for c in external_candidates(p, root, env.claude_dir, home=home)}
-    assert paths == {str(docs / "keep.txt").lower()}
+    assert paths == {str(docs / "keep.txt").lower(), str(roaming_x).lower()}
 
     # Without home the earlier behaviour is unchanged.
     old = {c.path.lower() for c in external_candidates(p, root, env.claude_dir)}

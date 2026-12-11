@@ -152,7 +152,7 @@ def contains_private_profile(launch: Path, home: Path, claude_dir: Path) -> bool
     on path-component boundaries, and checked on every path both as written and resolved through
     junctions and symlinks (a launch folder that is a junction to home is home).
     """
-    return PrivateGuard(home, claude_dir).private(forms(launch))
+    return PrivateGuard(home, claude_dir).private(launch)
 
 
 def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
@@ -277,6 +277,10 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
     # there are outside files too.
     cand_root = env.claude_dir if ctx.project_reason == "home-or-drive-root" else ctx.launch
     candidates = tr.external_candidates(ctx.loc.transcript, cand_root, env.claude_dir, home=env.home)
+    # external_candidates compares path strings; the guard also sees junctions, symlinks, share
+    # aliases and hard links, so nothing the export would refuse is offered.
+    guard = PrivateGuard(env.home, env.claude_dir)
+    candidates = [c for c in candidates if not (guard.private(c.path) or guard.in_claude_dir(c.path))]
     project = {"included": ctx.project_included, "reason": ctx.project_reason, **_stats(col.project)}
     return {
         "session": {

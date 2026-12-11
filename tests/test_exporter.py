@@ -930,19 +930,41 @@ def test_outside_folder_containing_claude_dir_excluded(machine, tmp_path):
 
 # --------------------------------------------------------------------------- private profile (review fix 1)
 
-FORBIDDEN = (".credentials.json", "sessions/", "session-env/", ".claude.json")
+FORBIDDEN = (".credentials.json", "sessions/", "session-env/", "shell-snapshots/", ".claude.json")
+# A unique marker in every private file of the fake machine: no zip entry may contain one.
+PRIVATE_FILES = {
+    "MARK-CREDENTIALS": lambda env: env.claude_dir / ".credentials.json",
+    "MARK-SESSIONS": lambda env: env.claude_dir / "sessions" / "123.json",
+    "MARK-SESSION-ENV": lambda env: env.claude_dir / "session-env" / "x.txt",
+    "MARK-SHELL-SNAPSHOT": lambda env: env.claude_dir / "shell-snapshots" / "s.sh",
+    "MARK-CFG-CLAUDE-JSON": lambda env: env.claude_dir / ".claude.json",
+    "MARK-HOME-CLAUDE-JSON": lambda env: env.home / ".claude.json",
+    "MARK-HOME-JSON-BACKUP": lambda env: env.home / ".claude.json.backup",
+    "MARK-COOKIES": lambda env: env.home / "AppData" / "Roaming" / "cookies.db",
+}
 
 
 def seed_private(env) -> None:
-    write(env.claude_dir / ".credentials.json", "secret")
-    write(env.claude_dir / "sessions" / "123.json", "{}")
-    write(env.claude_dir / "session-env" / "x.txt", "env")
-    write(env.home / ".claude.json", '{"oauthAccount": "secret"}')
+    for marker, where in PRIVATE_FILES.items():
+        write(where(env), f'{{"secret": "{marker}"}}')
 
 
 def assert_no_private(zip_path: Path) -> None:
-    for n in names(zip_path):
-        assert not any(f in n for f in FORBIDDEN), n
+    with zipfile.ZipFile(zip_path) as zf:
+        for zi in zf.infolist():
+            assert not any(f in zi.filename for f in FORBIDDEN), zi.filename
+            data = zf.read(zi)
+            leaked = [m for m in PRIVATE_FILES if m.encode() in data]
+            assert not leaked, f"{zi.filename} holds {leaked}"
+
+
+def admin_share(p: Path) -> Path:
+    """The same path through the \\\\localhost\\C$ admin share; skips the test if that isn't reachable."""
+    s = str(p)
+    alias = Path(f"\\\\localhost\\{s[0]}$" + s[2:])
+    if not os.path.exists(alias):
+        pytest.skip("admin share not reachable")
+    return alias
 
 
 def junction(link: Path, target: Path) -> Path:
@@ -975,7 +997,7 @@ def test_claude_json_symlinked_into_project_pruned(machine, tmp_path):
     """~/.claude.json kept in a dotfiles project via a symlink: the project is zipped without it."""
     env = machine("a")
     launch = project(tmp_path)
-    target = write(launch / "dot-claude.json", '{"oauthAccount": "secret"}')
+    target = write(launch / "dot-claude.json", '{"secret": "MARK-HOME-CLAUDE-JSON"}')
     try:
         os.symlink(target, env.home / ".claude.json")
     except OSError as e:
@@ -985,6 +1007,108 @@ def test_claude_json_symlinked_into_project_pruned(machine, tmp_path):
     got = names(Path(r["zip"]))
     assert "project/a.py" in got and "project/dot-claude.json" not in got
     assert {"path": "project/dot-claude.json", "reason": "private-profile"} in r["excluded"]
+    assert_no_private(Path(r["zip"]))
+
+
+def test_p1b_claude_children_linked_into_project(machine, tmp_path):
+    """The Claude dir is real, but sessions, session-env, shell-snapshots and .credentials.json are
+    links into the project: the project is zipped without their targets."""
+    env = machine("a")
+    launch = project(tmp_path)
+    write(launch / "sess" / "123.json", '{"secret": "MARK-SESSIONS"}')
+    write(launch / "senv" / "x.txt", "MARK-SESSION-ENV")
+    write(launch / "snaps" / "s.sh", "MARK-SHELL-SNAPSHOT")
+    creds = write(launch / "creds.json", '{"secret": "MARK-CREDENTIALS"}')
+    junction(env.claude_dir / "sessions", launch / "sess")
+    junction(env.claude_dir / "session-env", launch / "senv")
+    junction(env.claude_dir / "shell-snapshots", launch / "snaps")
+    try:
+        os.symlink(creds, env.claude_dir / ".credentials.json")
+    except OSError as e:
+        pytest.skip(f"cannot create a file symlink here: {e}")
+    write(env.home / ".claude.json", '{"secret": "MARK-HOME-CLAUDE-JSON"}')
+    make_session(env, launch, SID)
+
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    got = names(Path(r["zip"]))
+    assert "project/a.py" in got
+    for rel in ("sess", "senv", "snaps", "creds.json"):
+        assert {"path": f"project/{rel}", "reason": "private-profile"} in r["excluded"]
+        assert not any(n.startswith(f"project/{rel}") for n in got)
+    assert_no_private(Path(r["zip"]))
+
+
+def test_admin_share_aliases_refused(machine, tmp_path):
+    """\\\\localhost\\C$\\... names the same files; refused by file identity, not by path."""
+    env = machine("a")
+    seed_private(env)
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    home = admin_share(env.home)
+    claude_json = admin_share(env.home / ".claude.json")
+    sessions = admin_share(env.claude_dir / "sessions")
+    projects = admin_share(env.claude_dir / "projects")
+    users = admin_share(env.home.parent)
+
+    r = run_export(env, opts(out=out_zip(tmp_path),
+                             include_external=[home, claude_json, sessions, projects, users]))
+    for item in (home, claude_json, sessions, users):
+        assert {"path": str(item), "reason": "private-profile"} in r["excluded"]
+    assert {"path": str(projects), "reason": "claude-dir"} in r["excluded"]
+    assert r["relocations"] == []
+    assert_no_private(Path(r["zip"]))
+
+
+def test_hardlink_to_claude_json_refused(machine, tmp_path):
+    env = machine("a")
+    seed_private(env)
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    link = tmp_path / "elsewhere" / "hl.json"
+    link.parent.mkdir()
+    os.link(env.home / ".claude.json", link)
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[link]))
+    assert {"path": str(link), "reason": "private-profile"} in r["excluded"]
+    assert_no_private(Path(r["zip"]))
+
+
+def test_r16_claude_json_backup_refused(machine, tmp_path):
+    env = machine("a")
+    seed_private(env)
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    item = env.home / ".claude.json.backup"
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[item]))
+    assert {"path": str(item), "reason": "private-profile"} in r["excluded"]
+    assert_no_private(Path(r["zip"]))
+
+
+def test_r17_appdata_roots_refused_subfolders_allowed(machine, tmp_path):
+    env = machine("a")
+    seed_private(env)
+    appdata = env.home / "AppData"
+    roots = [appdata, appdata / "Local", appdata / "Roaming", appdata / "LocalLow"]
+    for d in roots:
+        d.mkdir(parents=True, exist_ok=True)
+    keep = write(appdata / "Roaming" / "x" / "data.txt", "d").parent
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=roots))
+    for d in roots:
+        assert {"path": str(d), "reason": "private-profile"} in r["excluded"]
+    assert r["relocations"] == []
+    assert_no_private(Path(r["zip"]))
+    # A subfolder is an ordinary outside folder (given on its own: an item inside a refused
+    # parent is dropped too, a deferred minor).
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[keep]))
+    assert r["relocations"] == [{"old_abs": str(keep), "new_rel": "session-files\\x"}]
+    assert "project/session-files/x/data.txt" in names(Path(r["zip"]))
+    assert_no_private(Path(r["zip"]))
+    # The AppData roots are refused by identity too.
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[admin_share(appdata)]))
+    assert r["relocations"] == []
+    assert_no_private(Path(r["zip"]))
 
 
 def test_p2_claude_json_as_outside_item(machine, tmp_path):
@@ -1022,9 +1146,11 @@ def test_p4_outside_junction_to_claude_dir(machine, tmp_path):
     make_session(env, launch, SID)
     to_claude = junction(tmp_path / "claude-link", env.claude_dir)
     to_sessions = junction(tmp_path / "sessions-link", env.claude_dir / "sessions")
-    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[to_claude, to_sessions]))
+    to_projects = junction(tmp_path / "projects-link", env.claude_dir / "projects")
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[to_claude, to_sessions, to_projects]))
     assert {"path": str(to_claude), "reason": "private-profile"} in r["excluded"]
-    assert {"path": str(to_sessions), "reason": "claude-dir"} in r["excluded"]
+    assert {"path": str(to_sessions), "reason": "private-profile"} in r["excluded"]
+    assert {"path": str(to_projects), "reason": "claude-dir"} in r["excluded"]
     assert r["relocations"] == []
     assert_no_private(Path(r["zip"]))
 
@@ -1085,6 +1211,27 @@ def test_p6_outside_roots_walked_like_the_project(machine, tmp_path):
     assert "project/session-files/.git/HEAD" in got
     assert not any(n.startswith("project/session-files/venv") for n in got)
     assert [x["new_rel"] for x in r["relocations"]] == ["session-files\\node_modules", "session-files\\.git"]
+
+
+def test_v1b_candidates_skip_private_paths_through_links(machine, tmp_path):
+    """~/.claude is a junction elsewhere; the session used the real path. Not offered either."""
+    env = machine("a")
+    shutil.rmtree(env.claude_dir)
+    real = tmp_path / "realclaude"
+    for sub in ("projects", "file-history", "todos", "tasks", "plans", "paste-cache"):
+        (real / sub).mkdir(parents=True)
+    junction(env.claude_dir, real)
+    seed_private(env)
+    launch = project(tmp_path)
+    keep = write(tmp_path / "outside" / "keep.txt", "k")
+    recs = default_records(launch, SID) + [
+        tool_use("u-7", "Read", "u-3", file_path=str(real / ".credentials.json")),
+        tool_use("u-8", "Glob", "u-7", path=str(real / "sessions"), pattern="*"),
+        tool_use("u-10", "Read", "u-8", file_path=str(keep)),
+    ]
+    make_session(env, launch, SID, recs)
+    cands = {c["path"] for c in export_dry_run(env, opts())["candidates"]}
+    assert cands == {str(keep)}
 
 
 def test_v1_candidates_skip_claude_json_and_home(machine, tmp_path):

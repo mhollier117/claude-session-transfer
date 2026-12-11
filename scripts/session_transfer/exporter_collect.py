@@ -78,33 +78,87 @@ def forms(p: Path | str) -> set[str]:
     return {path_key(p), path_key(resolve(p))}
 
 
-class PrivateGuard:
-    """The user's private profile, which never goes into a zip (spec 3.11, rulings R14/R15).
+def identity(p: Path | str) -> tuple[int, int] | None:
+    """(volume serial, file id) of what p names, through links and share aliases; None if unknown."""
+    try:
+        st = os.stat(lp(p))
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
 
-    Private: a drive root; home, the Claude dir, or any ancestor of either; and the two
-    .claude.json files (home's and the Claude dir's). Every path is held as written and as
-    resolved, so a junction or symlink cannot smuggle one in.
+
+def _lineage(p: Path | str) -> list[str]:
+    """p and each of its ancestors, nearest first."""
+    out = [str(p)]
+    while True:
+        parent = os.path.dirname(out[-1])
+        if not parent or parent == out[-1]:
+            return out
+        out.append(parent)
+
+
+# Never zipped (spec 3.11; rulings R16, R17). Files and AppData roots are refused themselves;
+# the folders are refused with everything inside them.
+_HOME_FILES = (".claude.json", ".claude.json.backup",
+               "AppData", "AppData\\Local", "AppData\\Roaming", "AppData\\LocalLow")
+_CLAUDE_FILES = (".claude.json", ".credentials.json")
+_CLAUDE_TREES = ("sessions", "session-env", "shell-snapshots")
+
+
+class PrivateGuard:
+    """The user's private profile, which never goes into a zip (spec 3.11, rulings R14-R17).
+
+    Private:
+    - a drive root; home, the Claude dir, or any ancestor of either;
+    - ~/.claude.json, ~/.claude.json.backup, the AppData roots, <claude>/.claude.json and
+      <claude>/.credentials.json;
+    - <claude>/sessions, session-env and shell-snapshots, and everything inside them.
+
+    Every path is held as written and as resolved (a junction or symlink cannot smuggle one in),
+    and by file identity (volume serial + file id), which also sees through \\\\localhost\\C$ share
+    aliases and hard links. Paths that do not exist are left out of the identity sets.
     """
 
     def __init__(self, home: Path, claude_dir: Path):
+        homes = (str(home), resolve(home))
+        claudes = (str(claude_dir), resolve(claude_dir))
+        files = [os.path.join(b, n) for b in homes for n in _HOME_FILES]
+        files += [os.path.join(b, n) for b in claudes for n in _CLAUDE_FILES]
+        trees = [os.path.join(b, n) for b in claudes for n in _CLAUDE_TREES]
         self.homes = forms(home)
         self.claudes = forms(claude_dir)
-        self.files: set[str] = set()
-        for base in (home, resolve(home), claude_dir, resolve(claude_dir)):
-            self.files |= forms(os.path.join(str(base), ".claude.json"))
+        self.files = {k for p in files for k in forms(p)}
+        self.trees = {k for p in trees for k in forms(p)}
+        self.id_lineage = {i for b in homes + claudes for a in _lineage(b) if (i := identity(a))}
+        self.id_files = {i for p in files if (i := identity(p))}
+        self.id_trees = {i for p in trees if (i := identity(p))}
+        self.id_claude = {i for p in claudes if (i := identity(p))}
 
-    def private(self, keys: set[str]) -> bool:
+    def skip_keys(self) -> dict[str, str]:
+        """Path keys a walk must never enter or add."""
+        out = {k: "private-profile" for k in self.files | self.trees}
+        out.update({k: "claude-dir" for k in self.claudes})
+        return out
+
+    def private(self, path: Path | str) -> bool:
+        keys = forms(path)
         for k in keys:
             if k == "" or re.fullmatch(r"[a-z]:", k):
                 return True
-            if k in self.files:
+            if k in self.files or any(is_under(k, t) for t in self.trees):
                 return True
             if any(is_under(h, k) for h in self.homes | self.claudes):
                 return True
-        return False
+        ident = identity(path)
+        if ident is not None and ident in self.id_lineage | self.id_files:
+            return True
+        # Inside sessions/, session-env/ or shell-snapshots/ under another name.
+        return bool(self.id_trees) and any(identity(a) in self.id_trees for a in _lineage(path))
 
-    def in_claude_dir(self, keys: set[str]) -> bool:
-        return any(is_under(k, c) for k in keys for c in self.claudes)
+    def in_claude_dir(self, path: Path | str) -> bool:
+        if any(is_under(k, c) for k in forms(path) for c in self.claudes):
+            return True
+        return bool(self.id_claude) and any(identity(a) in self.id_claude for a in _lineage(path))
 
 
 def _is_link(e: os.DirEntry) -> bool:
@@ -161,11 +215,7 @@ class Collector:
         self.guard = guard
         # path_key -> exclusion reason. Walks run below resolved roots and never enter links, so
         # a walked path is compared in its resolved form; the keys hold both forms.
-        self.skip_paths = dict(skip_paths)
-        for k in guard.claudes:
-            self.skip_paths[k] = "claude-dir"
-        for k in guard.files:
-            self.skip_paths[k] = "private-profile"
+        self.skip_paths = {**skip_paths, **guard.skip_keys()}
         self.no_git = no_git
         self.no_node_modules = no_node_modules
         self.measure = measure  # size excluded .git / node_modules trees too (dry run)
@@ -251,7 +301,7 @@ class Collector:
         and .git / node_modules are measured and left out when their option says so. root_rules
         applies the same to the root (an outside folder is walked like the project's folders).
         """
-        if self.guard.private(forms(root)):
+        if self.guard.private(root):
             self.exclude(arc_root, "private-profile")
             return False
         real = resolve(root)
@@ -420,10 +470,10 @@ class Collector:
                 continue
             done.add(path_key(path))
             name = ntpath.basename(path.rstrip("\\/"))
-            if self.guard.private(ks):
+            if self.guard.private(path):
                 self.exclude(path, "private-profile")
                 continue
-            if self.guard.in_claude_dir(ks):
+            if self.guard.in_claude_dir(path):
                 self.exclude(path, "claude-dir")
                 continue
             if project_included and inside(ks, launch_keys):
