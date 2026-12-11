@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from session_transfer.env import encode_folder_name
+from session_transfer.env import encode_folder_name, lp
 from session_transfer.transcript import (
     CutPoint,
     external_candidates,
@@ -524,6 +524,55 @@ def test_list_sessions_order(machine, tmp_path):
     folder = env.claude_dir / "projects" / encode_folder_name(str(root))
     assert out[0]["size"] == (folder / "new.jsonl").stat().st_size
     assert list_sessions(env.claude_dir, tmp_path / "nothing") == []
+
+
+# ---------------------------------------------------------------- long paths (fix round 1, Critical 1)
+
+
+def test_long_transcript_paths_go_through_lp(machine, tmp_path, legacy_long_paths):
+    """A transcript path is often past 259 characters (a 200-character folder name). Without
+    LongPathsEnabled (the Windows default) a plain path is silently "not found", so a session
+    would look absent. Every transcript function must use \\\\?\\ paths."""
+    env = machine("alice")
+    launch = tmp_path / "w" / ("long-folder-name-" * 9) / "proj"
+    outside = tmp_path / ("outside-long-name-" * 9) / "ref.txt"
+    outside.parent.mkdir(parents=True)
+    outside.write_bytes(b"reference")
+    L = str(launch)
+    p = make_session(env, launch, "s1", [
+        user("p1", "A", cwd=L),
+        assistant("a1", [tool_use("mcp__zeta__do_it"), tool_use("Read", tool_id="t2", file_path=str(outside))],
+                  parent="p1"),
+        {"type": "custom-title", "customTitle": "Long one"},
+        user("p2", "B", parent="a1", cwd=L),
+        assistant("a2", parent="p2"),
+    ])
+    p2 = make_session(env, launch, "s2", [user("q1", "A", cwd=L)])
+    sdir2 = p2.parent / "s2"
+    sdir2.mkdir()
+    (sdir2 / "custom-title.json").write_text(json.dumps({"customTitle": "From json"}), encoding="utf-8")
+    assert len(str(p)) >= 260 and len(str(outside)) >= 260
+
+    legacy_long_paths()
+    assert not p.is_file() and not os.path.isfile(p)  # the simulation bites plain paths...
+    assert os.path.isfile(lp(p))  # ...and lets \\?\ paths through
+
+    assert [s.transcript for s in find_sessions(env.claude_dir, "s1")] == [p]
+    assert len(list(iter_records(p))) == 5
+    assert message_uuids(p) == {"p1", "a1", "p2", "a2"}
+    assert export_tail_uuids(p, "p2", "B") == {"p2", "a2"}
+    assert launch_cwd(p, p.parent.name) == (L, True)
+    assert session_title(p, p.parent / "s1") == "Long one"
+    assert session_title(p2, sdir2) == "From json"
+    assert mcp_servers_used(p) == ["zeta"]
+    cut = find_cut(p, "last-prompt")
+    out = outside.parent / "s1.cut.jsonl"  # long, and outside the projects folder
+    assert write_cut_copy(p, out, cut) == 3
+    assert os.path.isfile(lp(out))
+    cands = {c.path: c for c in external_candidates(p, launch, env.claude_dir, home=env.home)}
+    assert cands[str(outside)].kind == "file" and cands[str(outside)].size == len(b"reference")
+    listed = list_sessions(env.claude_dir, launch)
+    assert {s["sid"]: s["title"] for s in listed} == {"s1": "Long one", "s2": "From json"}
 
 
 # ---------------------------------------------------------------- real data (opt-in)

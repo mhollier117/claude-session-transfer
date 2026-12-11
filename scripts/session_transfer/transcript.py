@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
-from .env import encode_folder_name
+from .env import encode_folder_name, lp
 
 DIR_FILE_CAP = 20_000
 """A directory candidate's size is summed over at most this many files."""
@@ -91,18 +91,24 @@ class Candidate:
 
 
 def find_sessions(claude_dir: Path, sid: str) -> list[SessionLocation]:
-    """Every projects/*/<sid>.jsonl."""
+    """Every projects/*/<sid>.jsonl.
+
+    Probed through lp(): a transcript path is often past 259 characters (a 200-character folder
+    name), and without LongPathsEnabled a plain probe silently says "no such file".
+    """
     if not sid or any(c in sid for c in "/\\") or sid in (".", ".."):
         return []
     projects = Path(claude_dir) / "projects"
     out: list[SessionLocation] = []
     try:
-        folders = sorted(p for p in projects.iterdir() if p.is_dir())
+        with os.scandir(lp(projects)) as it:
+            names = sorted((e.name for e in it if e.is_dir()), key=str.lower)
     except OSError:
         return []
-    for folder in folders:
+    for name in names:
+        folder = projects / name
         transcript = folder / f"{sid}.jsonl"
-        if transcript.is_file():
+        if os.path.isfile(lp(transcript)):
             out.append(SessionLocation(sid, transcript, folder, folder / sid))
     return out
 
@@ -117,7 +123,7 @@ def _parse(raw: bytes) -> dict | None:
 
 def iter_records(path: Path) -> Iterator[tuple[int, bytes, dict | None]]:
     """Yield (0-based line number, raw line bytes incl. newline, parsed object or None)."""
-    with open(path, "rb") as f:
+    with open(lp(path), "rb") as f:
         for n, raw in enumerate(f):
             yield n, raw, _parse(raw)
 
@@ -131,7 +137,7 @@ def launch_cwd(path: Path, folder_name: str) -> tuple[str | None, bool]:
     """First cwd whose encoded name is folder_name -> (cwd, True); else (first cwd, False)."""
     first: str | None = None
     encoded: dict[str, str] = {}
-    with open(path, "rb") as f:
+    with open(lp(path), "rb") as f:
         for raw in f:
             if b'"cwd"' not in raw:
                 continue
@@ -238,7 +244,7 @@ def write_cut_copy(src: Path, dst: Path, cut: CutPoint) -> int:
                 tail_last[obj["type"]] = (n, raw)
 
     written = 0
-    with open(dst, "wb") as out:
+    with open(lp(dst), "wb") as out:
         for n, raw in enumerate(_lines(src)):
             if n >= cut.keep_lines or not raw.endswith(b"\n"):
                 break
@@ -304,7 +310,7 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, export_prompt_id: str
 def session_title(path: Path, session_dir: Path) -> str | None:
     custom: str | None = None
     ai: str | None = None
-    with open(path, "rb") as f:
+    with open(lp(path), "rb") as f:
         for raw in f:
             if b'-title"' not in raw:
                 continue
@@ -324,7 +330,8 @@ def session_title(path: Path, session_dir: Path) -> str | None:
     if ai:
         return ai
     try:
-        data = json.loads((Path(session_dir) / "custom-title.json").read_bytes())
+        with open(lp(Path(session_dir) / "custom-title.json"), "rb") as f:
+            data = json.loads(f.read())
     except (OSError, ValueError):
         return None
     if isinstance(data, dict):
@@ -364,7 +371,7 @@ def mcp_servers_used(path: Path) -> list[str]:
 
 
 def _lines(path: Path) -> Iterator[bytes]:
-    with open(path, "rb") as f:
+    with open(lp(path), "rb") as f:
         yield from f
 
 
@@ -417,6 +424,7 @@ def _shell_paths(command: str) -> Iterator[str]:
 def _measure(path: str) -> tuple[str, int, bool]:
     """(kind, size, capped). Any path this machine cannot resolve is "missing"."""
     try:
+        path = lp(path)
         st = os.stat(path)
     except (OSError, ValueError):
         return "missing", 0, False
@@ -524,9 +532,9 @@ def external_candidates(path: Path, project_root: Path, claude_dir: Path, *,
 
 def _last_timestamp(path: Path) -> str | None:
     """Timestamp of the last record that has one, reading from the end of the file."""
-    size = path.stat().st_size
+    size = os.stat(lp(path)).st_size
     chunk = 64 * 1024
-    with open(path, "rb") as f:
+    with open(lp(path), "rb") as f:
         while True:
             start = max(0, size - chunk)
             f.seek(start)
@@ -549,12 +557,14 @@ def list_sessions(claude_dir: Path, project_root: Path) -> list[dict]:
     """Sessions launched in project_root: sid, title, last_activity, size; newest first."""
     folder = Path(claude_dir) / "projects" / encode_folder_name(str(project_root))
     try:
-        files = [p for p in folder.glob("*.jsonl") if p.is_file()]
+        with os.scandir(lp(folder)) as it:
+            names = [e.name for e in it if e.name.lower().endswith(".jsonl") and e.is_file()]
     except OSError:
         return []
+    files = [folder / n for n in names]
     rows: list[tuple[str, float, dict]] = []
     for p in files:
-        st = p.stat()
+        st = os.stat(lp(p))
         last = _last_timestamp(p)
         rows.append((last or "", st.st_mtime, {
             "sid": p.stem,

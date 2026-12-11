@@ -36,7 +36,7 @@ SESSION_MODES = ("auto", "replace", "copy", "skip")
 STATUSES = ("new", "identical", "incoming_extends", "existing_extends", "diverged")
 SESSION_ACTIONS = ("install", "replace", "copy", "skip")
 PROJECT_ACTIONS = ("write", "skip", "incoming", "blocked")
-GIT_ACTIONS = ("install", "fetch", "skip-different", "skip-link", "not-included")
+GIT_ACTIONS = ("install", "fetch", "skip-different", "skip-link", "not-included", "skip-home-root", "blocked")
 MEMORY_ACTIONS = ("write", "skip", "merge-index", "incoming")
 
 # spec 6.4 table, "Default (auto)" column.
@@ -53,6 +53,11 @@ _INDEX = "memory.md"
 _CHUNK = 1024 * 1024
 _MAX_NOTE_BYTES = 1024 * 1024
 _FOLDER_NAME_RE = re.compile(r"[A-Za-z0-9-]+")  # what encode_folder_name produces
+_DRIVE_ROOT_RE = re.compile(r"[a-z]:")  # a normcased drive root without its backslash
+# Ruling R22: project files that can make Claude Code run something for the importer later.
+_EXEC_FILES = frozenset({".mcp.json"})
+_EXEC_CLAUDE_FILES = frozenset({"settings.json", "settings.local.json"})
+_EXEC_CLAUDE_DIRS = frozenset({"hooks", "commands", "agents", "skills"})
 
 
 # --------------------------------------------------------------------------- status
@@ -114,6 +119,9 @@ class ImportPlan:
     existing_only: int = 0  # uuids only the existing copy has
     venvs: list[str] = field(default_factory=list)  # project-relative folders left out as virtualenvs
     mcp_servers_used: list[str] = field(default_factory=list)
+    # Ruling R22: rels the import writes or installs that can run code for the importer later
+    # (Claude settings, .mcp.json, .claude hooks/commands/agents/skills, installed .git/config).
+    executable_config: list[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- manifest
@@ -263,6 +271,73 @@ def _in_git(rel: str) -> bool:
     return any(c.casefold() == ".git" for c in rel.split("/"))
 
 
+def _strip_lp(s: str) -> str:
+    if s.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + s[len("\\\\?\\UNC\\"):]
+    if s.startswith("\\\\?\\"):
+        return s[len("\\\\?\\"):]
+    return s
+
+
+def _real(p: Path | str) -> str:
+    """os.path.realpath through \\\\?\\ (junctions and symlinks resolved; a missing tail kept)."""
+    try:
+        return _strip_lp(os.path.realpath(lp(p)))
+    except (OSError, ValueError):
+        return os.path.abspath(str(p))
+
+
+def _norm(p: Path | str) -> str:
+    return os.path.normcase(os.path.normpath(str(p))).rstrip("\\")
+
+
+def _within(child: str, parent: str) -> bool:
+    """Both _norm()ed: child is parent or below it, on component boundaries."""
+    return child == parent or child.startswith(parent + "\\")
+
+
+def _home_or_drive_root(dest: Path, home: Path) -> bool:
+    """dest is home, an ancestor of home, or a drive root, as written or resolved (ruling R21)."""
+    homes = {_norm(home), _norm(_real(home))}
+    for d in {_norm(dest), _norm(_real(dest))}:
+        if _DRIVE_ROOT_RE.fullmatch(d) or any(_within(h, d) for h in homes):
+            return True
+    return False
+
+
+class _Private:
+    """Ruling R21: targets the import must never write: anything at or under the importer's Claude
+    dir, and home\\.claude.json / .claude.json.backup. Each target is checked as written and as
+    resolved (a folder on the way may be a junction or symlink), case-insensitively."""
+
+    def __init__(self, env: Env) -> None:
+        self._dirs = {_norm(env.claude_dir), _norm(_real(env.claude_dir))}
+        files = [env.home / ".claude.json", env.home / ".claude.json.backup"]
+        self._files = {_norm(f) for f in files} | {_norm(_real(f)) for f in files}
+        self._parents: dict[str, str] = {}
+
+    def refused(self, target: Path) -> bool:
+        k = _key(target.parent)
+        parent = self._parents.get(k)
+        if parent is None:
+            parent = self._parents[k] = _real(target.parent)
+        forms = {_norm(target), _norm(os.path.join(parent, target.name))}
+        if os.path.lexists(lp(target)):
+            forms.add(_norm(_real(target)))  # the target itself may be a link
+        return any(_within(f, d) for f in forms for d in self._dirs) or bool(forms & self._files)
+
+
+def _executable_config(rel: str) -> bool:
+    """Ruling R22, at any depth: .mcp.json, .claude/settings(.local).json, .claude/<hooks|commands|
+    agents|skills>/..., compared case-insensitively."""
+    parts = [p.casefold() for p in rel.split("/")]
+    if parts[-1] in _EXEC_FILES:
+        return True
+    if len(parts) >= 2 and parts[-2] == ".claude" and parts[-1] in _EXEC_CLAUDE_FILES:
+        return True
+    return any(parts[i] == ".claude" and parts[i + 1] in _EXEC_CLAUDE_DIRS for i in range(len(parts) - 2))
+
+
 def _zip_uuids(zip_path: Path, arc: str) -> set[str]:
     """transcript.message_uuids, streamed from the zip entry instead of a file."""
     out: set[str] = set()
@@ -345,7 +420,8 @@ def _session_action(status: str, mode: str) -> str:
 # --------------------------------------------------------------------------- git and memory root
 
 
-def _git_actions(src: _Source, dest: Path, label: str, warnings: list[str]) -> tuple[list[dict], list[str]]:
+def _git_actions(src: _Source, dest: Path, label: str, private: _Private, home_root: bool,
+                 warnings: list[str]) -> tuple[list[dict], list[str]]:
     actions: list[dict] = []
     hooks: list[str] = []
     for r in src.repos:
@@ -357,6 +433,13 @@ def _git_actions(src: _Source, dest: Path, label: str, warnings: list[str]) -> t
             action = "not-included"
         elif r["kind"] == "link":
             action = "skip-link"  # a worktree/submodule link names a gitdir on the exporter's machine
+        elif rel == "." and home_root:
+            # R21: a .git at home (or above, or a drive root) would change the memory root of every
+            # project below it.
+            action = "skip-home-root"
+        elif private.refused(base / ".git"):
+            action = "blocked"
+            warnings.append(f"blocked-claude-dir:{prefix[len(_PROJECT):].rstrip('/')}")
         elif os.path.lexists(lp(base / ".git")):
             # Reads the destination repo only (root commits, origin); never the zip's .git.
             action = "fetch" if gitops.same_repo(r, base) else "skip-different"
@@ -406,6 +489,9 @@ def _pairs(src: _Source, env: Env, dest: Path, target_project_dir: Path, memory_
     pairs = [(r["old_abs"], str(dest / Path(r["new_rel"]))) for r in src.relocations]
     if new_sid:
         pairs.append((str(old_projects / src.folder_name / src.sid), str(target_project_dir / new_sid)))
+    # Ruling R20: when the old launch folder was its own memory root, pair 3 (same old prefix as
+    # pair 4) would send old memory paths to <target_project_dir>\memory; this longer pair wins.
+    pairs.append((str(old_projects / src.memory_folder_name / "memory"), str(memory_dir)))
     pairs.append((str(old_projects / src.folder_name), str(target_project_dir)))
     pairs.append((str(old_projects / src.memory_folder_name), str(memory_dir.parent)))
     pairs.append((src.old_claude, str(env.claude_dir)))
@@ -493,7 +579,7 @@ def _entry(rel: str, action: str, target: Path, f: dict) -> dict:
             "sha256": f["sha256"], "mtime_ns": f["mtime_ns"]}
 
 
-def _project_actions(files: list[dict], dest: Path, warnings: list[str]) -> list[dict]:
+def _project_actions(files: list[dict], dest: Path, private: _Private, warnings: list[str]) -> list[dict]:
     """Spec 6.4 "Project files": every project/ entry outside any .git."""
     entries = []
     for f in files:
@@ -507,6 +593,10 @@ def _project_actions(files: list[dict], dest: Path, warnings: list[str]) -> list
     parents = _Parents()
     out: list[dict] = []
     for rel, f, target in entries:
+        if private.refused(target):  # ruling R21; its .incoming sibling would sit there too
+            warnings.append(f"blocked-claude-dir:{rel}")
+            out.append(_entry(rel, "blocked", target, f))
+            continue
         if not parents.ok(target.parent):
             warnings.append(f"blocked-by-file:{rel}")
             out.append(_entry(rel, "blocked", target, f))
@@ -535,10 +625,10 @@ def memory_index_missing_lines(existing: str, incoming: str) -> list[str]:
     Lines compare without trailing whitespace and line endings; blank lines and a leading BOM are
     ignored. run_import appends exactly these lines when it merges the index.
     """
-    have = {line.rstrip() for line in existing.lstrip("﻿").splitlines()}
+    have = {line.rstrip() for line in existing.lstrip("\ufeff").splitlines()}
     out: list[str] = []
     seen: set[str] = set()
-    for line in incoming.lstrip("﻿").splitlines():
+    for line in incoming.lstrip("\ufeff").splitlines():
         s = line.rstrip()
         if not s.strip() or s in have or s in seen:
             continue
@@ -623,11 +713,20 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     warnings: list[str] = []
     if isinstance(manifest.get("warnings"), list) and "launch-folder-guessed" in manifest["warnings"]:
         warnings.append("launch-folder-guessed")
+    home_root = _home_or_drive_root(dest, env.home)
+    if home_root:
+        warnings.append("dest-is-home-or-drive-root")
+    private = _Private(env)
 
     # Session id status (spec 6.4 table), from uuids streamed out of the zip.
     incoming = _zip_uuids(zip_path, src.transcript_arc)
     target_project_dir = env.claude_dir / "projects" / encode_folder_name(str(dest))
     existing = tr.find_sessions(env.claude_dir, sid)
+    # Also probe the destination's own transcript directly, through \\?\ (its path is often past
+    # 259 characters): a copy missed here would read "new" and be overwritten.
+    direct = target_project_dir / f"{sid}.jsonl"
+    if os.path.isfile(lp(direct)) and all(_key(x.transcript) != _key(direct) for x in existing):
+        existing.append(tr.SessionLocation(sid, direct, target_project_dir, target_project_dir / sid))
     existing_set: set[str] | None = None
     tail: set[str] = set()
     compared: Path | None = None
@@ -652,7 +751,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         warnings.append("replace-refused-live")  # run_import raises; the skill explains
 
     # Git first: whether a root .git is installed at dest decides the memory root.
-    git_actions, hooks = _git_actions(src, dest, label, warnings)
+    git_actions, hooks = _git_actions(src, dest, label, private, home_root, warnings)
     if any(g["rel"] == "." and g["action"] == "install" for g in git_actions):
         memory_root = dest
     else:
@@ -660,8 +759,16 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     memory_dir = env.claude_dir / "projects" / encode_folder_name(str(memory_root)) / "memory"
 
     pairs = _pairs(src, env, dest, target_project_dir, memory_dir, new_sid)
-    project_actions = _project_actions(src.files, dest, warnings)
+    project_actions = _project_actions(src.files, dest, private, warnings)
     memory_actions = _memory_actions(zip_path, src.files, memory_dir, PathMap(pairs), warnings)
+
+    # Ruling R22: listed for the skill to show, not blocked (they are part of the project's state).
+    listed = {f["path"].casefold() for f in src.files}
+    executable = [x["rel"] for x in project_actions if x["action"] == "write" and _executable_config(x["rel"])]
+    for g in git_actions:
+        if g["action"] == "install" and (g["arc_prefix"] + "config").casefold() in listed:
+            executable.append(g["arc_prefix"][len(_PROJECT):] + "config")
+    executable.sort()
 
     venvs, mcp = _venvs(manifest), _mcp(manifest)
     if venvs:
@@ -678,7 +785,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         warnings=warnings, hooks=hooks, zip_path=zip_path, import_id=import_id,
         session_mode=session_mode, session_action=session_action, memory_root=memory_root,
         compared=compared, incoming_only=incoming_only, existing_only=existing_only,
-        venvs=venvs, mcp_servers_used=mcp,
+        venvs=venvs, mcp_servers_used=mcp, executable_config=executable,
     )
 
 
@@ -753,6 +860,7 @@ def plan_to_dict(plan: ImportPlan) -> dict:
         },
         "git": [_plain(g) for g in plan.git_actions],
         "hooks": list(plan.hooks),
+        "executable_config": list(plan.executable_config),
         "memory": {
             "root": str(plan.memory_root) if plan.memory_root is not None else None,
             "dir": str(plan.memory_dir),

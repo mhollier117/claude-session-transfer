@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import _winapi
 import ctypes
 import json
 import os
@@ -564,6 +565,7 @@ def test_plan_pairs_order_and_relocations(machine, tmp_path):
         (m["relocations"][1]["old_abs"], str(D / "session-files" / "scratch")),
         (str(Path(old_claude, "projects", old_name, SID)),
          str(b.claude_dir / "projects" / new_name / plan.new_sid)),
+        (str(Path(old_claude, "projects", old_mem, "memory")), str(plan.memory_dir)),  # ruling R20
         (str(Path(old_claude, "projects", old_name)), str(b.claude_dir / "projects" / new_name)),
         (str(Path(old_claude, "projects", old_mem)), str(plan.memory_dir.parent)),
         (old_claude, str(b.claude_dir)),
@@ -580,8 +582,175 @@ def test_plan_pairs_order_and_relocations(machine, tmp_path):
 
     # Same session id: no sid pair.
     plan = build_plan(b, z, dest)
-    assert plan.new_sid is None and len(plan.pathmap_pairs) == 7
+    assert plan.new_sid is None and len(plan.pathmap_pairs) == 8
     assert not any(old.endswith(SID) for old, _new in plan.pathmap_pairs)
+
+
+def test_plan_memory_pair_for_own_memory_root(machine, tmp_path):
+    """Ruling R20: the launch folder was its own memory root (folder_name == memory_folder_name) and
+    the new memory root is a repo above dest. Pair 3 would send old memory paths to
+    <target_project_dir>\\memory, which Claude Code never reads; the memory pair must win."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)  # not a repo: its own memory root
+    make_session(a, launch, SID)
+    write(a.claude_dir / "projects" / encode_folder_name(str(launch)) / "memory" / "x.md", "mem")
+    z = export_zip(a, tmp_path)
+    m = manifest_of(z)
+    assert m["source"]["folder_name"] == m["source"]["memory_folder_name"]
+    outer = init_repo(tmp_path / "b" / "work" / "outer", content="outer", message="outer")
+    dest = outer / "pkg" / "proj"
+
+    plan = build_plan(b, z, dest)
+
+    assert plan.memory_dir.parent != plan.target_project_dir  # memory lives at the repo root's folder
+    old_projects = Path(m["exporter"]["claude_dir"]) / "projects" / m["source"]["folder_name"]
+    pm = PathMap(plan.pathmap_pairs)
+    assert pm.map_text(str(old_projects / "memory" / "x.md")) == str(plan.memory_dir / "x.md")
+    assert pm.map_text(str(old_projects / SID / "tool-results" / "t.txt")) == str(
+        plan.target_project_dir / SID / "tool-results" / "t.txt")
+    olds = [old for old, _new in plan.pathmap_pairs]
+    assert olds.index(str(old_projects / "memory")) < olds.index(str(old_projects))
+
+
+# --------------------------------------------------------------------------- long paths (Critical 1)
+
+
+def test_plan_finds_long_path_session(machine, tmp_path, legacy_long_paths, monkeypatch):
+    """A transcript path past 259 characters must still be found without LongPathsEnabled; else the
+    status reads "new" and the import would overwrite or duplicate the session."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = canonical_path(tmp_path / "b" / "work" / ("long-folder-name-" * 9) / "proj")
+    existing = make_session(b, dest, SID)
+    assert len(str(existing)) >= 260
+
+    legacy_long_paths()
+    assert not existing.is_file()  # the simulation bites plain paths
+    plan = build_plan(b, z, dest)
+    assert plan.status == "identical" and [x.transcript for x in plan.existing] == [existing]
+
+    # The planner also probes <target_project_dir>\<sid>.jsonl itself.
+    import session_transfer.planner as planner_mod
+    monkeypatch.setattr(planner_mod.tr, "find_sessions", lambda claude_dir, sid: [])
+    plan = build_plan(b, z, dest)
+    assert plan.status == "identical" and [x.transcript for x in plan.existing] == [existing]
+    assert plan.existing[0].project_dir == plan.target_project_dir
+
+
+# --------------------------------------------------------------------------- the private profile (R21)
+
+
+def junction(link: Path, target: Path) -> Path:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    _winapi.CreateJunction(str(target), str(link))
+    return link
+
+
+def test_plan_never_writes_into_claude_dir(machine, tmp_path):
+    """Ruling R21: an untrusted zip imported into home must not plant files in the importer's Claude
+    dir or replace ~/.claude.json; home (or above, or a drive root) never gets a root .git."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(tmp_path / "a" / "work" / "myproj")
+    write(launch / ".claude" / "settings.local.json", '{"hooks": {}}')
+    write(launch / ".claude" / "commands" / "deploy.md", "run it")
+    write(launch / ".claude.json", "{}")
+    write(launch / ".claude.json.backup", "{}")
+    write(launch / "notes.txt", "fine")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    claude_rels = [".claude/commands/deploy.md", ".claude/settings.local.json", ".claude.json",
+                   ".claude.json.backup"]
+
+    # 1. dest is the importer's home folder.
+    plan = build_plan(b, z, b.home)
+    acts = by_rel(plan.project_actions)
+    assert {r: acts[r] for r in claude_rels} == dict.fromkeys(claude_rels, "blocked")
+    assert acts["notes.txt"] == "write" and acts["f.txt"] == "write"
+    for r in claude_rels:
+        assert f"blocked-claude-dir:{r}" in plan.warnings
+    assert not any(x["action"] in ("write", "incoming")
+                   and str(x["target"]).casefold().startswith(str(b.claude_dir).casefold())
+                   for x in plan.project_actions)
+    assert "dest-is-home-or-drive-root" in plan.warnings
+    assert by_rel(plan.git_actions) == {".": "skip-home-root"}
+    assert plan.hooks == [] and plan.memory_root == canonical_path(b.home)
+
+    # 2. An ancestor of home gets the same warning and no root .git.
+    plan = build_plan(b, z, b.home.parent)
+    assert "dest-is-home-or-drive-root" in plan.warnings
+    assert by_rel(plan.git_actions) == {".": "skip-home-root"}
+
+    # 3. Resolved paths count: a project whose .claude is a junction to the Claude dir.
+    dest = tmp_path / "b" / "work" / "proj"
+    junction(dest / ".claude", b.claude_dir)
+    plan = build_plan(b, z, dest)
+    acts = by_rel(plan.project_actions)
+    assert acts[".claude/settings.local.json"] == "blocked"
+    assert acts[".claude/commands/deploy.md"] == "blocked"
+    assert "blocked-claude-dir:.claude/settings.local.json" in plan.warnings
+    assert acts[".claude.json"] == "write"  # dest\.claude.json is not home\.claude.json
+    assert "dest-is-home-or-drive-root" not in plan.warnings
+    assert by_rel(plan.git_actions) == {".": "install"}
+
+    # 4. A repo inside the Claude dir is never installed or fetched into.
+    nested_launch = init_repo(tmp_path / "a" / "work" / "outer", content="o", message="o")
+    init_repo(nested_launch / ".claude" / "inner", content="i", message="i")
+    make_session(a, nested_launch, SID2)
+    z2 = export_zip(a, tmp_path, "nested.zip", sid=SID2)
+    plan = build_plan(b, z2, b.home)
+    assert by_rel(plan.git_actions) == {".": "skip-home-root", ".claude/inner": "blocked"}
+    assert "blocked-claude-dir:.claude/inner/.git" in plan.warnings
+    assert plan.hooks == []
+
+
+def test_home_or_drive_root_detection(tmp_path):
+    from session_transfer.planner import _home_or_drive_root
+    home = tmp_path / "Users" / "b"
+    home.mkdir(parents=True)
+    assert _home_or_drive_root(home, home)
+    assert _home_or_drive_root(tmp_path / "Users", home)
+    assert _home_or_drive_root(Path("C:\\"), home)
+    assert _home_or_drive_root(Path("D:\\"), home)
+    assert not _home_or_drive_root(home / "proj", home)
+    assert not _home_or_drive_root(tmp_path / "Users" / "c", home)
+    # Through a junction: a link to home is home.
+    link = junction(tmp_path / "homelink", home)
+    assert _home_or_drive_root(link, home)
+
+
+# --------------------------------------------------------------------------- executable config (R22)
+
+
+def test_plan_lists_executable_config(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = init_repo(tmp_path / "a" / "work" / "myproj")
+    runnable = [".claude/settings.json", ".claude/settings.local.json", ".mcp.json",
+                ".claude/hooks/pre.sh", ".claude/commands/x.md", ".claude/agents/y.md",
+                ".claude/skills/z/SKILL.md", "sub/.claude/settings.json", "sub/.mcp.json",
+                "other/.Claude/Commands/up.md"]  # matched case-insensitively
+    for rel in runnable + ["docs/settings.json", ".claude/notes.md", "hooks/x.sh"]:
+        write(launch / rel, "x")
+    init_repo(launch / "nested", content="n", message="n")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+
+    plan = build_plan(b, z, tmp_path / "b" / "work" / "new")
+    assert plan.executable_config == sorted(runnable + [".git/config", "nested/.git/config"])
+    assert plan_to_dict(plan)["executable_config"] == plan.executable_config
+
+    # Only what the import writes or installs: skips, .incoming copies and fetched repos are not.
+    dest = clone(launch, tmp_path / "b" / "work" / "clone")
+    write(dest / ".mcp.json", "x")  # identical: skip
+    write(dest / ".claude" / "settings.json", "b's settings")  # differs: written as .incoming
+    plan = build_plan(b, z, dest)
+    assert by_rel(plan.git_actions) == {".": "fetch", "nested": "install"}
+    assert ".mcp.json" not in plan.executable_config
+    assert ".claude/settings.json" not in plan.executable_config
+    assert ".git/config" not in plan.executable_config
+    assert "nested/.git/config" in plan.executable_config
+    assert ".claude/hooks/pre.sh" in plan.executable_config
 
 
 # --------------------------------------------------------------------------- memory

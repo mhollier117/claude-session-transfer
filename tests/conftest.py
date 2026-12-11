@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import builtins
+import errno
+import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -15,6 +19,53 @@ def _isolate_environment(monkeypatch):
     """Ruling R6: no test inherits session/config variables from the real machine."""
     for name in _ISOLATED_VARS:
         monkeypatch.delenv(name, raising=False)
+
+
+_MAX_PATH = 260
+
+
+def _plain_and_long(args: tuple) -> bool:
+    """True when the first argument is a path of 260+ characters without the \\\\?\\ prefix."""
+    if not args or isinstance(args[0], int):
+        return False
+    try:
+        s = os.fsdecode(os.fspath(args[0]))
+    except TypeError:
+        return False
+    return not s.startswith("\\\\?\\") and len(os.path.abspath(s)) >= _MAX_PATH
+
+
+@pytest.fixture
+def legacy_long_paths(monkeypatch):
+    """Factory: calling it makes this process behave like Windows with LongPathsEnabled=0 (the
+    default): a plain path of 260+ characters is "not found", while a \\\\?\\ path still works.
+
+    Call it after creating the fixture files (they are written through plain paths). This machine
+    has long paths enabled, so without the simulation a missing lp() would go unnoticed.
+    """
+
+    def raising(fn):
+        def wrapper(*args, **kwargs):
+            if _plain_and_long(args):
+                raise FileNotFoundError(errno.ENOENT, "path too long (simulated MAX_PATH)", str(args[0]))
+            return fn(*args, **kwargs)
+        return wrapper
+
+    def false(fn):
+        def wrapper(*args, **kwargs):
+            return False if _plain_and_long(args) else fn(*args, **kwargs)
+        return wrapper
+
+    def activate() -> None:
+        monkeypatch.setattr(builtins, "open", raising(builtins.open))
+        monkeypatch.setattr(io, "open", raising(io.open))
+        for name in ("stat", "lstat", "scandir", "listdir", "mkdir", "makedirs", "replace", "rename",
+                     "remove", "unlink", "utime"):
+            monkeypatch.setattr(os, name, raising(getattr(os, name)))
+        for name in ("isfile", "isdir", "exists", "lexists", "islink", "isjunction"):
+            monkeypatch.setattr(os.path, name, false(getattr(os.path, name)))
+
+    return activate
 
 
 @pytest.fixture
