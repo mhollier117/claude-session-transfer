@@ -65,6 +65,7 @@ _TRIM = ".,;:)"
 # Ruling R33: how the export skill shows up in a transcript, and the background-task completion notice
 # that starts a turn of its own without a human sending anything.
 _NOTICE = "<task-notification>"
+_CAVEAT = "<local-command-caveat>"  # opens a local-command turn (/exit, /rename, ...), ruling R42
 _EXPORT_SKILL = "session-export"  # Skill input "session-transfer:session-export" or "session-export"
 _EXPORT_COMMAND = re.compile(r"<command-name>/?[\w:.-]*session-export</command-name>", re.IGNORECASE)
 _NOTICE_TOOL_USE = re.compile(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>")
@@ -440,6 +441,15 @@ def _starts_turn(obj: dict) -> bool:
     return (isinstance(pid, str) and pid != "") or any(t.strip() for t in _texts(obj))
 
 
+def _opens_local_command(obj: dict) -> bool:
+    """The isMeta caveat that opens a local-command turn (R42): its string content, or first text block,
+    starts with <local-command-caveat>."""
+    if obj.get("type") != "user" or obj.get("isMeta") is not True:
+        return False
+    texts = _texts(obj)
+    return bool(texts) and texts[0].lstrip().startswith(_CAVEAT)
+
+
 def _own_notice(obj: dict, tool_uses: set[str]) -> bool:
     """A completion notice (a user record, or one delivered mid-turn as a queued_command) whose
     <tool-use-id> names a tool call of the tail: the export's own background command finishing."""
@@ -488,6 +498,11 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | No
     A record without a readable time counts as after exported_at: an unstamped prompt may be later work,
     and a smaller tail can only make the import copy rather than replace.
 
+    A local-command turn (R42: a turn whose first record is an isMeta user record starting with
+    <local-command-caveat>, as /exit, /rename or a plugin's /reload-plugins write) is not later work: all
+    records with its promptId, the <command-name> and <local-command-stdout> records included, are tail
+    and never end it. The next turn is judged as usual.
+
     Without a readable exported_at (an older note), the tail is the export prompt's turn: up to the
     next user record with another promptId, or, without export_prompt_id, the next human prompt.
     """
@@ -495,19 +510,26 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | No
     needle = export_prompt_uuid.encode("utf-8")
     out: set[str] = set()
     tool_uses: set[str] = set()  # ids of the tail's tool calls
+    turns: set[str] = set()  # every promptId seen so far
+    local_turns: set[str] = set()  # those whose first record is a local-command caveat (R42)
     started = False
     for _, raw, obj in iter_records(path):
         if not raw.endswith(b"\n"):
             break
         if obj is None:
             continue
+        pid = obj.get("promptId") if obj.get("type") == "user" else None
+        if isinstance(pid, str) and pid and pid not in turns:
+            turns.add(pid)
+            if _opens_local_command(obj):
+                local_turns.add(pid)
         if not started:
             if needle not in raw or _uuid(obj) != export_prompt_uuid:
                 continue
             started = True
         elif after is not None:
             at = parse_timestamp(obj.get("timestamp"))
-            if (at is None or at > after) and _ends_tail(obj, tool_uses):
+            if (at is None or at > after) and pid not in local_turns and _ends_tail(obj, tool_uses):
                 break
         elif obj.get("type") == "user":
             if export_prompt_id is not None:
