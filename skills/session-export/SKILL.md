@@ -52,6 +52,14 @@ $py = '<python>'; $st = '<SKILL_DIR>\..\..\scripts\st.py'
 - **Timeouts.** The dry run and the export walk the whole project folder, so give the PowerShell tool
   `timeout: 600000`. If the dry run's total is over 2 GB, run the export with `run_in_background: true` and
   wait for it to finish.
+- **Moved to the background.** If the tool says a command was moved to the background, never start it again.
+  Wait for its completion notice, then read the output file the tool names; for the export, the `Tee-Object`
+  copy works too.
+- **Completion notices move the cut.** A background task's completion notice counts as a new message, just
+  like a chat reply. That includes a dry run moved to the background, or any other task of this session that
+  finishes now. If one arrives before the real export runs (step 6), tell the user: "The zip would also hold
+  this export conversation up to now." Ask "Go on anyway" or "Start over" (they send the export request again
+  as a new message, and the cut lands before it).
 - **Long output.** If a read-only command's output comes back cut short, run it again as
   `$r = & $py -I $st <command> ... | ConvertFrom-Json` and print only the parts you need, for example
   `$r.candidates | Select-Object path, kind, size, written | Format-Table -AutoSize | Out-String -Width 400`.

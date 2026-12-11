@@ -53,6 +53,10 @@ $py = '<python>'; $st = '<SKILL_DIR>\..\..\scripts\st.py'
   "details": ...}`. Read it even when the exit code is 1.
 - **Timeouts.** `plan` and `import` read the whole zip, so give the PowerShell tool `timeout: 600000`. If the zip
   is over 2 GB, run the import with `run_in_background: true` and wait for it to finish.
+- **Moved to the background.** If the tool says a command was moved to the background, never start it again.
+  Wait for its completion notice, then read the output file the tool names; for the import, the `Tee-Object`
+  copy works too. A second import of the same zip would only report "nothing new" and lose the first one's
+  result.
 - **Long output.** If a read-only command's output comes back cut short, run it again as
   `$r = & $py -I $st <command> ... | ConvertFrom-Json` and print only the parts you need, for example
   `$r.project.incoming | Format-Table -AutoSize | Out-String -Width 400`. Never run the import twice to see its
