@@ -19,6 +19,7 @@ from session_transfer.archive import (
     UnsafeZipError,
     ZipBuilder,
     extract_verified,
+    open_member,
     read_manifest,
     validate_zip,
 )
@@ -694,3 +695,69 @@ def test_reject_name_over_255_utf16_units(tmp_path):
         validate_zip(_only_entry(tmp_path, "project/" + "\U0001f600" * 200))
     ok = "project/" + "a" * 255
     assert validate_zip(_only_entry(tmp_path, ok))["files"][0]["path"] == ok
+
+
+# ---------------------------------------------------------------- open_member (ruling R3)
+
+
+def test_open_member_streams_one_entry(tmp_path):
+    zp, _manifest, data = build_good(tmp_path)
+    with open_member(zp, "project/a.py") as f:
+        chunks = []
+        while chunk := f.read(7):
+            chunks.append(chunk)
+    assert b"".join(chunks) == data["project/a.py"]
+    # Looked up case-insensitively, as validate_zip matches manifest paths to entries.
+    with open_member(zp, "PROJECT/A.PY") as f:
+        assert f.read() == data["project/a.py"]
+    # The zip is closed afterwards: on Windows an open handle would block the delete.
+    zp.unlink()
+    assert not zp.exists()
+
+
+def test_open_member_missing_or_unsafe_name(tmp_path):
+    zp, _manifest, _data = build_good(tmp_path)
+    with pytest.raises(UnsafeZipError, match="not in the zip"):
+        with open_member(zp, "project/nope.py"):
+            pass
+    with pytest.raises(UnsafeZipError, match="unsafe entry name"):
+        with open_member(zp, "project/../a.py"):
+            pass
+    garbage = tmp_path / "garbage.zip"
+    garbage.write_bytes(b"this is not a zip file")
+    with pytest.raises(UnsafeZipError, match="not a readable zip"):
+        with open_member(garbage, "project/a.py"):
+            pass
+
+
+def test_open_member_corrupt_deflate_raises_unsafe_on_read(tmp_path):
+    zp = craft(tmp_path / "o.zip", [("project/a.txt", b"hello world " * 200)])
+    _corrupt_first_data_byte(zp, "project/a.txt")
+    with pytest.raises(UnsafeZipError, match="corrupt"):
+        with open_member(zp, "project/a.txt") as f:
+            f.read()
+
+
+def test_open_member_crc_mismatch_raises_unsafe(tmp_path):
+    zi = zipfile.ZipInfo("project/a.bin", date_time=(2026, 1, 1, 0, 0, 0))
+    zi.compress_type = zipfile.ZIP_STORED
+    payload = b"0123456789" * 50
+    zp = craft(tmp_path / "o.zip", [], files=[mf("project/a.bin", payload)], infos=[(zi, payload)])
+    with zipfile.ZipFile(zp) as zf:
+        info = zf.getinfo("project/a.bin")
+    raw = bytearray(zp.read_bytes())
+    nlen, elen = struct.unpack("<HH", raw[info.header_offset + 26 : info.header_offset + 30])
+    raw[info.header_offset + 30 + nlen + elen] ^= 0x01  # still STORED, so only the CRC catches it
+    zp.write_bytes(bytes(raw))
+    with pytest.raises(UnsafeZipError, match="corrupt"):
+        with open_member(zp, "project/a.bin") as f:
+            while f.read(64):
+                pass
+
+
+def test_open_member_lets_caller_errors_through(tmp_path):
+    zp, _manifest, _data = build_good(tmp_path)
+    with pytest.raises(KeyError, match="caller"):
+        with open_member(zp, "project/a.py") as f:
+            f.read(1)
+            raise KeyError("caller")

@@ -16,9 +16,10 @@ import stat
 import time
 import zipfile
 import zlib
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 from . import FORMAT, FORMAT_VERSION
 from .env import lp, replace_with_retry
@@ -345,6 +346,38 @@ def validate_zip(zip_path: Path, max_total: int = _DEFAULT_MAX_TOTAL) -> dict:
         if total > max_total:
             raise UnsafeZipError(f"total uncompressed size {total} is over the limit of {max_total}")
         return manifest
+
+
+@contextmanager
+def open_member(zip_path: Path, arcname: str) -> Iterator[BinaryIO]:
+    """Yield a binary stream of one entry, read straight from the zip (ruling R3); nothing is extracted.
+
+    The name is checked with check_entry_name and looked up case-insensitively, as validate_zip
+    matches manifest paths to entries. A missing or ambiguous entry, a symlink or encrypted entry,
+    and corrupt data (a bad DEFLATE stream, or the CRC check that fires at the end of the entry)
+    raise UnsafeZipError. Other exceptions raised by the caller's code pass through unchanged.
+    Run validate_zip first: this does not check the entry's size or hash against the manifest.
+    """
+    check_entry_name(arcname)
+    with _open_zip(zip_path) as zf:
+        folded = arcname.casefold()
+        matches = [zi for zi in zf.infolist() if zi.filename.casefold() == folded]
+        if not matches:
+            raise UnsafeZipError(f"entry {arcname!r} is not in the zip")
+        if len(matches) > 1:
+            raise UnsafeZipError(f"duplicate entry name (case-insensitive): {arcname!r}")
+        zi = matches[0]
+        if _is_symlink_attr(zi):
+            raise UnsafeZipError(f"entry {zi.filename!r} is a symlink")
+        try:
+            stream = zf.open(zi)
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError) as e:
+            raise UnsafeZipError(f"corrupt entry {zi.filename!r}: {e}") from e
+        with stream:
+            try:
+                yield stream
+            except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+                raise UnsafeZipError(f"corrupt entry {zi.filename!r}: {e}") from e
 
 
 # ------------------------------------------------------------------ extraction

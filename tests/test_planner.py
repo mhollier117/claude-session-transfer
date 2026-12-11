@@ -1,0 +1,787 @@
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import subprocess
+import uuid
+import zipfile
+from ctypes import wintypes
+from pathlib import Path
+
+import pytest
+
+from session_transfer.archive import UnsafeZipError
+from session_transfer.env import canonical_path, encode_folder_name
+from session_transfer.exporter import ExportOptions, run_export
+from session_transfer.liveness import process_start_filetime
+from session_transfer.pathmap import PathMap
+from session_transfer.planner import (
+    ImportPlan,
+    build_plan,
+    memory_index_missing_lines,
+    plan_to_dict,
+    session_status,
+)
+
+from conftest import default_records, make_session
+
+SID = "11111111-2222-3333-4444-555555555555"
+SID2 = "22222222-3333-4444-5555-666666666666"
+TS = "2026-12-10T10:00:00.000Z"
+IDENT = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def git(cwd: Path, *args: str) -> str:
+    """Fixture helper: call git directly (ruling R5)."""
+    r = subprocess.run(["git", *IDENT, *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def init_repo(path: Path, content: str = "x", message: str = "first") -> Path:
+    """A repo with one commit. Different content/message gives a different root commit."""
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    (path / "f.txt").write_text(content, encoding="utf-8")
+    git(path, "add", "f.txt")
+    git(path, "commit", "-q", "-m", message)
+    return path
+
+
+def clone(src: Path, dst: Path) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    git(dst.parent, "clone", "-q", str(src), str(dst))
+    return dst
+
+
+def write(path: Path, text: str = "x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+def project(tmp_path: Path, name: str = "myproj") -> Path:
+    launch = tmp_path / "a" / "work" / name
+    write(launch / "a.py", "print('a')\n")
+    write(launch / "sub" / "b.txt", "bee")
+    return launch
+
+
+def two_turn_records(launch: Path, sid: str = SID) -> list[dict]:
+    """default_records, then a finished second reply and an 'export this' turn (u-5, u-6)."""
+    L = str(launch)
+    return default_records(launch, sid) + [
+        {"type": "assistant", "uuid": "u-4", "parentUuid": "u-3", "sessionId": sid, "cwd": L,
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}},
+        {"type": "user", "uuid": "u-5", "parentUuid": "u-4", "sessionId": sid, "cwd": L, "promptId": "p-2",
+         "timestamp": TS, "message": {"role": "user", "content": "export this session"}},
+        {"type": "assistant", "uuid": "u-6", "parentUuid": "u-5", "sessionId": sid, "cwd": L,
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "Exporting."}]}},
+    ]
+
+
+def export_zip(env, tmp_path: Path, name: str = "s.zip", sid: str = SID, **kw) -> Path:
+    r = run_export(env, ExportOptions(session_id=sid, out=tmp_path / "zips" / name, **kw))
+    return Path(r["zip"])
+
+
+def manifest_of(zip_path: Path) -> dict:
+    with zipfile.ZipFile(zip_path) as zf:
+        return json.loads(zf.read("manifest.json"))
+
+
+def with_manifest(src: Path, dst: Path, change) -> Path:
+    """Copy src to dst with change(manifest) applied; the manifest stays the last entry."""
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        manifest = json.loads(zin.read("manifest.json"))
+        for zi in zin.infolist():
+            if zi.filename != "manifest.json":
+                zout.writestr(zi, zin.read(zi))
+        change(manifest)
+        zout.writestr("manifest.json", json.dumps(manifest))
+    return dst
+
+
+def by_rel(actions: list[dict]) -> dict[str, str]:
+    return {x["rel"]: x["action"] for x in actions}
+
+
+def tree(root: Path) -> dict[str, tuple]:
+    """Every folder and file below root, with sizes and modified times (folders included, so an
+    empty folder created by the plan would show)."""
+    out: dict[str, tuple] = {}
+    for dirpath, _dirs, files in os.walk(root):
+        out[dirpath] = ("dir", os.stat(dirpath).st_mtime_ns)
+        for f in files:
+            p = os.path.join(dirpath, f)
+            st = os.stat(p)
+            out[p] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def register_live(env, sid: str) -> None:
+    pid = os.getpid()
+    write(env.claude_dir / "sessions" / f"{pid}.json",
+          json.dumps({"pid": pid, "sessionId": sid, "cwd": "C:\\x",
+                      "procStart": str(process_start_filetime(pid))}))
+
+
+def note(env, sid: str, prompt_uuid: str | None, prompt_id: str | None, at: str, name: str) -> Path:
+    return write(env.claude_dir / "session-transfer" / "exports" / name,
+                 json.dumps({"sid": sid, "cut_after_uuid": "x", "export_prompt_uuid": prompt_uuid,
+                             "export_prompt_id": prompt_id, "exported_at": at, "zip_name": "z.zip"}))
+
+
+# Exclusive (share mode 0) handle, as Excel or a running database might hold.
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                             wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+_k32.CreateFileW.restype = wintypes.HANDLE
+_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32.CloseHandle.restype = wintypes.BOOL
+_INVALID_HANDLE = wintypes.HANDLE(-1).value
+
+
+class exclusive_lock:
+    def __init__(self, path: Path):
+        self.path = path
+        self.handle = None
+
+    def __enter__(self):
+        h = _k32.CreateFileW(str(self.path), 0x80000000, 0, None, 3, 0x80, None)  # GENERIC_READ, OPEN_EXISTING
+        assert h not in (None, 0, _INVALID_HANDLE), ctypes.get_last_error()
+        self.handle = h
+        return self
+
+    def __exit__(self, *exc):
+        _k32.CloseHandle(self.handle)
+
+
+# --------------------------------------------------------------------------- status
+
+
+def test_status_table():
+    # Every row of the spec 6.4 table.
+    assert session_status(None, {"a", "b"}, set()) == "new"
+    assert session_status({"a", "b"}, {"a", "b"}, set()) == "identical"
+    assert session_status({"a"}, {"a", "b"}, set()) == "incoming_extends"
+    assert session_status({"a", "b"}, {"a"}, set()) == "existing_extends"
+    assert session_status({"a", "c"}, {"a", "b"}, set()) == "diverged"
+    # The tail case: the existing copy's export turn (t1, t2) is left out of the comparison.
+    assert session_status({"a", "t1", "t2"}, {"a", "b"}, {"t1", "t2"}) == "incoming_extends"
+    assert session_status({"a", "t1", "t2"}, {"a", "b"}, set()) == "diverged"
+    assert session_status({"a", "t1"}, {"a"}, {"t1"}) == "identical"
+    assert session_status({"a", "b", "t1"}, {"a"}, {"t1"}) == "existing_extends"
+    # A stale note never turns an exact re-import into incoming_extends.
+    assert session_status({"a", "t1"}, {"a", "t1"}, {"t1"}) == "identical"
+    # A present transcript with no uuids at all.
+    assert session_status(set(), {"a"}, set()) == "incoming_extends"
+
+
+# --------------------------------------------------------------------------- new / files
+
+
+def test_plan_new_into_empty_dest(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    mem = a.claude_dir / "projects" / encode_folder_name(str(launch)) / "memory"
+    write(mem / "MEMORY.md", "- [notes](notes.md)\n")
+    write(mem / "notes.md", f"see {launch}\\a.py\n")
+    z = export_zip(a, tmp_path)
+    m = manifest_of(z)
+    dest = tmp_path / "b" / "work" / "My Proj é'x"  # spaces, an apostrophe, non-ASCII; not created yet
+
+    plan = build_plan(b, z, dest)
+
+    D = canonical_path(dest)
+    assert isinstance(plan, ImportPlan)
+    assert plan.manifest == m and plan.zip_path == z
+    assert plan.dest == D and not dest.exists()
+    assert (plan.status, plan.session_mode, plan.session_action) == ("new", "auto", "install")
+    assert plan.sid == SID and plan.new_sid is None
+    assert plan.existing == [] and plan.live is False
+    name = encode_folder_name(str(D))
+    assert plan.target_project_dir == b.claude_dir / "projects" / name
+    assert plan.memory_root == D
+    assert plan.memory_dir == b.claude_dir / "projects" / name / "memory"
+
+    files = {f["path"]: f for f in m["files"]}
+    assert by_rel(plan.project_actions) == {"a.py": "write", "sub/b.txt": "write"}
+    for x in plan.project_actions:
+        f = files["project/" + x["rel"]]
+        assert x["target"] == D / Path(x["rel"])
+        assert (x["arc"], x["size"], x["sha256"], x["mtime_ns"]) == (f["path"], f["size"], f["sha256"],
+                                                                     f["mtime_ns"])
+    assert by_rel(plan.memory_actions) == {"MEMORY.md": "write", "notes.md": "write"}
+    assert all(x["target"] == plan.memory_dir / x["rel"] for x in plan.memory_actions)
+    assert plan.git_actions == [] and plan.hooks == []
+    assert plan.label == "a"  # the exporter's username
+    assert re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", plan.import_id)
+    assert plan.staging == b.staging_root / plan.import_id
+    assert plan.warnings == []
+    assert build_plan(b, z, dest, label="Bob K").label == "Bob K"
+
+    d = plan_to_dict(plan)
+    json.dumps(d)
+    assert d["dest"] == str(D) and d["staging"] == str(plan.staging) and d["import_id"] == plan.import_id
+    assert d["source"]["exporter"] == "a" and d["source"]["title"] == "My session"
+    s = d["session"]
+    assert (s["status"], s["action"], s["new_sid"], s["live"]) == ("new", "install", None, False)
+    assert s["transcript"] == str(plan.target_project_dir / f"{SID}.jsonl")
+    assert d["project"]["write"] == 2 and d["project"]["skip"] == 0 and d["project"]["incoming"] == []
+    assert d["memory"]["write"] == 2 and d["memory"]["merge_index"] == [] and d["memory"]["incoming"] == []
+    assert d["git"] == [] and d["hooks"] == [] and d["warnings"] == []
+
+
+def test_plan_conflicts_marked_incoming(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = tmp_path / "a" / "work" / "myproj"
+    write(launch / "a.py", "print('a')\n")
+    write(launch / "same-size.txt", "AAAA")
+    write(launch / "d.txt", "dee")
+    write(launch / "d.txt.incoming", "a project file that happens to have this name")
+    write(launch / "e.txt", "new e")
+    write(launch / "sub" / "b.txt", "bee")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+
+    dest = tmp_path / "b" / "work" / "proj"
+    write(dest / "a.py", "print('changed on b')\n")
+    write(dest / "a.py.incoming", "an older incoming copy")  # taken, so the next free name is -2
+    write(dest / "same-size.txt", "BBBB")  # same size, different content
+    write(dest / "d.txt", "dee on b")  # d.txt.incoming is claimed by the zip's own file
+    write(dest / "e.txt", "e on b")
+    write(dest / "e.txt.incoming", "new e")  # an earlier import of this zip already left it
+
+    plan = build_plan(b, z, dest)
+
+    D = canonical_path(dest)
+    got = {x["rel"]: (x["action"], x["target"]) for x in plan.project_actions}
+    assert got == {
+        "a.py": ("incoming", D / "a.py.incoming-2"),
+        "same-size.txt": ("incoming", D / "same-size.txt.incoming"),
+        "d.txt": ("incoming", D / "d.txt.incoming-2"),
+        "d.txt.incoming": ("write", D / "d.txt.incoming"),
+        "e.txt": ("skip", D / "e.txt.incoming"),
+        "sub/b.txt": ("write", D / "sub" / "b.txt"),
+    }
+    incoming = [x for x in plan.project_actions if x["action"] == "incoming"]
+    assert all(x["original"] == D / Path(x["rel"]) for x in incoming)
+    targets = [str(x["target"]).casefold() for x in plan.project_actions]
+    assert len(set(targets)) == len(targets)  # no two actions write one file
+
+    d = plan_to_dict(plan)
+    json.dumps(d)
+    assert sorted(c["rel"] for c in d["project"]["incoming"]) == ["a.py", "d.txt", "same-size.txt"]
+    assert {c["rel"]: c["target"] for c in d["project"]["incoming"]}["a.py"] == str(D / "a.py.incoming-2")
+    assert d["project"]["write"] == 2 and d["project"]["skip"] == 1
+
+
+def test_plan_identical_files_skipped(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    write(dest / "a.py", "print('a')\n")
+    write(dest / "sub" / "b.txt", "bee")
+
+    plan = build_plan(b, z, dest)
+
+    D = canonical_path(dest)
+    assert by_rel(plan.project_actions) == {"a.py": "skip", "sub/b.txt": "skip"}
+    assert {x["rel"]: x["target"] for x in plan.project_actions} == {"a.py": D / "a.py",
+                                                                    "sub/b.txt": D / "sub" / "b.txt"}
+    assert plan_to_dict(plan)["project"] == {"write": 0, "skip": 2, "write_bytes": 0, "incoming": [],
+                                             "blocked": []}
+
+
+def test_plan_unreadable_or_blocked_targets(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    locked = write(dest / "a.py", "print('A')\n")  # same size as the incoming file
+    write(dest / "sub", "a file where the zip has a folder")
+
+    with exclusive_lock(locked):
+        plan = build_plan(b, z, dest)
+
+    D = canonical_path(dest)
+    got = {x["rel"]: (x["action"], x["target"]) for x in plan.project_actions}
+    assert got == {"a.py": ("incoming", D / "a.py.incoming"), "sub/b.txt": ("blocked", D / "sub" / "b.txt")}
+    assert "unreadable-target:a.py" in plan.warnings
+    assert "blocked-by-file:sub/b.txt" in plan.warnings
+    assert plan_to_dict(plan)["project"]["blocked"] == ["sub/b.txt"]
+
+
+def test_plan_rejects_a_file_as_destination(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    with pytest.raises(ValueError, match="not a folder"):
+        build_plan(b, z, write(tmp_path / "b" / "a-file", "x"))
+    with pytest.raises(ValueError, match="session mode"):
+        build_plan(b, z, tmp_path / "b" / "work" / "proj", session_mode="merge")
+
+
+# --------------------------------------------------------------------------- git
+
+
+def git_project(tmp_path: Path) -> Path:
+    """Root repo with a hook and an origin, a nested repo with a hook, and a worktree link file."""
+    launch = init_repo(tmp_path / "a" / "work" / "myproj")
+    git(launch, "remote", "add", "origin", "https://example.invalid/team/proj.git")
+    write(launch / ".git" / "hooks" / "pre-commit", "#!/bin/sh\nexit 0\n")
+    nested = init_repo(launch / "nested", content="nested", message="nested first")
+    write(nested / ".git" / "hooks" / "post-checkout", "#!/bin/sh\n")
+    git(launch, "worktree", "add", "-q", "-b", "wt-branch", str(launch / "wt"))
+    return launch
+
+
+def test_plan_git_install_fetch_skip(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = git_project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    m = manifest_of(z)
+    work = tmp_path / "b" / "work"
+
+    # 1. Empty destination: both .git folders are installed, the worktree link is only reported.
+    dest = work / "empty"
+    plan = build_plan(b, z, dest)
+    D = canonical_path(dest)
+    ga = {g["rel"]: g for g in plan.git_actions}
+    assert by_rel(plan.git_actions) == {".": "install", "nested": "install", "wt": "skip-link"}
+    assert ga["."]["target"] == D / ".git" and ga["nested"]["target"] == D / "nested" / ".git"
+    root_files = [f for f in m["files"] if f["path"].startswith("project/.git/")]
+    nested_files = [f for f in m["files"] if f["path"].startswith("project/nested/.git/")]
+    assert ga["."]["arc_prefix"] == "project/.git/" and ga["."]["files"] == len(root_files) > 0
+    assert ga["nested"]["arc_prefix"] == "project/nested/.git/"
+    assert ga["nested"]["files"] == len(nested_files) > 0
+    assert ga["."]["kind"] == "dir" and ga["."]["head_branch"] == "main"
+    assert ga["."]["origin"] == "https://example.invalid/team/proj.git"
+    assert ga["wt"]["kind"] == "link" and ga["wt"]["head_branch"] == "wt-branch"
+    rels = {x["rel"] for x in plan.project_actions}
+    assert {"f.txt", "nested/f.txt", "wt/f.txt"} <= rels
+    # Nothing inside a .git, and not the wt/.git link file, is ever a project file.
+    assert not any(".git" in r.casefold().split("/") for r in rels)
+    assert plan.hooks == [".git/hooks/pre-commit", "nested/.git/hooks/post-checkout"]
+    assert plan.memory_root == D  # the root .git will be installed at dest
+    assert not any(w.startswith("git-different-repo") for w in plan.warnings)
+
+    # 2. A clone of the same repos (root commit match): fetch both; no hook comes along.
+    dest = clone(launch, work / "clone")
+    clone(launch / "nested", dest / "nested")
+    plan = build_plan(b, z, dest)
+    ga = {g["rel"]: g for g in plan.git_actions}
+    assert by_rel(plan.git_actions) == {".": "fetch", "nested": "fetch", "wt": "skip-link"}
+    assert ga["."]["refs"] == "refs/remotes/import-a/*"
+    assert ga["."]["arc_prefix"] == "project/.git/"
+    assert plan.hooks == []
+    assert by_rel(plan.project_actions)["f.txt"] == "skip"
+
+    # 3. A different repo at dest: skipped with a warning; the nested repo is still installed.
+    dest = init_repo(work / "other", content="something else", message="unrelated")
+    plan = build_plan(b, z, dest)
+    assert by_rel(plan.git_actions) == {".": "skip-different", "nested": "install", "wt": "skip-link"}
+    assert "git-different-repo:." in plan.warnings
+    assert plan.hooks == ["nested/.git/hooks/post-checkout"]
+    assert plan.memory_root == canonical_path(dest)
+
+    # 4. Same origin URL (ssh form), different history: still the same repo, so fetch.
+    dest = init_repo(work / "same-origin", content="rewritten", message="rewrite")
+    git(dest, "remote", "add", "origin", "git@example.invalid:team/proj")
+    assert by_rel(build_plan(b, z, dest).git_actions)["."] == "fetch"
+
+    # 5. Exported without .git: listed, not installed.
+    z2 = export_zip(a, tmp_path, "nogit.zip", no_git=True)
+    plan = build_plan(b, z2, work / "empty2")
+    assert by_rel(plan.git_actions) == {".": "not-included", "nested": "not-included", "wt": "skip-link"}
+    assert plan.hooks == []
+    assert plan.memory_root == canonical_path(work / "empty2")
+    d = plan_to_dict(plan)
+    json.dumps(d)
+    assert [g["action"] for g in d["git"]] == ["not-included", "not-included", "skip-link"]
+
+
+def test_plan_lists_restored_hooks(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = init_repo(tmp_path / "a" / "work" / "myproj")
+    write(launch / ".git" / "hooks" / "pre-commit", "#!/bin/sh\n")
+    write(launch / ".git" / "hooks" / "post-merge", "#!/bin/sh\n")
+    write(launch / ".git" / "hooks" / "pre-push.sample", "#!/bin/sh\n")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    assert any(f["path"].endswith(".sample") for f in manifest_of(z)["files"])
+
+    plan = build_plan(b, z, tmp_path / "b" / "work" / "new")
+    assert plan.hooks == [".git/hooks/post-merge", ".git/hooks/pre-commit"]
+    assert plan_to_dict(plan)["hooks"] == plan.hooks
+
+    # Fetched into an existing clone, the incoming .git (and its hooks) is never installed.
+    plan = build_plan(b, z, clone(launch, tmp_path / "b" / "work" / "clone"))
+    assert by_rel(plan.git_actions) == {".": "fetch"}
+    assert plan.hooks == []
+
+
+# --------------------------------------------------------------------------- session id
+
+
+def test_plan_existing_other_folder_reported(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    old_place = canonical_path(tmp_path / "b" / "work" / "old-place")
+    loc = make_session(b, old_place, SID)  # the same uuids, in another folder
+    dest = tmp_path / "b" / "work" / "new-place"
+
+    plan = build_plan(b, z, dest)
+
+    assert plan.status == "identical" and plan.session_action == "skip"
+    assert [x.transcript for x in plan.existing] == [loc]
+    assert f"existing-other-folder:{loc.parent}" in plan.warnings
+    assert not any(w.startswith("session-in-several-folders") for w in plan.warnings)
+    s = plan_to_dict(plan)["session"]
+    assert s["existing"] == [{"transcript": str(loc), "project_dir": str(loc.parent),
+                              "session_dir": str(loc.parent / SID)}]
+    assert s["compared"] == str(loc)
+
+    # A second, larger copy: both are listed, the largest is compared, and the plan warns.
+    third = canonical_path(tmp_path / "b" / "work" / "third")
+    extra = {"type": "user", "uuid": "u-99", "parentUuid": "u-3", "sessionId": SID, "cwd": str(third),
+             "promptId": "p-9", "timestamp": TS, "message": {"role": "user", "content": "more"}}
+    loc2 = make_session(b, third, SID, default_records(third, SID) + [extra])
+    plan = build_plan(b, z, dest)
+    assert {x.transcript for x in plan.existing} == {loc, loc2}
+    assert "session-in-several-folders:2" in plan.warnings
+    assert f"existing-other-folder:{loc2.parent}" in plan.warnings
+    assert plan.status == "existing_extends" and plan.session_action == "skip"
+    assert (plan.incoming_only, plan.existing_only) == (0, 1)
+    assert plan_to_dict(plan)["session"]["compared"] == str(loc2)
+
+
+def test_plan_live_flag(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = canonical_path(tmp_path / "b" / "work" / "proj")
+    make_session(b, dest, SID, default_records(dest, SID)[:2])  # u-1, u-2: the zip extends it
+
+    plan = build_plan(b, z, dest)
+    assert plan.status == "incoming_extends" and plan.session_action == "replace"
+    assert plan.live is False and "replace-refused-live" not in plan.warnings
+    assert not any(w.startswith("existing-other-folder") for w in plan.warnings)
+    assert (plan.incoming_only, plan.existing_only) == (1, 0)
+
+    register_live(b, SID)
+    plan = build_plan(b, z, dest)
+    assert plan.live is True and plan.session_action == "replace"
+    assert "replace-refused-live" in plan.warnings
+    plan = build_plan(b, z, dest, session_mode="replace")
+    assert "replace-refused-live" in plan.warnings
+    plan = build_plan(b, z, dest, session_mode="copy")
+    assert plan.session_action == "copy" and uuid.UUID(plan.new_sid).version == 4
+    assert plan.new_sid != SID and "replace-refused-live" not in plan.warnings
+    plan = build_plan(b, z, dest, session_mode="skip")
+    assert plan.session_action == "skip" and plan.new_sid is None
+
+    # Review Focus 3: a live sid that is not installed here is a plain "new" install.
+    make_session(a, launch, SID2)
+    z2 = export_zip(a, tmp_path, "two.zip", sid=SID2)
+    register_live(b, SID2)
+    for mode in ("auto", "replace"):
+        plan = build_plan(b, z2, dest, session_mode=mode)
+        assert (plan.status, plan.session_action, plan.live) == ("new", "install", True)
+        assert "replace-refused-live" not in plan.warnings
+
+
+def test_plan_uses_newest_export_note(machine, tmp_path):
+    a = machine("a")
+    launch = project(tmp_path)
+    make_session(a, launch, SID, two_turn_records(launch))
+    z = export_zip(a, tmp_path, cut="last-prompt")  # cut before u-5; the export note names u-5 / p-2
+    folder = a.claude_dir / "session-transfer" / "exports"
+    assert len(list(folder.glob("*.json"))) == 1
+
+    # A re-imports its own zip: the export turn (u-5, u-6) is left out, so nothing is new.
+    assert build_plan(a, z, launch).status == "identical"
+
+    # Older notes, other sessions' notes and broken files do not change that.
+    note(a, SID, "u-1", "p-1", "2000-01-01T00:00:00.000000Z", f"{SID}-20000101000000.json")
+    note(a, "other-sid", "u-1", "p-1", "2999-01-01T00:00:00.000000Z", "other-sid-29990101000000.json")
+    write(folder / f"{SID}-broken.json", "{not json")
+    write(folder / f"{SID}-list.json", "[1, 2]")
+    assert build_plan(a, z, launch).status == "identical"
+
+    # Without a note the export turn counts: the existing copy holds two uuids more.
+    for p in folder.glob("*.json"):
+        p.unlink()
+    plan = build_plan(a, z, launch)
+    assert plan.status == "existing_extends" and plan.session_action == "skip"
+    assert (plan.incoming_only, plan.existing_only) == (0, 2)
+
+    # A newest note with no export prompt gives an empty tail.
+    note(a, SID, None, None, "2999-01-01T00:00:00.000000Z", f"{SID}-29990101000000.json")
+    note(a, SID, "u-5", "p-2", "2026-01-01T00:00:00.000000Z", f"{SID}-20260101000000.json")
+    assert build_plan(a, z, launch).status == "existing_extends"
+
+
+# --------------------------------------------------------------------------- path map
+
+
+def test_plan_pairs_order_and_relocations(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    ext_file = write(tmp_path / "a" / "outside" / "ref.txt", "ref")
+    ext_dir = tmp_path / "a" / "outside" / "scratch"
+    write(ext_dir / "s.py", "x")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path, include_external=[ext_file, ext_dir])
+    m = manifest_of(z)
+    assert [r["new_rel"] for r in m["relocations"]] == ["session-files\\ref.txt", "session-files\\scratch"]
+    dest = tmp_path / "b" / "work" / "proj"
+
+    plan = build_plan(b, z, dest, session_mode="copy")
+
+    D = canonical_path(dest)
+    old_claude = m["exporter"]["claude_dir"]
+    old_name = m["source"]["folder_name"]
+    old_mem = m["source"]["memory_folder_name"]
+    new_name = encode_folder_name(str(D))
+    assert plan.new_sid is not None
+    assert plan.pathmap_pairs == [
+        (m["relocations"][0]["old_abs"], str(D / "session-files" / "ref.txt")),
+        (m["relocations"][1]["old_abs"], str(D / "session-files" / "scratch")),
+        (str(Path(old_claude, "projects", old_name, SID)),
+         str(b.claude_dir / "projects" / new_name / plan.new_sid)),
+        (str(Path(old_claude, "projects", old_name)), str(b.claude_dir / "projects" / new_name)),
+        (str(Path(old_claude, "projects", old_mem)), str(plan.memory_dir.parent)),
+        (old_claude, str(b.claude_dir)),
+        (m["source"]["launch_folder"], str(D)),
+        (m["exporter"]["home"], str(b.home)),
+    ]
+    pm = PathMap(plan.pathmap_pairs)
+    assert pm.map_text(f"{ext_file} | {ext_dir}\\s.py | {launch}\\a.py | {a.home}\\notes.txt") == (
+        f"{D}\\session-files\\ref.txt | {D}\\session-files\\scratch\\s.py | {D}\\a.py | {b.home}\\notes.txt")
+    tr_dir = a.claude_dir / "projects" / old_name / SID / "tool-results" / "t.txt"
+    assert pm.map_text(str(tr_dir)) == str(b.claude_dir / "projects" / new_name / plan.new_sid
+                                           / "tool-results" / "t.txt")
+    assert plan_to_dict(plan)["pathmap_pairs"] == [list(p) for p in plan.pathmap_pairs]
+
+    # Same session id: no sid pair.
+    plan = build_plan(b, z, dest)
+    assert plan.new_sid is None and len(plan.pathmap_pairs) == 7
+    assert not any(old.endswith(SID) for old, _new in plan.pathmap_pairs)
+
+
+# --------------------------------------------------------------------------- memory
+
+
+def test_plan_memory_root_dest_inside_repo(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    outer = init_repo(tmp_path / "b" / "work" / "outer", content="outer", message="outer")
+
+    def same(p: Path, q: Path) -> bool:
+        return os.path.normcase(str(p)) == os.path.normcase(str(canonical_path(q)))
+
+    # A zip without a root .git, into a new or existing folder inside a repo: memory follows the repo.
+    plain = project(tmp_path, "plain")
+    make_session(a, plain, SID)
+    z = export_zip(a, tmp_path, "plain.zip")
+    for dest in (outer / "pkg" / "new", outer / "pkg" / "existing"):
+        if dest.name == "existing":
+            dest.mkdir(parents=True)
+        plan = build_plan(b, z, dest)
+        assert same(plan.memory_root, outer), dest
+        assert plan.memory_dir == b.claude_dir / "projects" / encode_folder_name(str(plan.memory_root)) / "memory"
+        assert plan.target_project_dir == b.claude_dir / "projects" / encode_folder_name(str(canonical_path(dest)))
+
+    # A zip whose root .git will be installed at dest: dest becomes its own repo root.
+    repo = init_repo(tmp_path / "a" / "work" / "repo", content="repo", message="repo")
+    make_session(a, repo, SID2)
+    z2 = export_zip(a, tmp_path, "repo.zip", sid=SID2)
+    plan = build_plan(b, z2, outer / "pkg" / "new2")
+    assert by_rel(plan.git_actions) == {".": "install"}
+    assert same(plan.memory_root, outer / "pkg" / "new2")
+
+    # ... unless dest already holds a different repo, which stays the memory root.
+    plan = build_plan(b, z2, outer)
+    assert by_rel(plan.git_actions) == {".": "skip-different"}
+    assert same(plan.memory_root, outer)
+
+
+def test_plan_memory_actions(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    mem = a.claude_dir / "projects" / encode_folder_name(str(launch)) / "memory"
+    write(mem / "MEMORY.md", "- [notes](notes.md)\n- [other](other.md)\n")
+    write(mem / "notes.md", f"the script is {launch}\\a.py\n")
+    write(mem / "other.md", "incoming other")
+    write(mem / "again.md", "incoming again")
+    (mem / "data.bin").write_bytes(b"\xff\xfe incoming")
+    write(mem / "new.md", "brand new")
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+
+    first = build_plan(b, z, dest)
+    md = first.memory_dir
+    D = canonical_path(dest)
+    write(md / "MEMORY.md", "- [mine](mine.md)\n- [notes](notes.md)\n")  # lacks the "other" line
+    write(md / "notes.md", f"the script is {D}\\a.py\n")  # equal once the incoming text is mapped
+    write(md / "other.md", "b's other")
+    write(md / "other.incoming.md", "an older incoming copy")
+    write(md / "again.md", "b's again")
+    write(md / "again.incoming.md", "incoming again")  # an earlier import of this zip
+    (md / "data.bin").write_bytes(b"\x00 b's data")
+
+    plan = build_plan(b, z, dest)
+
+    got = {x["rel"]: (x["action"], x["target"]) for x in plan.memory_actions}
+    assert got == {
+        "MEMORY.md": ("merge-index", md / "MEMORY.md"),
+        "notes.md": ("skip", md / "notes.md"),
+        "other.md": ("incoming", md / "other.incoming-2.md"),
+        "again.md": ("skip", md / "again.incoming.md"),
+        "data.bin": ("incoming", md / "data.bin.incoming"),
+        "new.md": ("write", md / "new.md"),
+    }
+    merge = next(x for x in plan.memory_actions if x["action"] == "merge-index")
+    assert merge["lines"] == 1
+    mem_d = plan_to_dict(plan)["memory"]
+    assert mem_d["merge_index"] == ["MEMORY.md"]
+    assert {x["rel"] for x in mem_d["incoming"]} == {"other.md", "data.bin"}
+    assert (mem_d["write"], mem_d["skip"]) == (1, 2)
+    assert mem_d["root"] == str(plan.memory_root) and mem_d["dir"] == str(md)
+
+    # Every incoming index line already there (plus b's own): nothing to merge.
+    write(md / "MEMORY.md", "- [mine](mine.md)\n- [notes](notes.md)\n- [other](other.md)\n")
+    assert by_rel(build_plan(b, z, dest).memory_actions)["MEMORY.md"] == "skip"
+
+
+def test_memory_index_missing_lines():
+    existing = "\ufeff# Index\n- [a](a.md)\n\n- [b](b.md)   \n"
+    incoming = "# Index\n- [b](b.md)\n- [c](c.md)\n\n- [c](c.md)\r\n- [d](d.md)"
+    assert memory_index_missing_lines(existing, incoming) == ["- [c](c.md)", "- [d](d.md)"]
+    assert memory_index_missing_lines(incoming, incoming) == []
+
+
+# --------------------------------------------------------------------------- manifest warnings and safety
+
+
+def test_plan_warnings_from_manifest(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    write(launch / ".venv" / "pyvenv.cfg", "home = C:\\Python")
+    write(launch / "tools" / "env2" / "pyvenv.cfg", "home = C:\\Python")
+    recs = default_records(launch, SID) + [
+        {"type": "assistant", "uuid": "u-9", "parentUuid": "u-3", "sessionId": SID, "message": {
+            "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_9",
+                                              "name": "mcp__github__get_issue", "input": {}}]}}]
+    make_session(a, launch, SID, recs)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+
+    plan = build_plan(b, z, dest)
+    assert plan.venvs == [".venv", "tools/env2"]
+    assert plan.mcp_servers_used == ["github"]
+    assert "venvs:.venv,tools/env2" in plan.warnings
+    assert "mcp-servers:github" in plan.warnings
+    assert "launch-folder-guessed" not in plan.warnings
+    d = plan_to_dict(plan)
+    assert d["venvs"] == [".venv", "tools/env2"] and d["mcp_servers_used"] == ["github"]
+
+    z2 = with_manifest(z, tmp_path / "zips" / "guessed.zip",
+                       lambda m: m["warnings"].append("launch-folder-guessed"))
+    assert "launch-folder-guessed" in build_plan(b, z2, dest).warnings
+
+
+def test_plan_rejects_unsafe_manifest_fields(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    ext = write(tmp_path / "a" / "outside" / "ref.txt", "ref")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path, include_external=[ext])
+    dest = tmp_path / "b" / "work" / "proj"
+    assert build_plan(b, z, dest).status == "new"
+
+    def src(key, value):
+        return lambda m: m["source"].__setitem__(key, value)
+
+    cases = [
+        (src("sid", "x/y"), "session id"),
+        (src("sid", "CON"), "session id"),
+        (src("sid", 5), "source.sid"),
+        (src("sid", SID2), "transcript"),
+        (src("folder_name", "..\\..\\x"), "folder_name"),
+        (lambda m: m["relocations"][0].__setitem__("new_rel", "..\\escape"), "relocation"),
+        (lambda m: m["relocations"][0].__setitem__("new_rel", "C:\\abs"), "relocation"),
+        (lambda m: m["git"]["repos"][0].__setitem__("rel", "../x"), "repo"),
+        (lambda m: m["git"]["repos"][0].__setitem__("kind", "weird"), "repo"),
+        (lambda m: m["exporter"].__setitem__("home", None), "exporter.home"),
+        (lambda m: m["files"][0].__setitem__("kind", "claude" if m["files"][0]["path"].startswith("project/")
+                                              else "project"), "kind"),
+    ]
+    for i, (change, match) in enumerate(cases):
+        bad = with_manifest(z, tmp_path / "zips" / f"bad{i}.zip", change)
+        with pytest.raises(UnsafeZipError, match=match):
+            build_plan(b, bad, dest)
+
+    garbage = write(tmp_path / "zips" / "garbage.zip", "not a zip")
+    with pytest.raises(UnsafeZipError):
+        build_plan(b, garbage, dest)
+
+
+# --------------------------------------------------------------------------- writes nothing
+
+
+def test_plan_writes_nothing(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = init_repo(tmp_path / "a" / "work" / "myproj")
+    write(launch / "a.py", "print('a')\n")
+    write(launch / ".git" / "hooks" / "pre-commit", "#!/bin/sh\n")
+    mem = a.claude_dir / "projects" / encode_folder_name(str(launch)) / "memory"
+    write(mem / "MEMORY.md", "- [notes](notes.md)\n")
+    write(mem / "notes.md", "remember")
+    make_session(a, launch, SID, two_turn_records(launch))
+    z = export_zip(a, tmp_path, cut="last-prompt")
+
+    dest = canonical_path(clone(launch, tmp_path / "b" / "work" / "clone"))
+    write(dest / "a.py", "changed on b")  # a conflict
+    # B's copy: u-1, u-2, then an export turn (u-77, u-78) that B's own export note covers. With the
+    # note read the zip extends it; without, the two would have diverged.
+    turn = [{"type": "user", "uuid": "u-77", "parentUuid": "u-2", "sessionId": SID, "cwd": str(dest),
+             "promptId": "p-77", "timestamp": TS, "message": {"role": "user", "content": "export"}},
+            {"type": "assistant", "uuid": "u-78", "parentUuid": "u-77", "sessionId": SID, "cwd": str(dest),
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}}]
+    make_session(b, dest, SID, default_records(dest, SID)[:2] + turn)
+    note(b, SID, "u-77", "p-77", "2026-01-01T00:00:00.000000Z", f"{SID}-20260101000000.json")
+    register_live(b, SID)
+    probe = build_plan(b, z, dest)
+    write(probe.memory_dir / "MEMORY.md", "- [mine](mine.md)\n")  # a memory merge
+    write(probe.memory_dir / "notes.md", "different")  # a memory conflict
+
+    before = tree(tmp_path)
+    for mode in ("auto", "replace", "copy", "skip"):
+        plan = build_plan(b, z, dest, session_mode=mode)
+    after = tree(tmp_path)
+
+    assert after == before
+    assert not b.staging_root.exists() and not a.staging_root.exists()
+    # The scenario did exercise the reads: git, hashes, the transcript, the note and memory.
+    plan = build_plan(b, z, dest)
+    assert by_rel(plan.git_actions) == {".": "fetch"}
+    assert by_rel(plan.project_actions)["a.py"] == "incoming"
+    assert plan.status == "incoming_extends" and plan.live is True
+    assert "replace-refused-live" in plan.warnings
+    assert by_rel(plan.memory_actions) == {"MEMORY.md": "merge-index", "notes.md": "incoming"}

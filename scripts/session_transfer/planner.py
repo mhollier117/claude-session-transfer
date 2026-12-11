@@ -1,0 +1,768 @@
+"""Import plan (spec 6.4): decide everything an import would do, as a dry run that writes nothing.
+
+build_plan validates the zip and reads it in place: the manifest, the transcript's uuids (streamed
+from the entry) and the memory files. It never extracts and never runs git against anything from
+the zip. On this machine it reads the destination (hashes of existing files, the identity of
+existing repos through gitops), and the Claude dir (existing copies of the session, export notes,
+the live-session registry). The resulting ImportPlan is complete: run_import (Task 10) executes it
+without deciding anything again.
+
+Paths inside the zip and the manifest use "/" (``rel`` values too); every ``target`` is an absolute
+Path on this machine.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from . import gitops
+from . import transcript as tr
+from .archive import UnsafeZipError, check_entry_name, open_member, validate_zip
+from .env import Env, canonical_path, encode_folder_name, lp
+from .liveness import is_live
+from .pathmap import PathMap
+
+SESSION_MODES = ("auto", "replace", "copy", "skip")
+STATUSES = ("new", "identical", "incoming_extends", "existing_extends", "diverged")
+SESSION_ACTIONS = ("install", "replace", "copy", "skip")
+PROJECT_ACTIONS = ("write", "skip", "incoming", "blocked")
+GIT_ACTIONS = ("install", "fetch", "skip-different", "skip-link", "not-included")
+MEMORY_ACTIONS = ("write", "skip", "merge-index", "incoming")
+
+# spec 6.4 table, "Default (auto)" column.
+_AUTO_ACTION = {
+    "new": "install",
+    "identical": "skip",
+    "incoming_extends": "replace",
+    "existing_extends": "skip",
+    "diverged": "copy",
+}
+_PROJECT = "project/"
+_MEMORY = "claude/memory/"
+_INDEX = "memory.md"
+_CHUNK = 1024 * 1024
+_MAX_NOTE_BYTES = 1024 * 1024
+_FOLDER_NAME_RE = re.compile(r"[A-Za-z0-9-]+")  # what encode_folder_name produces
+
+
+# --------------------------------------------------------------------------- status
+
+
+def session_status(existing: set[str] | None, incoming: set[str], tail: set[str]) -> str:
+    """Spec 6.4 session-ID status. existing is None when the session is absent here.
+
+    tail (the existing copy's export turn, from this machine's export note) is removed from
+    existing before comparing, except that an exact match is identical whatever the note says.
+    """
+    if existing is None:
+        return "new"
+    if existing == incoming:
+        return "identical"
+    mine = existing - tail
+    if mine == incoming:
+        return "identical"
+    if mine < incoming:
+        return "incoming_extends"
+    if incoming < mine:
+        return "existing_extends"
+    return "diverged"
+
+
+# --------------------------------------------------------------------------- plan
+
+
+@dataclass
+class ImportPlan:
+    manifest: dict
+    dest: Path  # canonical_path(dest): the exact string used for cwd, folder names and resume
+    staging: Path  # env.staging_root / import_id; only a path, nothing is created
+    label: str  # for refs/remotes/import-<label>/*; defaults to the exporter's username
+    status: str  # STATUSES
+    existing: list[tr.SessionLocation]  # every copy of the session on this machine
+    live: bool
+    sid: str
+    new_sid: str | None  # set when session_action is "copy"
+    target_project_dir: Path
+    memory_dir: Path
+    pathmap_pairs: list[tuple[str, str]]  # spec 6.4 order; PathMap drops identities/duplicates
+    # {rel, action, target, arc, size, sha256, mtime_ns}; "incoming" also has "original".
+    project_actions: list[dict]
+    # {rel, action, target (the .git path), kind, included, head_branch, origin, dirty};
+    # "install"/"fetch" add arc_prefix and files (manifest entries under it); "fetch" adds refs.
+    git_actions: list[dict]
+    # {rel, action, target, arc, size, sha256, mtime_ns}; "merge-index" adds lines, "incoming" original.
+    memory_actions: list[dict]
+    warnings: list[str]
+    hooks: list[str] = field(default_factory=list)  # <repo rel>/.git/hooks/* a restored .git brings
+    zip_path: Path | None = None
+    import_id: str = ""
+    session_mode: str = "auto"  # as asked
+    session_action: str = "install"  # as resolved: SESSION_ACTIONS
+    memory_root: Path | None = None
+    compared: Path | None = None  # the existing transcript compared (the largest copy)
+    incoming_only: int = 0  # uuids only the zip has (after the export tail is left out)
+    existing_only: int = 0  # uuids only the existing copy has
+    venvs: list[str] = field(default_factory=list)  # project-relative folders left out as virtualenvs
+    mcp_servers_used: list[str] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- manifest
+
+
+@dataclass
+class _Source:
+    sid: str
+    transcript_arc: str
+    launch: str
+    folder_name: str
+    memory_folder_name: str
+    old_claude: str
+    old_home: str
+    username: str
+    relocations: list[dict]
+    repos: list[dict]
+    files: list[dict]
+
+
+def _text(obj, key: str, where: str) -> str:
+    v = obj.get(key) if isinstance(obj, dict) else None
+    if not isinstance(v, str) or not v:
+        raise UnsafeZipError(f"manifest {where}.{key} is missing or not a string")
+    return v
+
+
+def _safe_rel(rel: str, what: str) -> None:
+    try:
+        check_entry_name(rel)
+    except UnsafeZipError as e:
+        raise UnsafeZipError(f"manifest {what} {rel!r} is not a safe relative path: {e}") from None
+
+
+def _read_source(manifest: dict) -> _Source:
+    """The manifest fields the plan turns into paths, checked (validate_zip checks only files[])."""
+    source, exporter = manifest.get("source"), manifest.get("exporter")
+    sid = _text(source, "sid", "source")
+    try:
+        if "/" in sid:
+            raise UnsafeZipError("it contains '/'")
+        check_entry_name(sid)
+        check_entry_name(f"{sid}.jsonl")
+    except UnsafeZipError as e:
+        raise UnsafeZipError(f"manifest session id {sid!r} is not a safe file name: {e}") from None
+    names: dict[str, str] = {}
+    for key in ("folder_name", "memory_folder_name"):
+        v = _text(source, key, "source")
+        if not _FOLDER_NAME_RE.fullmatch(v):
+            raise UnsafeZipError(f"manifest source.{key} {v!r} is not a Claude Code folder name")
+        names[key] = v
+    username = exporter.get("username") if isinstance(exporter, dict) else None
+
+    files = manifest["files"]  # shape-checked by validate_zip
+    for f in files:
+        top = f["path"].split("/", 1)[0]
+        if top != f["kind"]:
+            raise UnsafeZipError(f"manifest entry {f['path']!r} has kind {f['kind']!r} but lies under {top!r}/")
+    transcript_arc = f"claude/transcript/{sid}.jsonl"
+    if transcript_arc.casefold() not in {f["path"].casefold() for f in files}:
+        raise UnsafeZipError(f"the zip has no transcript for session {sid} ({transcript_arc})")
+
+    relocations = manifest.get("relocations") or []
+    if not isinstance(relocations, list):
+        raise UnsafeZipError("manifest relocations is not a list")
+    for r in relocations:
+        if not isinstance(r, dict):
+            raise UnsafeZipError("manifest relocation entry is not an object")
+        _text(r, "old_abs", "relocations[]")
+        _safe_rel(_text(r, "new_rel", "relocations[]").replace("\\", "/"), "relocation new_rel")
+
+    git = manifest.get("git") or {}
+    repos = git.get("repos") if isinstance(git, dict) else None
+    if repos is None:
+        repos = []
+    if not isinstance(repos, list):
+        raise UnsafeZipError("manifest git.repos is not a list")
+    seen: set[str] = set()
+    for r in repos:
+        if not isinstance(r, dict) or not isinstance(r.get("rel"), str):
+            raise UnsafeZipError("manifest git repo entry has no string rel")
+        rel = r["rel"]
+        if rel != ".":
+            _safe_rel(rel, "git repo rel")
+            if any(c.casefold() == ".git" for c in rel.split("/")):
+                raise UnsafeZipError(f"manifest git repo rel {rel!r} is inside a .git folder")
+        if r.get("kind") not in ("dir", "link"):
+            raise UnsafeZipError(f"manifest git repo {rel!r} has an unknown kind {r.get('kind')!r}")
+        roots = r.get("root_commits")
+        if roots is not None and not (isinstance(roots, list) and all(isinstance(c, str) for c in roots)):
+            raise UnsafeZipError(f"manifest git repo {rel!r} has invalid root_commits")
+        if r.get("origin") is not None and not isinstance(r.get("origin"), str):
+            raise UnsafeZipError(f"manifest git repo {rel!r} has an invalid origin")
+        if rel.casefold() in seen:
+            raise UnsafeZipError(f"manifest lists git repo {rel!r} twice")
+        seen.add(rel.casefold())
+
+    return _Source(
+        sid=sid,
+        transcript_arc=transcript_arc,
+        launch=_text(source, "launch_folder", "source"),
+        folder_name=names["folder_name"],
+        memory_folder_name=names["memory_folder_name"],
+        old_claude=_text(exporter, "claude_dir", "exporter"),
+        old_home=_text(exporter, "home", "exporter"),
+        username=username if isinstance(username, str) else "",
+        relocations=relocations,
+        repos=repos,
+        files=files,
+    )
+
+
+# --------------------------------------------------------------------------- small helpers
+
+
+def _key(p: Path) -> str:
+    return os.path.normcase(str(p))
+
+
+def _size(path: Path) -> int:
+    try:
+        return os.stat(lp(path)).st_size
+    except OSError:
+        return -1
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(lp(path), "rb") as f:
+        while chunk := f.read(_CHUNK):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    """The file's bytes; None when it is not a regular file or cannot be read."""
+    try:
+        if not stat.S_ISREG(os.stat(lp(path)).st_mode):
+            return None
+        with open(lp(path), "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _in_git(rel: str) -> bool:
+    return any(c.casefold() == ".git" for c in rel.split("/"))
+
+
+def _zip_uuids(zip_path: Path, arc: str) -> set[str]:
+    """transcript.message_uuids, streamed from the zip entry instead of a file."""
+    out: set[str] = set()
+    with open_member(zip_path, arc) as f:
+        for raw in f:
+            try:
+                obj = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(obj, dict):
+                u = obj.get("uuid")
+                if isinstance(u, str) and u:
+                    out.add(u)
+    return out
+
+
+def _read_member(zip_path: Path, arc: str) -> bytes:
+    with open_member(zip_path, arc) as f:
+        return f.read()
+
+
+def _mapped(data: bytes, pm: PathMap) -> bytes:
+    """What jsonl.rewrite_text_file writes for these bytes: mapped UTF-8 text, else the bytes."""
+    try:
+        text = data.decode("utf-8")  # strict; a BOM survives as U+FEFF
+    except UnicodeDecodeError:
+        return data
+    return pm.map_text(text).encode("utf-8")
+
+
+# --------------------------------------------------------------------------- session id
+
+
+def _newest_note(claude_dir: Path, sid: str) -> dict | None:
+    """This machine's newest export note for sid (largest exported_at, then file name)."""
+    folder = Path(claude_dir) / "session-transfer" / "exports"
+    try:
+        with os.scandir(lp(folder)) as it:
+            entries = [(e.name, e.path) for e in it
+                       if e.name.lower().endswith(".json") and e.is_file(follow_symlinks=False)]
+    except OSError:
+        return None
+    best: tuple[tuple[str, str], dict] | None = None
+    for name, path in entries:
+        try:
+            if os.stat(path).st_size > _MAX_NOTE_BYTES:
+                continue
+            with open(path, "rb") as f:
+                data = json.loads(f.read())
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict) or data.get("sid") != sid:
+            continue
+        at = data.get("exported_at")
+        key = (at if isinstance(at, str) else "", name)
+        if best is None or key > best[0]:
+            best = (key, data)
+    return best[1] if best else None
+
+
+def _export_tail(claude_dir: Path, sid: str, transcript: Path) -> set[str]:
+    note = _newest_note(claude_dir, sid)
+    if note is None:
+        return set()
+    prompt_uuid, prompt_id = note.get("export_prompt_uuid"), note.get("export_prompt_id")
+    if not isinstance(prompt_uuid, str) or not prompt_uuid:
+        return set()
+    return tr.export_tail_uuids(transcript, prompt_uuid,
+                                prompt_id if isinstance(prompt_id, str) and prompt_id else None)
+
+
+def _session_action(status: str, mode: str) -> str:
+    if mode == "auto":
+        return _AUTO_ACTION[status]
+    if mode == "replace" and status == "new":
+        return "install"  # nothing to replace
+    return mode
+
+
+# --------------------------------------------------------------------------- git and memory root
+
+
+def _git_actions(src: _Source, dest: Path, label: str, warnings: list[str]) -> tuple[list[dict], list[str]]:
+    actions: list[dict] = []
+    hooks: list[str] = []
+    for r in src.repos:
+        rel = r["rel"]
+        base = dest if rel == "." else dest / Path(rel)
+        prefix = f"{_PROJECT}.git/" if rel == "." else f"{_PROJECT}{rel}/.git/"
+        included = r.get("included") is True
+        if not included:
+            action = "not-included"
+        elif r["kind"] == "link":
+            action = "skip-link"  # a worktree/submodule link names a gitdir on the exporter's machine
+        elif os.path.lexists(lp(base / ".git")):
+            # Reads the destination repo only (root commits, origin); never the zip's .git.
+            action = "fetch" if gitops.same_repo(r, base) else "skip-different"
+        else:
+            action = "install"
+        d = {"rel": rel, "action": action, "target": base / ".git", "kind": r["kind"], "included": included,
+             "head_branch": r.get("head_branch"), "origin": r.get("origin"), "dirty": r.get("dirty") is True}
+        if action in ("install", "fetch"):
+            folded = prefix.casefold()
+            members = [f["path"] for f in src.files if f["path"].casefold().startswith(folded)]
+            d["arc_prefix"] = prefix
+            d["files"] = len(members)
+            if action == "fetch":
+                d["refs"] = f"refs/remotes/import-{gitops.ref_label(label)}/*"
+            else:
+                hooks_prefix = (prefix + "hooks/").casefold()
+                hooks += [p[len(_PROJECT):] for p in members
+                          if p.casefold().startswith(hooks_prefix) and not p.casefold().endswith(".sample")]
+        if action == "skip-different":
+            warnings.append(f"git-different-repo:{rel}")
+        actions.append(d)
+    return actions, sorted(hooks)
+
+
+def _memory_root(dest: Path) -> Path:
+    """gitops.memory_root as it will be once dest exists (no root .git installed there)."""
+    if os.path.isdir(lp(dest)):
+        return gitops.memory_root(dest)
+    anc = dest.parent
+    while not os.path.isdir(lp(anc)):
+        if anc.parent == anc:
+            return dest
+        anc = anc.parent
+    # dest will be created below anc: inside anc's repo, if anc is in one.
+    if gitops.repo_root(anc) is None:
+        return dest
+    return gitops.memory_root(anc)
+
+
+# --------------------------------------------------------------------------- path map
+
+
+def _pairs(src: _Source, env: Env, dest: Path, target_project_dir: Path, memory_dir: Path,
+           new_sid: str | None) -> list[tuple[str, str]]:
+    """Spec 6.4 "Path map", in its order: old (exporter's machine) -> new (this machine)."""
+    old_projects = Path(src.old_claude) / "projects"
+    pairs = [(r["old_abs"], str(dest / Path(r["new_rel"]))) for r in src.relocations]
+    if new_sid:
+        pairs.append((str(old_projects / src.folder_name / src.sid), str(target_project_dir / new_sid)))
+    pairs.append((str(old_projects / src.folder_name), str(target_project_dir)))
+    pairs.append((str(old_projects / src.memory_folder_name), str(memory_dir.parent)))
+    pairs.append((src.old_claude, str(env.claude_dir)))
+    pairs.append((src.launch, str(dest)))
+    pairs.append((src.old_home, str(env.home)))
+    return pairs
+
+
+# --------------------------------------------------------------------------- files
+
+
+def _project_incoming_name(name: str, n: int) -> str:
+    return f"{name}.incoming" if n == 1 else f"{name}.incoming-{n}"
+
+
+def _memory_incoming_name(name: str, n: int) -> str:
+    suffix = ".incoming" if n == 1 else f".incoming-{n}"
+    stem, ext = os.path.splitext(name)
+    if ext.lower() == ".md":
+        return f"{stem}{suffix}{ext}"
+    return f"{name}{suffix}"
+
+
+def _incoming_slot(target: Path, claimed: set[str], name_of: Callable[[str, int], str],
+                   holds_incoming: Callable[[Path], bool]) -> tuple[str, Path]:
+    """Where a differing incoming copy goes: the first free .incoming name beside target.
+
+    A name another action of this plan writes is never used. An existing copy that already holds
+    the incoming content (an earlier import of this zip) means there is nothing to do: ("skip", it).
+    """
+    n = 1
+    while True:
+        cand = target.with_name(name_of(target.name, n))
+        k = _key(cand)
+        if k not in claimed:
+            if not os.path.lexists(lp(cand)):
+                claimed.add(k)
+                return "incoming", cand
+            if holds_incoming(cand):
+                return "skip", cand
+        n += 1
+
+
+def _file_state(path: Path, size: int, sha256: str) -> str:
+    """"missing", "same", "different" or "unreadable" compared with a manifest entry."""
+    p = lp(path)
+    if not os.path.lexists(p):
+        return "missing"
+    try:
+        st = os.stat(p)
+    except OSError:
+        return "unreadable"
+    if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+        return "different"
+    try:
+        return "same" if _sha256(path) == sha256 else "different"
+    except OSError:
+        return "unreadable"
+
+
+class _Parents:
+    """Can a file be created in this folder? Yes if it is a folder, or missing below one."""
+
+    def __init__(self) -> None:
+        self._cache: dict[str, bool] = {}
+
+    def ok(self, folder: Path) -> bool:
+        k = _key(folder)
+        hit = self._cache.get(k)
+        if hit is not None:
+            return hit
+        p = lp(folder)
+        if os.path.isdir(p):
+            result = True
+        elif os.path.lexists(p) or folder.parent == folder:
+            result = False  # a file (or something else) is in the way, or no such drive
+        else:
+            result = self.ok(folder.parent)
+        self._cache[k] = result
+        return result
+
+
+def _entry(rel: str, action: str, target: Path, f: dict) -> dict:
+    return {"rel": rel, "action": action, "target": target, "arc": f["path"], "size": f["size"],
+            "sha256": f["sha256"], "mtime_ns": f["mtime_ns"]}
+
+
+def _project_actions(files: list[dict], dest: Path, warnings: list[str]) -> list[dict]:
+    """Spec 6.4 "Project files": every project/ entry outside any .git."""
+    entries = []
+    for f in files:
+        if f["kind"] != "project":
+            continue
+        rel = f["path"][len(_PROJECT):]
+        if _in_git(rel):
+            continue  # .git folders are git's business; a .git link file is never written
+        entries.append((rel, f, dest / Path(rel)))
+    claimed = {_key(target) for _rel, _f, target in entries}
+    parents = _Parents()
+    out: list[dict] = []
+    for rel, f, target in entries:
+        if not parents.ok(target.parent):
+            warnings.append(f"blocked-by-file:{rel}")
+            out.append(_entry(rel, "blocked", target, f))
+            continue
+        state = _file_state(target, f["size"], f["sha256"])
+        if state == "missing":
+            out.append(_entry(rel, "write", target, f))
+        elif state == "same":
+            out.append(_entry(rel, "skip", target, f))
+        else:
+            if state == "unreadable":
+                warnings.append(f"unreadable-target:{rel}")
+            action, slot = _incoming_slot(
+                target, claimed, _project_incoming_name,
+                lambda p, f=f: _file_state(p, f["size"], f["sha256"]) == "same")
+            d = _entry(rel, action, slot, f)
+            if action == "incoming":
+                d["original"] = target
+            out.append(d)
+    return out
+
+
+def memory_index_missing_lines(existing: str, incoming: str) -> list[str]:
+    """Lines of the incoming MEMORY.md that the existing one lacks, in order, each once.
+
+    Lines compare without trailing whitespace and line endings; blank lines and a leading BOM are
+    ignored. run_import appends exactly these lines when it merges the index.
+    """
+    have = {line.rstrip() for line in existing.lstrip("﻿").splitlines()}
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in incoming.lstrip("﻿").splitlines():
+        s = line.rstrip()
+        if not s.strip() or s in have or s in seen:
+            continue
+        seen.add(s)
+        out.append(line)
+    return out
+
+
+def _memory_actions(zip_path: Path, files: list[dict], memory_dir: Path, pm: PathMap,
+                    warnings: list[str]) -> list[dict]:
+    """Spec 6.4 "Memory". Incoming text is compared after path mapping, as it will be written."""
+    entries = []
+    folded = _MEMORY.casefold()
+    for f in files:
+        if f["kind"] == "claude" and f["path"].casefold().startswith(folded):
+            rel = f["path"][len(_MEMORY):]
+            entries.append((rel, f, memory_dir / Path(rel)))
+    claimed = {_key(target) for _rel, _f, target in entries}
+    out: list[dict] = []
+    for rel, f, target in entries:
+        if not os.path.lexists(lp(target)):
+            out.append(_entry(rel, "write", target, f))
+            continue
+        incoming = _mapped(_read_member(zip_path, f["path"]), pm)
+        existing = _read_bytes(target)
+        if existing == incoming:
+            out.append(_entry(rel, "skip", target, f))
+            continue
+        if existing is None and os.path.isfile(lp(target)):
+            warnings.append(f"unreadable-memory:{rel}")
+        if rel.casefold() == _INDEX and existing is not None:
+            try:
+                missing = memory_index_missing_lines(existing.decode("utf-8"), incoming.decode("utf-8"))
+            except UnicodeDecodeError:
+                missing = None
+            if missing is not None:
+                d = _entry(rel, "merge-index" if missing else "skip", target, f)
+                if missing:
+                    d["lines"] = len(missing)
+                out.append(d)
+                continue
+        action, slot = _incoming_slot(target, claimed, _memory_incoming_name,
+                                      lambda p, data=incoming: _read_bytes(p) == data)
+        d = _entry(rel, action, slot, f)
+        if action == "incoming":
+            d["original"] = target
+        out.append(d)
+    return out
+
+
+# --------------------------------------------------------------------------- build
+
+
+def _venvs(manifest: dict) -> list[str]:
+    out = []
+    excluded = manifest.get("excluded")
+    for e in excluded if isinstance(excluded, list) else []:
+        if (isinstance(e, dict) and e.get("reason") == "venv" and isinstance(e.get("path"), str)
+                and e["path"].startswith(_PROJECT)):
+            out.append(e["path"][len(_PROJECT):])
+    return out
+
+
+def _mcp(manifest: dict) -> list[str]:
+    servers = manifest.get("mcp_servers_used")
+    return [s for s in servers if isinstance(s, str) and s] if isinstance(servers, list) else []
+
+
+def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "auto",
+               label: str | None = None) -> ImportPlan:
+    """Validate the zip and decide every action of the import. Writes nothing (spec 6.4)."""
+    if session_mode not in SESSION_MODES:
+        raise ValueError(f"unknown session mode {session_mode!r} (expected one of {', '.join(SESSION_MODES)})")
+    zip_path = Path(zip_path)
+    manifest = validate_zip(zip_path)
+    src = _read_source(manifest)
+    dest = canonical_path(Path(dest))
+    if os.path.lexists(lp(dest)) and not os.path.isdir(lp(dest)):
+        raise ValueError(f"the destination is not a folder: {dest}")
+    label = label or src.username or "import"
+    sid = src.sid
+    warnings: list[str] = []
+    if isinstance(manifest.get("warnings"), list) and "launch-folder-guessed" in manifest["warnings"]:
+        warnings.append("launch-folder-guessed")
+
+    # Session id status (spec 6.4 table), from uuids streamed out of the zip.
+    incoming = _zip_uuids(zip_path, src.transcript_arc)
+    target_project_dir = env.claude_dir / "projects" / encode_folder_name(str(dest))
+    existing = tr.find_sessions(env.claude_dir, sid)
+    existing_set: set[str] | None = None
+    tail: set[str] = set()
+    compared: Path | None = None
+    if existing:
+        if len(existing) > 1:
+            warnings.append(f"session-in-several-folders:{len(existing)}")
+        compared = max(existing, key=lambda loc: _size(loc.transcript)).transcript
+        existing_set = tr.message_uuids(compared)
+        tail = _export_tail(env.claude_dir, sid, compared)
+        for loc in existing:
+            if _key(loc.project_dir) != _key(target_project_dir):
+                warnings.append(f"existing-other-folder:{loc.project_dir}")
+    status = session_status(existing_set, incoming, tail)
+    incoming_only = existing_only = 0
+    if existing_set is not None:
+        mine = existing_set if existing_set == incoming else existing_set - tail
+        incoming_only, existing_only = len(incoming - mine), len(mine - incoming)
+    live = is_live(env.claude_dir, sid)
+    session_action = _session_action(status, session_mode)
+    new_sid = str(uuid.uuid4()) if session_action == "copy" else None
+    if session_action == "replace" and live:
+        warnings.append("replace-refused-live")  # run_import raises; the skill explains
+
+    # Git first: whether a root .git is installed at dest decides the memory root.
+    git_actions, hooks = _git_actions(src, dest, label, warnings)
+    if any(g["rel"] == "." and g["action"] == "install" for g in git_actions):
+        memory_root = dest
+    else:
+        memory_root = _memory_root(dest)
+    memory_dir = env.claude_dir / "projects" / encode_folder_name(str(memory_root)) / "memory"
+
+    pairs = _pairs(src, env, dest, target_project_dir, memory_dir, new_sid)
+    project_actions = _project_actions(src.files, dest, warnings)
+    memory_actions = _memory_actions(zip_path, src.files, memory_dir, PathMap(pairs), warnings)
+
+    venvs, mcp = _venvs(manifest), _mcp(manifest)
+    if venvs:
+        warnings.append("venvs:" + ",".join(venvs))
+    if mcp:
+        warnings.append("mcp-servers:" + ",".join(mcp))
+
+    import_id = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+    return ImportPlan(
+        manifest=manifest, dest=dest, staging=env.staging_root / import_id, label=label,
+        status=status, existing=existing, live=live, sid=sid, new_sid=new_sid,
+        target_project_dir=target_project_dir, memory_dir=memory_dir, pathmap_pairs=pairs,
+        project_actions=project_actions, git_actions=git_actions, memory_actions=memory_actions,
+        warnings=warnings, hooks=hooks, zip_path=zip_path, import_id=import_id,
+        session_mode=session_mode, session_action=session_action, memory_root=memory_root,
+        compared=compared, incoming_only=incoming_only, existing_only=existing_only,
+        venvs=venvs, mcp_servers_used=mcp,
+    )
+
+
+# --------------------------------------------------------------------------- output
+
+
+def _plain(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def _count(actions: list[dict], action: str) -> int:
+    return sum(1 for x in actions if x["action"] == action)
+
+
+def _listed(actions: list[dict], action: str) -> list[dict]:
+    keep = ("rel", "target", "original", "size")
+    return [{k: _plain(x[k]) for k in keep if k in x} for x in actions if x["action"] == action]
+
+
+def plan_to_dict(plan: ImportPlan) -> dict:
+    """JSON-ready summary for the CLI and the import skill (spec 6.5 import step 4).
+
+    Writes and skips are counted; conflicts, blocked files, memory merges, git actions and hooks
+    are listed in full.
+    """
+    m = plan.manifest
+    source = m.get("source") if isinstance(m.get("source"), dict) else {}
+    exporter = m.get("exporter") if isinstance(m.get("exporter"), dict) else {}
+    pa, ma = plan.project_actions, plan.memory_actions
+    return {
+        "import_id": plan.import_id,
+        "zip": str(plan.zip_path) if plan.zip_path is not None else None,
+        "dest": str(plan.dest),
+        "staging": str(plan.staging),
+        "label": plan.label,
+        "source": {
+            "sid": source.get("sid"),
+            "title": source.get("title"),
+            "launch_folder": source.get("launch_folder"),
+            "claude_version": source.get("claude_version"),
+            "exporter": exporter.get("username"),
+            "computer": exporter.get("computer"),
+            "created_at": m.get("created_at"),
+        },
+        "session": {
+            "sid": plan.sid,
+            "status": plan.status,
+            "mode": plan.session_mode,
+            "action": plan.session_action,
+            "new_sid": plan.new_sid,
+            "live": plan.live,
+            "target_project_dir": str(plan.target_project_dir),
+            "transcript": str(plan.target_project_dir / f"{plan.new_sid or plan.sid}.jsonl"),
+            "existing": [{"transcript": str(x.transcript), "project_dir": str(x.project_dir),
+                          "session_dir": str(x.session_dir)} for x in plan.existing],
+            "compared": str(plan.compared) if plan.compared is not None else None,
+            "incoming_only": plan.incoming_only,
+            "existing_only": plan.existing_only,
+        },
+        "project": {
+            "write": _count(pa, "write"),
+            "skip": _count(pa, "skip"),
+            "write_bytes": sum(x["size"] for x in pa if x["action"] == "write"),
+            "incoming": _listed(pa, "incoming"),
+            "blocked": [x["rel"] for x in pa if x["action"] == "blocked"],
+        },
+        "git": [_plain(g) for g in plan.git_actions],
+        "hooks": list(plan.hooks),
+        "memory": {
+            "root": str(plan.memory_root) if plan.memory_root is not None else None,
+            "dir": str(plan.memory_dir),
+            "write": _count(ma, "write"),
+            "skip": _count(ma, "skip"),
+            "merge_index": [x["rel"] for x in ma if x["action"] == "merge-index"],
+            "incoming": _listed(ma, "incoming"),
+        },
+        "venvs": list(plan.venvs),
+        "mcp_servers_used": list(plan.mcp_servers_used),
+        "pathmap_pairs": [[old, new] for old, new in plan.pathmap_pairs],
+        "warnings": list(plan.warnings),
+    }
