@@ -18,6 +18,9 @@ from pathlib import Path
 from .archive import UnsafeZipError, check_entry_name
 from .env import lp
 
+# Paths are compared by path_key() and checked in both their written and resolved forms
+# (forms()); see PrivateGuard.
+
 SESSION_FILES = "session-files"
 
 _REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
@@ -50,6 +53,58 @@ def is_under(child: str, parent: str) -> bool:
     """Both normcased absolute paths; compares on component boundaries."""
     parent = parent.rstrip("\\/")
     return child == parent or child.startswith(parent + "\\")
+
+
+def _plain(s: str) -> str:
+    if s.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + s[8:]
+    if s.startswith("\\\\?\\"):
+        return s[4:]
+    return s
+
+
+def resolve(p: Path | str) -> str:
+    """Absolute path with junctions and symlinks resolved, without the \\\\?\\ prefix."""
+    return os.path.normpath(_plain(os.path.realpath(_plain(os.path.abspath(str(p))))))
+
+
+def path_key(p: Path | str) -> str:
+    """Comparison key: absolute, normalised, case-folded, no trailing separator."""
+    return os.path.normcase(os.path.normpath(_plain(os.path.abspath(str(p))))).rstrip("\\/")
+
+
+def forms(p: Path | str) -> set[str]:
+    """Keys of the path as written and as resolved (through junctions and symlinks)."""
+    return {path_key(p), path_key(resolve(p))}
+
+
+class PrivateGuard:
+    """The user's private profile, which never goes into a zip (spec 3.11, rulings R14/R15).
+
+    Private: a drive root; home, the Claude dir, or any ancestor of either; and the two
+    .claude.json files (home's and the Claude dir's). Every path is held as written and as
+    resolved, so a junction or symlink cannot smuggle one in.
+    """
+
+    def __init__(self, home: Path, claude_dir: Path):
+        self.homes = forms(home)
+        self.claudes = forms(claude_dir)
+        self.files: set[str] = set()
+        for base in (home, resolve(home), claude_dir, resolve(claude_dir)):
+            self.files |= forms(os.path.join(str(base), ".claude.json"))
+
+    def private(self, keys: set[str]) -> bool:
+        for k in keys:
+            if k == "" or re.fullmatch(r"[a-z]:", k):
+                return True
+            if k in self.files:
+                return True
+            if any(is_under(h, k) for h in self.homes | self.claudes):
+                return True
+        return False
+
+    def in_claude_dir(self, keys: set[str]) -> bool:
+        return any(is_under(k, c) for k in keys for c in self.claudes)
 
 
 def _is_link(e: os.DirEntry) -> bool:
@@ -101,8 +156,16 @@ def readable(path: str) -> bool:
 
 
 class Collector:
-    def __init__(self, *, skip_paths: dict[str, str], no_git: bool, no_node_modules: bool, measure: bool):
-        self.skip_paths = skip_paths  # normcased absolute path -> exclusion reason
+    def __init__(self, *, guard: PrivateGuard, skip_paths: dict[str, str], no_git: bool,
+                 no_node_modules: bool, measure: bool):
+        self.guard = guard
+        # path_key -> exclusion reason. Walks run below resolved roots and never enter links, so
+        # a walked path is compared in its resolved form; the keys hold both forms.
+        self.skip_paths = dict(skip_paths)
+        for k in guard.claudes:
+            self.skip_paths[k] = "claude-dir"
+        for k in guard.files:
+            self.skip_paths[k] = "private-profile"
         self.no_git = no_git
         self.no_node_modules = no_node_modules
         self.measure = measure  # size excluded .git / node_modules trees too (dry run)
@@ -159,13 +222,51 @@ class Collector:
 
     # ------------------------------------------------------------------ walk
 
-    def walk(self, root: str, arc_root: str, kind: str, stats: TreeStats, *, rules: bool) -> None:
-        """Add every file below root. Never follows junctions or symlinks.
+    def _folder_rule(self, path: str, name: str, arc: str, stats: TreeStats,
+                     in_git: bool, in_nm: bool) -> tuple[bool, bool] | None:
+        """The .git / node_modules options for one folder: None if it is left out, else the
+        (in_git, in_nm) flags for what lies below it."""
+        name = name.casefold()
+        is_git, is_nm = name == ".git", name == "node_modules"
+        if (is_git and self.no_git) or (is_nm and self.no_node_modules):
+            self.exclude(arc, "no-git" if is_git else "no-node-modules")
+            if self.measure:
+                n = tree_size(path)
+                if is_git or in_git:
+                    stats.git_bytes += n
+                if is_nm or in_nm:
+                    stats.node_modules_bytes += n
+            return None
+        return in_git or is_git, in_nm or is_nm
+
+    def walk(self, root: str, arc_root: str, kind: str, stats: TreeStats, *, rules: bool,
+             root_rules: bool = False) -> bool:
+        """Add every file below root; return False if the root itself was left out.
+
+        The root is resolved first (it may be a junction or symlink the user picked) and refused
+        if the target is or holds the private profile. Below it, junctions and symlinks are never
+        followed.
 
         With rules (the project and outside folders): folders holding pyvenv.cfg are left out,
-        and .git / node_modules are measured and left out when their option says so.
+        and .git / node_modules are measured and left out when their option says so. root_rules
+        applies the same to the root (an outside folder is walked like the project's folders).
         """
-        stack: list[tuple[str, str, bool, bool]] = [(root, "", False, False)]
+        if self.guard.private(forms(root)):
+            self.exclude(arc_root, "private-profile")
+            return False
+        real = resolve(root)
+        in_git = in_nm = False
+        if root_rules:
+            if os.path.lexists(lp(os.path.join(real, "pyvenv.cfg"))):
+                stats.venvs.append(arc_root)
+                self.exclude(arc_root, "venv")
+                return False
+            flags = self._folder_rule(real, ntpath.basename(str(root).rstrip("\\/")), arc_root, stats,
+                                      False, False)
+            if flags is None:
+                return False
+            in_git, in_nm = flags
+        stack: list[tuple[str, str, bool, bool]] = [(real, "", in_git, in_nm)]
         while stack:
             dpath, drel, in_git, in_nm = stack.pop()
             darc = f"{arc_root}/{drel}" if drel else arc_root
@@ -204,24 +305,19 @@ class Collector:
                 if is_dir:
                     if not self.name_ok(arc):
                         continue
-                    name = e.name.casefold()
-                    is_git = rules and name == ".git"
-                    is_nm = rules and name == "node_modules"
-                    if (is_git and self.no_git) or (is_nm and self.no_node_modules):
-                        self.exclude(arc, "no-git" if is_git else "no-node-modules")
-                        if self.measure:
-                            n = tree_size(path)
-                            if is_git or in_git:
-                                stats.git_bytes += n
-                            if is_nm or in_nm:
-                                stats.node_modules_bytes += n
+                    if not rules:
+                        children.append((path, rel, in_git, in_nm))
                         continue
-                    if is_git:
+                    flags = self._folder_rule(path, e.name, arc, stats, in_git, in_nm)
+                    if flags is None:
+                        continue
+                    if e.name.casefold() == ".git":
                         stats.git_dirs.add(drel or ".")
-                    children.append((path, rel, in_git or is_git, in_nm or is_nm))
+                    children.append((path, rel, *flags))
                 elif is_file:
                     self.add_file(path, arc, kind, stats, rel, size=size, in_git=in_git, in_nm=in_nm)
             stack.extend(reversed(children))
+        return True
 
     # ------------------------------------------------------------------ Claude data
 
@@ -296,8 +392,13 @@ class Collector:
 
     # ------------------------------------------------------------------ outside files
 
-    def relocate(self, items: list[Path], launch: Path, claude_dir: Path, project_included: bool) -> None:
-        """Put each outside item under project/<session-files dir>/<name> (spec 6.3 step 5)."""
+    def relocate(self, items: list[Path], launch: Path, project_included: bool) -> None:
+        """Put each outside item under project/<session-files dir>/<name> (spec 6.3 step 5).
+
+        Every check runs on the item as written and as resolved (through junctions and symlinks):
+        the private profile is refused, as are items inside the Claude dir, inside the zipped
+        project, or inside another outside item. A picked junction to an ordinary folder is walked.
+        """
         if not items:
             return
         base = SESSION_FILES
@@ -306,29 +407,37 @@ class Collector:
             n += 1
             base = f"{SESSION_FILES}-{n}"
         paths = [os.path.abspath(str(p)) for p in items]
-        keys = [os.path.normcase(p) for p in paths]
-        launch_key = os.path.normcase(os.path.abspath(str(launch)))
-        claude_key = os.path.normcase(os.path.abspath(str(claude_dir)))
+        keys = [forms(p) for p in paths]
+        launch_keys = forms(launch)
+
+        def inside(a: set[str], b: set[str]) -> bool:
+            return any(is_under(x, y) for x in a for y in b)
+
         used: set[str] = set()
         done: set[str] = set()
-        for path, key in zip(paths, keys):
-            if key in done:
+        for i, (path, ks) in enumerate(zip(paths, keys)):
+            if path_key(path) in done:
                 continue
-            done.add(key)
+            done.add(path_key(path))
             name = ntpath.basename(path.rstrip("\\/"))
-            if project_included and is_under(key, launch_key):
-                self.exclude(path, "inside-project")
+            if self.guard.private(ks):
+                self.exclude(path, "private-profile")
                 continue
-            if is_under(key, claude_key):
+            if self.guard.in_claude_dir(ks):
                 self.exclude(path, "claude-dir")
                 continue
-            if any(other != key and is_under(key, other) for other in keys):
+            if project_included and inside(ks, launch_keys):
+                self.exclude(path, "inside-project")
+                continue
+            # Inside another item; of two that resolve to the same place, the first is kept.
+            if any(j != i and inside(ks, other) and (j < i or not inside(other, ks))
+                   for j, other in enumerate(keys)):
                 self.exclude(path, "inside-other-external")
                 continue
             if not name:
                 self.exclude(path, "not-a-file-or-folder")
                 continue
-            if not os.path.lexists(lp(path)):
+            if not os.path.exists(lp(path)):
                 self.unreadable.append(Item(path, f"project/{base}/{name}", "project", 0))
                 self.external.unreadable.append(path)
                 continue
@@ -338,8 +447,9 @@ class Collector:
             if not self.name_ok(arc_root):
                 continue
             if is_dir:
-                self.walk(path, arc_root, "project", self.external, rules=True)
-            elif not self.add_file(path, arc_root, "project", self.external, path):
+                if not self.walk(path, arc_root, "project", self.external, rules=True, root_rules=True):
+                    continue
+            elif not self.add_file(resolve(path), arc_root, "project", self.external, path):
                 continue
             self.relocations.append({"old_abs": path, "new_rel": f"{base}\\{name}"})
 

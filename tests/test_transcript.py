@@ -448,6 +448,35 @@ def test_candidates_quoted_path_with_spaces_and_trailing_punctuation(machine, tm
     assert paths == {"E:\\My Docs\\Plan 1.txt", "F:\\out\\x.txt", "G:\\y\\z.log"}
 
 
+def test_candidates_skip_home_ancestors_and_claude_json(machine, tmp_path):
+    """Ruling R15: with home given, never offer ~/.claude.json, home itself, or an ancestor of home."""
+    env = machine("alice")
+    root = tmp_path / "proj"
+    home = env.home
+    docs = home / "Documents"
+    docs.mkdir()
+    (docs / "keep.txt").write_bytes(b"k")
+    (home / ".claude.json").write_bytes(b"{}")
+    records = [
+        user("p1", "A"),
+        assistant("a1", [
+            tool_use("Edit", tool_id="t1", file_path=str(home / ".claude.json")),
+            tool_use("Read", tool_id="t2", file_path=str(home / ".CLAUDE.JSON")),
+            tool_use("Glob", tool_id="t3", path=str(home), pattern="*"),
+            tool_use("Glob", tool_id="t4", path=str(home.parent).upper(), pattern="*"),
+            tool_use("Read", tool_id="t6", file_path=str(docs / "keep.txt")),
+        ]),
+    ]
+    p = make_session(env, root, "s1", records)
+
+    paths = {c.path.lower() for c in external_candidates(p, root, env.claude_dir, home=home)}
+    assert paths == {str(docs / "keep.txt").lower()}
+
+    # Without home the earlier behaviour is unchanged.
+    old = {c.path.lower() for c in external_candidates(p, root, env.claude_dir)}
+    assert str(home / ".claude.json").lower() in old and str(home).lower() in old
+
+
 def test_candidates_dir_size_cap(machine, tmp_path, monkeypatch):
     env = machine("alice")
     root = tmp_path / "proj"

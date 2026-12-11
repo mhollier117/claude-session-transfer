@@ -429,19 +429,30 @@ def _measure(path: str) -> tuple[str, int, bool]:
     return "dir", total, False
 
 
-def external_candidates(path: Path, project_root: Path, claude_dir: Path) -> list[Candidate]:
-    """Absolute paths outside the project root that the session used (spec 6.3 step 4)."""
+def external_candidates(path: Path, project_root: Path, claude_dir: Path, *,
+                        home: Path | None = None) -> list[Candidate]:
+    """Absolute paths outside the project root that the session used (spec 6.3 step 4).
+
+    With home given (ruling R15), the user's private profile is never offered: ~/.claude.json,
+    home itself, and any ancestor of home (a drive root included).
+    """
     root_key = _key(ntpath.normpath(str(project_root)))
     excluded = [_key(ntpath.normpath(str(claude_dir)))] + [_key(d) for d in _SYSTEM_DIRS]
+    home_key = _key(ntpath.normpath(str(home))).rstrip("\\") if home is not None else None
 
     found: dict[str, Candidate] = {}
+
+    def private(k: str) -> bool:
+        if home_key is None:
+            return False
+        return k == home_key + "\\.claude.json" or _is_under(home_key, k)
 
     def add(raw_path: str, source: str, written: bool) -> None:
         norm = _normalise(raw_path)
         if norm is None:
             return
         k = _key(norm)
-        if _is_under(k, root_key) or any(_is_under(k, e) for e in excluded):
+        if _is_under(k, root_key) or any(_is_under(k, e) for e in excluded) or private(k):
             return
         c = found.get(k)
         if c is None:

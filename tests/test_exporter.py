@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import subprocess
 import zipfile
 from ctypes import wintypes
@@ -909,18 +910,193 @@ def test_sibling_of_home_not_forced(machine, tmp_path):
         assert "project/c.txt" in names(Path(r["zip"]))
 
 
-def test_claude_dir_inside_outside_folder_pruned(machine, tmp_path):
-    """An outside folder that contains the Claude dir never pulls the Claude dir into the zip."""
+def test_outside_folder_containing_claude_dir_excluded(machine, tmp_path):
+    """An outside folder that contains the Claude dir is private: nothing of it is zipped."""
     base = machine("a")
     cfg = tmp_path / "cfg"
     env = replace(base, claude_dir=cfg / "claude-config")
     for sub in ("projects", "file-history", "todos", "tasks", "plans", "paste-cache"):
         (env.claude_dir / sub).mkdir(parents=True, exist_ok=True)
+    seed_private(env)
     write(cfg / "notes.txt", "n")
     launch = project(tmp_path)
     make_session(env, launch, SID)
     r = run_export(env, opts(out=out_zip(tmp_path), include_external=[cfg]))
+    assert {"path": str(cfg), "reason": "private-profile"} in r["excluded"]
+    assert r["relocations"] == []
+    assert not any(n.startswith("project/session-files") for n in names(Path(r["zip"])))
+    assert_no_private(Path(r["zip"]))
+
+
+# --------------------------------------------------------------------------- private profile (review fix 1)
+
+FORBIDDEN = (".credentials.json", "sessions/", "session-env/", ".claude.json")
+
+
+def seed_private(env) -> None:
+    write(env.claude_dir / ".credentials.json", "secret")
+    write(env.claude_dir / "sessions" / "123.json", "{}")
+    write(env.claude_dir / "session-env" / "x.txt", "env")
+    write(env.home / ".claude.json", '{"oauthAccount": "secret"}')
+
+
+def assert_no_private(zip_path: Path) -> None:
+    for n in names(zip_path):
+        assert not any(f in n for f in FORBIDDEN), n
+
+
+def junction(link: Path, target: Path) -> Path:
+    res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    if res.returncode != 0:
+        pytest.skip(f"cannot create junction: {res.stderr.strip()}")
+    return link
+
+
+def test_p1_claude_dir_junction_into_launch(machine, tmp_path):
+    """~/.claude is a junction to <launch>\\claude: the launch folder holds the Claude dir."""
+    env = machine("a")
+    launch = project(tmp_path)
+    shutil.rmtree(env.claude_dir)
+    real = launch / "claude"
+    for sub in ("projects", "file-history", "todos", "tasks", "plans", "paste-cache"):
+        (real / sub).mkdir(parents=True)
+    junction(env.claude_dir, real)
+    seed_private(env)
+    make_session(env, launch, SID)
+
+    d = export_dry_run(env, opts())
+    assert d["project"]["included"] is False and d["project"]["reason"] == "home-or-drive-root"
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    assert not any(n.startswith("project/") for n in names(Path(r["zip"])))
+    assert_no_private(Path(r["zip"]))
+
+
+def test_claude_json_symlinked_into_project_pruned(machine, tmp_path):
+    """~/.claude.json kept in a dotfiles project via a symlink: the project is zipped without it."""
+    env = machine("a")
+    launch = project(tmp_path)
+    target = write(launch / "dot-claude.json", '{"oauthAccount": "secret"}')
+    try:
+        os.symlink(target, env.home / ".claude.json")
+    except OSError as e:
+        pytest.skip(f"cannot create a file symlink here: {e}")
+    make_session(env, launch, SID)
+    r = run_export(env, opts(out=out_zip(tmp_path)))
     got = names(Path(r["zip"]))
-    assert "project/session-files/cfg/notes.txt" in got
-    assert not any(n.startswith("project/session-files/cfg/claude-config") for n in got)
-    assert {"path": "project/session-files/cfg/claude-config", "reason": "claude-dir"} in r["excluded"]
+    assert "project/a.py" in got and "project/dot-claude.json" not in got
+    assert {"path": "project/dot-claude.json", "reason": "private-profile"} in r["excluded"]
+
+
+def test_p2_claude_json_as_outside_item(machine, tmp_path):
+    env = machine("a")
+    seed_private(env)
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    item = env.home / ".claude.json"
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[item]))
+    assert {"path": str(item), "reason": "private-profile"} in r["excluded"]
+    assert r["relocations"] == []
+    assert_no_private(Path(r["zip"]))
+
+
+def test_p3_home_and_its_ancestor_as_outside_items(machine, tmp_path):
+    env = machine("a")
+    seed_private(env)
+    write(env.home / "AppData" / "Roaming" / "cookies.db", "cookies")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    items = [env.home, env.home.parent]
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=items))
+    for item in items:
+        assert {"path": str(item), "reason": "private-profile"} in r["excluded"]
+    assert r["relocations"] == []
+    got = names(Path(r["zip"]))
+    assert not any("cookies.db" in n for n in got)
+    assert_no_private(Path(r["zip"]))
+
+
+def test_p4_outside_junction_to_claude_dir(machine, tmp_path):
+    env = machine("a")
+    seed_private(env)
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    to_claude = junction(tmp_path / "claude-link", env.claude_dir)
+    to_sessions = junction(tmp_path / "sessions-link", env.claude_dir / "sessions")
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[to_claude, to_sessions]))
+    assert {"path": str(to_claude), "reason": "private-profile"} in r["excluded"]
+    assert {"path": str(to_sessions), "reason": "claude-dir"} in r["excluded"]
+    assert r["relocations"] == []
+    assert_no_private(Path(r["zip"]))
+
+
+def test_p5_launch_folder_junction_to_home(machine, tmp_path):
+    env = machine("a")
+    seed_private(env)
+    write(env.home / "work.txt", "w")
+    launch = junction(tmp_path / "home-link", env.home)
+    make_session(env, launch, SID)
+
+    d = export_dry_run(env, opts())
+    assert d["project"]["included"] is False and d["project"]["reason"] == "home-or-drive-root"
+    assert "home-or-drive-root" in d["warnings"]
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+    assert not any(n.startswith("project/") for n in names(Path(r["zip"])))
+    assert_no_private(Path(r["zip"]))
+
+
+def test_outside_junction_to_normal_folder_is_walked(machine, tmp_path):
+    """An outside item that is a junction to an ordinary folder: the user picked it, so it is zipped."""
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    target = write(tmp_path / "data" / "real" / "rows.csv", "1,2").parent
+    link = junction(tmp_path / "data-link", target)
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[link]))
+    assert "project/session-files/data-link/rows.csv" in names(Path(r["zip"]))
+    assert r["relocations"] == [{"old_abs": str(link), "new_rel": "session-files\\data-link"}]
+
+
+def test_p6_outside_roots_walked_like_the_project(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    o = tmp_path / "outside"
+    venv = o / "venv"
+    write(venv / "pyvenv.cfg", "home = x")
+    write(venv / "Lib" / "site.py", "x")
+    nm = o / "node_modules"
+    write(nm / "pkg" / "index.js", "js")
+    dotgit = o / "repo" / ".git"
+    write(dotgit / "HEAD", "ref: refs/heads/main")
+
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[venv, nm, dotgit],
+                             no_node_modules=True, no_git=True))
+    got = names(Path(r["zip"]))
+    assert not any(n.startswith("project/session-files") for n in got)
+    assert {"path": "project/session-files/venv", "reason": "venv"} in r["excluded"]
+    assert {"path": "project/session-files/node_modules", "reason": "no-node-modules"} in r["excluded"]
+    assert {"path": "project/session-files/.git", "reason": "no-git"} in r["excluded"]
+    assert r["relocations"] == []
+
+    # Without the options, node_modules and .git roots come along; a venv never does.
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[venv, nm, dotgit]))
+    got = names(Path(r["zip"]))
+    assert "project/session-files/node_modules/pkg/index.js" in got
+    assert "project/session-files/.git/HEAD" in got
+    assert not any(n.startswith("project/session-files/venv") for n in got)
+    assert [x["new_rel"] for x in r["relocations"]] == ["session-files\\node_modules", "session-files\\.git"]
+
+
+def test_v1_candidates_skip_claude_json_and_home(machine, tmp_path):
+    env = machine("a")
+    seed_private(env)
+    launch = project(tmp_path)
+    keep = write(tmp_path / "outside" / "keep.txt", "k")
+    recs = default_records(launch, SID) + [
+        tool_use("u-7", "Edit", "u-3", file_path=str(env.home / ".claude.json"), old_string="a", new_string="b"),
+        tool_use("u-8", "Glob", "u-7", path=str(env.home), pattern="*"),
+        tool_use("u-9", "Read", "u-8", file_path=str(keep)),
+    ]
+    make_session(env, launch, SID, recs)
+    cands = {c["path"] for c in export_dry_run(env, opts())["candidates"]}
+    assert cands == {str(keep)}

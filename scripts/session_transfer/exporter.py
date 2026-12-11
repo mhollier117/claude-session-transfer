@@ -39,8 +39,9 @@ from pathlib import Path
 from . import FORMAT, FORMAT_VERSION, __version__, gitops
 from . import transcript as tr
 from .archive import UnsafeZipError, ZipBuilder, validate_zip
-from .env import Env, encode_folder_name, is_home_or_drive_root, lp, replace_with_retry
-from .exporter_collect import Collector, Item, TreeStats, is_under, plan_files, readable, scan_transcript
+from .env import Env, encode_folder_name, lp, replace_with_retry
+from .exporter_collect import (Collector, Item, PrivateGuard, TreeStats, forms, plan_files, readable,
+                               scan_transcript)
 
 WARN_BYTES = 4 * 1024**3
 """A zip larger than this gets warning "over-4gb" (the FAT32 file limit; transfer is by USB)."""
@@ -143,21 +144,15 @@ def _cut_mode(opts: ExportOptions) -> str:
     return opts.cut
 
 
-def _norm(p: Path | str) -> str:
-    return os.path.normcase(os.path.normpath(os.path.abspath(str(p)))).rstrip("\\/")
-
-
 def contains_private_profile(launch: Path, home: Path, claude_dir: Path) -> bool:
     """True when zipping launch would take the user's private profile along (ruling R14).
 
     That is: a drive root, the home folder itself, an ancestor of home (e.g. C:\\Users), or the
     Claude dir or one of its ancestors (CLAUDE_CONFIG_DIR may sit outside home). Case-insensitive,
-    on path-component boundaries.
+    on path-component boundaries, and checked on every path both as written and resolved through
+    junctions and symlinks (a launch folder that is a junction to home is home).
     """
-    if is_home_or_drive_root(launch, home):
-        return True
-    root = _norm(launch)
-    return is_under(_norm(home), root) or is_under(_norm(claude_dir), root)
+    return PrivateGuard(home, claude_dir).private(forms(launch))
 
 
 def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
@@ -222,11 +217,9 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
 def _collect(env: Env, opts: ExportOptions, ctx: _Ctx, tmp: Path | None, *, measure: bool) -> Collector:
     """Decide every zip entry. With tmp (a real export), the cut transcript and this session's
     history lines are written there; without it (dry run) nothing is written."""
-    skip = {os.path.normcase(os.path.abspath(str(p))): reason for p, reason in (
-        (ctx.out, "output-zip"), (ctx.out.with_suffix(".partial"), "output-zip"),
-        (env.claude_dir, "claude-dir"),
-    )}
-    col = Collector(skip_paths=skip, no_git=opts.no_git, no_node_modules=opts.no_node_modules, measure=measure)
+    skip = {k: "output-zip" for p in (ctx.out, ctx.out.with_suffix(".partial")) for k in forms(p)}
+    col = Collector(guard=PrivateGuard(env.home, env.claude_dir), skip_paths=skip, no_git=opts.no_git,
+                    no_node_modules=opts.no_node_modules, measure=measure)
     sid, cd = ctx.sid, env.claude_dir
 
     if tmp is not None:
@@ -250,7 +243,7 @@ def _collect(env: Env, opts: ExportOptions, ctx: _Ctx, tmp: Path | None, *, meas
 
     if ctx.project_included:
         col.walk(str(ctx.launch), "project", "project", col.project, rules=True)
-    col.relocate([Path(str(p)) for p in opts.include_external], ctx.launch, cd, ctx.project_included)
+    col.relocate([Path(str(p)) for p in opts.include_external], ctx.launch, ctx.project_included)
     return col
 
 
@@ -283,7 +276,7 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
     # A home folder, drive root or profile ancestor is not zipped, so files the session used
     # there are outside files too.
     cand_root = env.claude_dir if ctx.project_reason == "home-or-drive-root" else ctx.launch
-    candidates = tr.external_candidates(ctx.loc.transcript, cand_root, env.claude_dir)
+    candidates = tr.external_candidates(ctx.loc.transcript, cand_root, env.claude_dir, home=env.home)
     project = {"included": ctx.project_included, "reason": ctx.project_reason, **_stats(col.project)}
     return {
         "session": {
