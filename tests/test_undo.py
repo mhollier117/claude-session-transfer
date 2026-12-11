@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,9 @@ from session_transfer.importer import ImportFailed, run_import
 from session_transfer.undo import UndoError, apply_incoming, undo_import
 
 from conftest import make_session
-from test_importer import (SID, Died, clone, creates, export_zip, folder_of, full_records, git, init_repo,
-                           junction, load_log, project, rich_replace, sha256_of, side_data, snapshot, write)
+from test_importer import (SID, Died, clone, creates, diverged, export_zip, folder_of, full_records, git,
+                           init_repo, junction, load_log, project, register_live, rich_replace, sha256_of,
+                           side_data, snapshot, write)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -435,8 +437,9 @@ def test_undo_skips_a_backup_logged_but_never_made(machine, tmp_path, monkeypatc
 
 
 def test_undo_removes_installed_git_after_status(machine, tmp_path):
-    """The user ran git (status, a new branch) in a repo the import installed: git rewrote files
-    the import logged, yet undo removes that .git as a whole."""
+    """R29: the user ran git in a repo the import installed without committing (status, a config
+    value, a new loose object): git rewrote files the import logged, yet undo removes that .git
+    as a whole."""
     a, b = machine("a"), machine("b")
     launch = init_repo(project(tmp_path))
     make_session(a, launch, SID)
@@ -447,14 +450,69 @@ def test_undo_removes_installed_git_after_status(machine, tmp_path):
     D = canonical_path(dest)
     index = next(e for e in creates(load_log(r)) if e["path"] == str(D / ".git" / "index"))
     git(D, "status", "--porcelain")
-    git(D, "branch", "extra")
     assert sha256_of(D / ".git" / "index") != index["sha256"]  # git itself changed a logged file
+    git(D, "config", "core.editor", "notepad")
+    subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=D, input=b"loose", check=True, capture_output=True)
 
     u = undo_import(b, r["import_id"])
 
-    assert u["removed_git_dirs"] == [str(D / ".git")]
+    assert u["removed_git_dirs"] == [str(D / ".git")] and u["kept_git_dirs"] == [] and u["kept"] == []
     assert u["changed"] == [] and u["complete"] is True
     assert machine_state(b, tmp_path / "b") == before
+
+
+@pytest.mark.parametrize("change", ["commit", "branch"])
+def test_undo_keeps_installed_git_with_new_commits_or_refs(machine, tmp_path, change):
+    """R29: after a commit (or a new branch) in a repo the import installed, undo keeps that .git
+    and the project files of its work tree, and reports both; the rest of the import is undone."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    r = run_import(b, z, dest)
+    D = canonical_path(dest)
+    if change == "commit":
+        git(D, "commit", "-q", "--allow-empty", "-m", "made on b")
+    else:
+        git(D, "branch", "extra")
+    project_files = [e["path"] for e in creates(load_log(r)) if e["kind"] == "project"]
+    assert project_files
+
+    u = undo_import(b, r["import_id"])
+
+    assert u["kept_git_dirs"] == [{"path": str(D / ".git"), "reason": "new commits or refs since import"}]
+    assert u["removed_git_dirs"] == [] and sorted(u["kept"]) == sorted(project_files)
+    assert all(os.path.isfile(p) for p in project_files)
+    assert git(D, "status", "--porcelain") == ""  # the kept repo still has its work tree
+    if change == "commit":
+        assert git(D, "log", "-1", "--format=%s") == "made on b"
+    assert u["changed"] == [] and u["complete"] is True
+    assert not (folder_of(b, D) / f"{SID}.jsonl").exists()  # the session itself is undone
+    assert not any(k.startswith(str(D)) for k in u["kept_dirs"])  # the repo's folders are not listed one by one
+
+
+def test_undo_keeps_a_nested_repo_inside_a_kept_one(machine, tmp_path):
+    """R29: a repo nested in a kept repo's work tree is kept with it, even with its own refs
+    unchanged, so its files never lose their .git."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    init_repo(launch / "inner", "inner")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    r = run_import(b, z, dest)
+    D = canonical_path(dest)
+    assert sorted(g["rel"] for g in r["git"] if g["action"] == "install") == [".", "inner"]
+    git(D, "commit", "-q", "--allow-empty", "-m", "made on b")
+
+    u = undo_import(b, r["import_id"])
+
+    assert u["kept_git_dirs"] == [
+        {"path": str(D / ".git"), "reason": "new commits or refs since import"},
+        {"path": str(D / "inner" / ".git"), "reason": "inside a kept repo's work tree"}]
+    assert u["removed_git_dirs"] == [] and u["complete"] is True
+    assert git(D / "inner", "status", "--porcelain") == "" and (D / "inner" / "f.txt").is_file()
 
 
 def test_undo_restores_refs_before(machine, tmp_path):
@@ -516,3 +574,89 @@ def test_undo_never_touches_refs_outside_the_import_prefix(machine, tmp_path):
     assert refs_under(dest, "refs/heads/") == heads
     assert u["refs_skipped"] == [{"repo": str(dest), "prefix": "refs/heads/", "reason": "not-an-import-prefix"}]
     assert u["refs_deleted"] == [] and u["refs_reset"] == []
+
+
+# --------------------------------------------------------------------------- pre-review rulings
+
+
+def test_undo_refuses_while_a_session_it_touches_is_live(machine, tmp_path):
+    """R28: undo changes nothing while a session the import installed is running."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    r = run_import(b, export_zip(a, tmp_path), tmp_path / "b" / "work" / "proj")
+    register_live(b, SID)
+    before, log = machine_state(b, tmp_path / "b"), load_log(r)
+
+    with pytest.raises(UndoError) as ei:
+        undo_import(b, r["import_id"])
+
+    assert str(ei.value) == f"session {SID} is running; close it, then undo"
+    assert ei.value.details == {"import_id": r["import_id"], "reason": "session-live", "sid": SID}
+    assert machine_state(b, tmp_path / "b") == before and load_log(r) == log
+
+
+def test_undo_of_a_copy_checks_the_copy_not_its_source(machine, tmp_path):
+    """R28 for a copy: its new sid running refuses the undo. The source session running (on the
+    round trip, the session that ran the import) does not, since this undo never touches it."""
+    a, launch, z2, a_transcript = diverged(machine, tmp_path)
+    r = run_import(a, z2, launch)
+    new = r["sid"]
+    assert r["session_action"] == "copy" and new != SID
+    register_live(a, new)
+    with pytest.raises(UndoError) as ei:
+        undo_import(a, r["import_id"])
+    assert ei.value.details["reason"] == "session-live" and ei.value.details["sid"] == new
+
+    register_live(a, SID)  # the same pid's registry file now names the source session
+    a_bytes = a_transcript.read_bytes()
+    u = undo_import(a, r["import_id"])
+    assert u["complete"] is True and not (folder_of(a, launch) / f"{new}.jsonl").exists()
+    assert a_transcript.read_bytes() == a_bytes
+
+
+@pytest.mark.parametrize("case", ["untouched", "touched", "touched-then-applied"])
+def test_atomic_null_hash_deleted_only_if_untouched(machine, tmp_path, monkeypatch, case):
+    """R30: after a hard stop right after the transcript's rename (its hash never logged), undo
+    deletes the transcript only if it is no newer than the importer's last log save plus 2 s. One
+    the user resumed 10 s later is kept (changed) and its backup stays (a conflict). A later save
+    of the log (apply-incoming, a minute on) does not move that reference."""
+    a, z2, launch = rich_replace(machine, tmp_path)
+    before = machine_state(a, tmp_path / "a")
+    real = importer_mod.rewrite_jsonl
+
+    def die_after_rename(src, dst, pm, **kw):
+        stats = real(src, dst, pm, **kw)
+        if Path(dst).name == f"{SID}.jsonl":
+            raise Died()
+        return stats
+
+    monkeypatch.setattr(importer_mod, "rewrite_jsonl", die_after_rename)
+    monkeypatch.setattr(importer_mod._Log, "fail", lambda self, error: None)
+    with pytest.raises(Died):
+        run_import(a, z2, launch)
+    [log_path] = imports_of(a).glob("*/log.json")
+    log = json.loads(log_path.read_text(encoding="utf-8"))
+    dead = next(e for e in creates(log) if e["kind"] == "transcript")
+    assert dead["atomic"] is True and dead["sha256"] is None
+    transcript = Path(dead["path"])
+    saved = os.stat(log_path).st_mtime_ns
+    if case != "untouched":
+        later = saved + 10 * 10**9
+        os.utime(transcript, ns=(later, later))  # resumed 10 s after the hard stop
+    if case == "touched-then-applied":
+        assert apply_incoming(a, log["import_id"])["applied"] == ["a.py"]
+        much_later = saved + 60 * 10**9
+        os.utime(log_path, ns=(much_later, much_later))  # as if apply-incoming ran a minute on
+
+    u = undo_import(a, log["import_id"])
+
+    assert u["complete"] is True
+    if case == "untouched":
+        assert u["changed"] == [] and str(transcript) in u["restored"]  # deleted, then A's own put back
+        assert machine_state(a, tmp_path / "a") == before
+    else:
+        backup = next(e["backup"] for e in log["entries"] if e["op"] == "backup" and e["path"] == str(transcript))
+        assert u["changed"] == [str(transcript)] and transcript.is_file()
+        assert u["conflicts"] == [{"path": str(transcript), "backup": backup}]
+        assert Path(backup).is_file()
