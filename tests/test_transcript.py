@@ -91,6 +91,20 @@ def queued(uuid, text="export this", parent=None, ts=TS, human=True):
             "attachment": att}
 
 
+def queued_notice(uuid, tool_use_id, parent=None, ts=TS):
+    """A completion notice delivered into the running turn: a queued_command of origin task-notification."""
+    att = {"type": "queued_command", "prompt": notice_text(tool_use_id), "commandMode": "task-notification",
+           "origin": {"kind": "task-notification"}, "timestamp": ts}
+    return {"type": "attachment", "uuid": uuid, "parentUuid": parent, "isSidechain": False, "timestamp": ts,
+            "attachment": att}
+
+
+def inbox_reply(uuid, pid, parent=None, ts=TS):
+    """A reply the user sent through the Plannotator Inbox: a plugin-origin user record with its own turn."""
+    return user(uuid, pid, "This is a user reply from Plannotator Inbox: go with option B.", parent,
+                origin={"kind": "plugin", "name": "plannotator"}, promptSource="system", timestamp=ts)
+
+
 def skill_call(uuid, skill="session-transfer:session-export", parent=None):
     return assistant(uuid, [{"type": "text", "text": "Using session-export."},
                             tool_use("Skill", tool_id=f"toolu_{uuid}", skill=skill)], parent=parent)
@@ -689,8 +703,9 @@ def test_tail_includes_dialogue_until_post_export_prompt(machine, tmp_path):
 
 
 def test_tail_ends_at_work_after_the_export(machine, tmp_path):
-    """R37: after exported_at the tail ends at a human prompt, a human queued message, or a notice for a
-    task the tail did not start. Anything stamped at or before exported_at is tail."""
+    """R37, R41: after exported_at the tail ends at any user record that starts a turn (whatever its
+    origin) or any queued_command, except a notice for a task the tail itself started. Anything stamped
+    at or before exported_at is tail."""
     head = dialogue_records()[:-4]  # up to a5, the export finished at 10:08
     own = notice("n2", "E", parent="a5", tool_use_id="t4", timestamp=at(9))
     late = [own, {**assistant("a6", parent="n2"), "timestamp": at(9)}]
@@ -712,13 +727,48 @@ def test_tail_ends_at_work_after_the_export(machine, tmp_path):
     # ... but one typed during the export (stamped earlier, delivered later) is export dialogue.
     early = queued("q1", "thanks", ts=at(7))
     assert tail_of(late + [early] + work, "s4") == tail | {"q1", "w1", "w2"}
-    # A hook's queued notice and a plugin's command are not human (R40): they do not end it.
+    # R41: origin does not matter. A Plannotator Inbox reply, a plugin's command and an automated turn
+    # all start later work; so does a hook's queued notice.
+    assert tail_of(late + [inbox_reply("ib", "H", ts=at(11))] + work, "s5") == tail
     plugin = user("pl", "H", "<command-name>/reload-plugins</command-name>", origin={"kind": "plugin"},
                   timestamp=at(11))
-    assert tail_of(late + [queued("h1", human=False, ts=at(11)), plugin] + work, "s5") == \
-        tail | {"h1", "pl", "w1", "w2"}
-    # Assistant records and tool results alone never end it.
+    assert tail_of(late + [plugin] + work, "s7") == tail
+    assert tail_of(late + [queued("h1", human=False, ts=at(11))] + work, "s8") == tail
+    # A notice delivered mid-turn ends it for another task, not for the export's own background command.
+    assert tail_of(late + [queued_notice("qn", "toolu_other", ts=at(11))] + work, "s9") == tail
+    assert tail_of(late + [queued_notice("qn", "t4", ts=at(11))] + work, "s10") == tail | {"qn", "w1", "w2"}
+    # Meta records, tool results and assistant records never end it.
+    meta = user("mt", "G", "<system-reminder>x</system-reminder>", isMeta=True, timestamp=at(11))
+    assert tail_of(late + [meta] + work, "s11") == tail | {"mt", "w1", "w2"}
     assert tail_of(late + work, "s6") == tail | {"w1", "w2"}
+
+
+def test_tail_ends_at_turn_start_without_prompt_ids(machine, tmp_path):
+    """Older transcripts carry no promptId: a text prompt after exported_at still starts later work."""
+    recs = [
+        user("p1", None, "fix the bug", timestamp=at(0)),
+        assistant("a1", parent="p1"),
+        user("p2", None, "export this", parent="a1", timestamp=at(5)),
+        assistant("a2", [tool_use("PowerShell", tool_id="t2", command="st.py export")], parent="p2"),
+        user("r1", None, [{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}], timestamp=at(12)),
+        user("p3", None, "next", parent="r1", timestamp=at(12)),
+        assistant("a3", parent="p3"),
+    ]
+    _, p = sess(machine, tmp_path, recs)
+    assert export_tail_uuids(p, "p2", EXPORTED_AT) == {"p2", "a2", "r1"}
+
+
+def test_cut_fallback_passes_over_inbox_replies(machine, tmp_path):
+    """R40 still applies to the cut fallback: a plugin-origin reply is not the last human prompt."""
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A", "fix the bug"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "export it", parent="a1"),
+        assistant("a2", parent="p2"),
+        inbox_reply("ib", "C", parent="a2"),
+        assistant("a3", parent="ib"),
+    ])
+    assert find_cut(p, "last-prompt") == B_TURN_START
 
 
 def test_tail_ends_at_undated_human_prompt(machine, tmp_path):

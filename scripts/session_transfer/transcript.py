@@ -197,16 +197,22 @@ def _origin_kind(d: dict) -> str | None:
     return kind if isinstance(kind, str) else None
 
 
-def is_human_queued_command(obj: dict) -> bool:
-    """A message the user typed while Claude was working (ruling R37/R38): an ``attachment`` record of
-    type ``queued_command`` delivered inside the running turn. It carries no promptId and is stamped when
-    it was typed. Human ones have origin.kind "human" or humanTurn true (inside ``attachment``); a hook's
-    queued task notification has neither.
-    """
+def _queued_command(obj: dict) -> dict | None:
+    """The attachment of a queued_command record (a message delivered into the running turn), else None."""
     if obj.get("type") != "attachment" or obj.get("isSidechain") is True:
-        return False
+        return None
     att = obj.get("attachment")
-    if not isinstance(att, dict) or att.get("type") != "queued_command" or att.get("isMeta") is True:
+    return att if isinstance(att, dict) and att.get("type") == "queued_command" else None
+
+
+def is_human_queued_command(obj: dict) -> bool:
+    """A message the user typed while Claude was working (ruling R38): an ``attachment`` record of type
+    ``queued_command`` delivered inside the running turn. It carries no promptId and is stamped when it
+    was typed. Human ones have origin.kind "human" or humanTurn true (inside ``attachment``); a notice
+    delivered mid-turn, or a hook's queued notice, has neither.
+    """
+    att = _queued_command(obj)
+    if att is None or att.get("isMeta") is True:
         return False
     kind = _origin_kind(att) or _origin_kind(obj)
     if kind is not None:
@@ -421,37 +427,66 @@ def parse_timestamp(value: object) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
-def _notice_tool_use_id(obj: dict) -> str | None:
-    """The <tool-use-id> a completion notice names: the tool call that started the background task."""
-    for text in _texts(obj):
+def _starts_turn(obj: dict) -> bool:
+    """A user record that starts a turn, whoever sent it (ruling R41): not meta, not sidechain, not a tool
+    result, and carrying a promptId; in transcripts without promptIds, any text prompt."""
+    if obj.get("type") != "user" or obj.get("isMeta") is True or obj.get("isSidechain") is True:
+        return False
+    msg = obj.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+        return False
+    pid = obj.get("promptId")
+    return (isinstance(pid, str) and pid != "") or any(t.strip() for t in _texts(obj))
+
+
+def _own_notice(obj: dict, tool_uses: set[str]) -> bool:
+    """A completion notice (a user record, or one delivered mid-turn as a queued_command) whose
+    <tool-use-id> names a tool call of the tail: the export's own background command finishing."""
+    att = _queued_command(obj)
+    if att is not None:
+        prompt = att.get("prompt")
+        texts = [prompt] if isinstance(prompt, str) else []
+        notice = (_origin_kind(att) == "task-notification" or att.get("commandMode") == "task-notification"
+                  or any(t.lstrip().startswith(_NOTICE) for t in texts))
+    else:
+        texts = _texts(obj)
+        notice = is_task_notification(obj)
+    if not notice:
+        return False
+    for text in texts:
         m = _NOTICE_TOOL_USE.search(text)
         if m:
-            return m.group(1)
-    return None
+            return m.group(1) in tool_uses
+    return False
 
 
 def _ends_tail(obj: dict, tool_uses: set[str]) -> bool:
-    """After exported_at, the start of later work (ruling R37): a human prompt, a message the user typed
-    while Claude worked, or a completion notice for a task the tail itself did not start."""
-    if is_real_user_prompt(obj) or is_human_queued_command(obj):
-        return True
-    return is_task_notification(obj) and _notice_tool_use_id(obj) not in tool_uses
+    """After exported_at, the start of later work (rulings R37, R41), whatever its origin: a user record
+    that starts a turn (a typed prompt, a Plannotator Inbox reply, a plugin's or another task's turn) or
+    any queued_command (a message or notice delivered mid-turn). Except a notice for the export's own
+    background command."""
+    if not (_starts_turn(obj) or _queued_command(obj) is not None):
+        return False
+    return not _own_notice(obj, tool_uses)
 
 
 def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | None, *,
                       export_prompt_id: str | None = None) -> set[str]:
-    """Uuids of the export dialogue in the exporter's own transcript (rulings R33, R37).
+    """Uuids of the export dialogue in the exporter's own transcript (rulings R33, R37, R41).
 
     The tail starts at the export prompt's record (a user record, or with R38 a queued message). Every
     record stamped at or before exported_at (the export note's time) belongs to it: completion notices,
     tool results, meta records, and messages typed into the chat or into the running turn during the
-    export. After exported_at it ends, not included, at the first record that starts later work:
-    - a human prompt;
-    - a message the user typed while Claude worked (a human queued_command attachment);
-    - a completion notice whose <tool-use-id> names no tool_use of the tail so far. The export's own
-      notice, from an export command the tail ran in the background, stays.
-    A record without a readable time counts as after exported_at: an unstamped human prompt may be later
-    work, and a smaller tail can only make the import copy rather than replace.
+    export. After exported_at it ends, not included, at the first record that starts later work, whatever
+    its origin (R41):
+    - a user record that starts a turn: not meta, not sidechain, not a tool result, with a promptId (a
+      typed prompt, a Plannotator Inbox reply, a plugin's command, another task's notice);
+    - any queued_command attachment (a message typed, or a notice delivered, while Claude worked).
+    Except a completion notice, of either kind, whose <tool-use-id> names a tool_use of the tail so far:
+    the export's own notice, from an export command the tail ran in the background, stays.
+    A record without a readable time counts as after exported_at: an unstamped prompt may be later work,
+    and a smaller tail can only make the import copy rather than replace.
 
     Without a readable exported_at (an older note), the tail is the export prompt's turn: up to the
     next user record with another promptId, or, without export_prompt_id, the next human prompt.

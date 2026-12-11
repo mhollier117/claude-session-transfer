@@ -620,6 +620,53 @@ def test_tail_ends_at_another_tasks_late_notice(machine, tmp_path):
     assert round_trip_status(machine, tmp_path, other) == ("diverged", 2, 3)
 
 
+def queued_notice_of(uuid: str, parent: str, tool_use_id: str) -> dict:
+    """A completion notice delivered into the running turn: a queued_command of origin task-notification."""
+    text = (f"<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{tool_use_id}</tool-use-id>\n"
+            "<status>completed</status>\n</task-notification>")
+    return {"type": "attachment", "uuid": uuid, "parentUuid": parent, "sessionId": SID, "timestamp": LATER,
+            "attachment": {"type": "queued_command", "prompt": text, "commandMode": "task-notification",
+                           "origin": {"kind": "task-notification"}, "timestamp": LATER}}
+
+
+def edit_work(launch: Path, parent: str, pid: str) -> list[dict]:
+    return [said(launch, "assistant", "w-1", parent, [{"type": "tool_use", "id": "toolu_w", "name": "Edit",
+                                                       "input": {"file_path": "x"}}], ts=LATER),
+            said(launch, "user", "w-2", "w-1", [{"type": "tool_result", "tool_use_id": "toolu_w",
+                                                 "content": "ok"}], ts=LATER, promptId=pid)]
+
+
+def test_tail_ends_at_a_late_inbox_reply(machine, tmp_path):
+    """R41: a reply sent through the Plannotator Inbox after the export (a plugin-origin user record with
+    its own turn) starts later work, whatever its origin: diverged."""
+    def inbox(launch):
+        reply = said(launch, "user", "x-1", "u-7", "This is a user reply from Plannotator Inbox: go with B.",
+                     ts=LATER, promptId="p-3", promptSource="system",
+                     origin={"kind": "plugin", "name": "plannotator"})
+        return [reply] + edit_work(launch, "x-1", "p-3")
+
+    assert round_trip_status(machine, tmp_path, inbox) == ("diverged", 2, 3)
+
+
+def test_tail_mid_turn_notice_for_another_task(machine, tmp_path):
+    """R41: a notice for another task delivered into the running turn (a queued_command) after the export
+    starts later work: diverged."""
+    def other(launch):
+        return [queued_notice_of("q-1", "u-7", "toolu_build")] + edit_work(launch, "q-1", "p-2")
+
+    assert round_trip_status(machine, tmp_path, other) == ("diverged", 2, 3)
+
+
+def test_tail_keeps_a_mid_turn_notice_for_the_export(machine, tmp_path):
+    """R41: the background export command's notice delivered into the running turn is still the export
+    dialogue: incoming_extends."""
+    def own(launch):
+        return [queued_notice_of("q-1", "u-7", "toolu_bg"),
+                said(launch, "assistant", "n-2", "q-1", [{"type": "text", "text": "The zip is ready."}], ts=LATER)]
+
+    assert round_trip_status(machine, tmp_path, own) == ("incoming_extends", 2, 0)
+
+
 def test_tail_ends_at_a_late_queued_message(machine, tmp_path):
     """R37: a message the user typed mid-turn after exported_at is later work: diverged."""
     def typed(launch):
