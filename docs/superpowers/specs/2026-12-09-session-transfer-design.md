@@ -334,11 +334,14 @@ twice:
 1. Each relocation: `<old_abs>` → `<destination>\<new_rel>`.
 2. `<old claude>\projects\<old name>\<old sid>` → `<new claude>\projects\<new name>\<new sid>` (only when the
    session ID changes).
-3. `<old claude>\projects\<old name>` → `<new claude>\projects\<new name>`.
-4. `<old claude>\projects\<old memory name>` → `<new claude>\projects\<new memory name>`.
-5. `<old claude>` → `<new claude>`.
-6. `<old launch folder>` → `<destination>`.
-7. `<old home>` → `<new home>`.
+3. `<old claude>\projects\<old memory name>\memory` → the new memory folder. This is listed before pair 4 so it
+   still wins when the launch folder was its own memory root, in which case pair 4 shares an old prefix with an
+   earlier pair.
+4. `<old claude>\projects\<old name>` → `<new claude>\projects\<new name>`.
+5. `<old claude>\projects\<old memory name>` → `<new claude>\projects\<new memory name>`.
+6. `<old claude>` → `<new claude>`.
+7. `<old launch folder>` → `<destination>`.
+8. `<old home>` → `<new home>`.
 
 Pairs whose old and new are equal are dropped. If two pairs have the same old prefix with different targets, the
 earlier one in this list wins. This happens, for example, when the launch folder was the home folder.
@@ -397,8 +400,9 @@ Claude Code writes fresh ones on resume (facts 3.4 to 3.6).
   `ensure_ascii=True` for a line holding lone surrogates).
 - A line that isn't valid JSON is copied unchanged and counted in the report.
 
-**Session-ID status** (from `plan`). Look for `<sid>.jsonl` anywhere under the importer's `projects/`. Compare the
-`uuid` sets of the `user`, `assistant`, `system` and `attachment` records:
+**Session-ID status** (from `plan`). Look for `<sid>.jsonl` anywhere under the importer's `projects/`, using
+long-path-safe file access. Compare the sets of every record `uuid`. None of the dropped record types carry a
+`uuid`, so the sets stay comparable across machines:
 
 | Status | Meaning | Default (`auto`) |
 |---|---|---|
@@ -443,6 +447,16 @@ They're found in the existing transcript at import time, because records keep ar
 
 The `.incoming` suffix keeps copies inert: a test runner, build glob or module loader won't pick them up. The
 skill shows the list and offers `apply-incoming`, which backs up the originals and moves the incoming copies in.
+
+Guards on project targets:
+
+- A target at or under the importer's Claude dir, or equal to `~\.claude.json` or its `.backup` copy, is
+  `blocked` with a warning. The zip is untrusted, and this can happen when the destination is the home folder.
+- A destination that is home, an ancestor of home or a drive root gets a warning, and its root `.git` is not
+  installed. Installing it would change the memory root of every project under it.
+- The plan lists the executable config it will write, so the skill can show it: `.claude/settings*.json`,
+  `.mcp.json`, `.claude/{hooks,commands,agents,skills}/**` and an installed `.git/config`. These are part of the
+  project's same state, so they are installed, not blocked.
 
 **Git**, applied to the root repo and to each nested repo inside the project folder separately *[call]*:
 
