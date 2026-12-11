@@ -99,7 +99,7 @@ class ImportPlan:
     new_sid: str | None  # set when session_action is "copy"
     target_project_dir: Path
     memory_dir: Path
-    pathmap_pairs: list[tuple[str, str]]  # spec 6.4 order; PathMap drops identities/duplicates
+    pathmap_pairs: list[tuple[str, str]]  # spec 6.4 order; PathMap drops duplicates and keeps identities only to shadow
     # {rel, action, target, arc, size, sha256, mtime_ns}; "incoming" also has "original".
     project_actions: list[dict]
     # {rel, action, target (the .git path), kind, included, head_branch, origin, dirty};

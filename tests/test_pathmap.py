@@ -91,6 +91,41 @@ def test_identity_dropped():
     assert PathMap([(r"C:\a", r"D:\a")])
 
 
+def test_identity_pair_shadows_shorter_pair():
+    mem = r"C:\c\projects\A\memory"
+    m = PathMap([(mem, mem), (r"C:\c\projects\A", r"C:\c\projects\B")])
+    assert m.map_text(mem + r"\x.md") == mem + r"\x.md"
+    assert m.map_text(r"C:\c\projects\A\other.md") == r"C:\c\projects\B\other.md"
+    # All four forms; the matched text is kept as written (casing and form).
+    assert m.map_text(r"c:\C\Projects\a\MEMORY\x.md") == r"c:\C\Projects\a\MEMORY\x.md"
+    assert m.map_text(r"C:\\c\\projects\\A\\memory\\x.md") == r"C:\\c\\projects\\A\\memory\\x.md"
+    assert m.map_text("C:/c/projects/A/memory/x.md") == "C:/c/projects/A/memory/x.md"
+    assert m.map_text("/c/c/projects/A/memory/x.md") == "/c/c/projects/A/memory/x.md"
+    assert m.map_text("/c/c/projects/A/other") == "/c/c/projects/B/other"
+    assert bool(m) is True
+    assert m.pairs == [(r"C:\c\projects\A", r"C:\c\projects\B")]
+    assert m.all_pairs == [(mem, mem), (r"C:\c\projects\A", r"C:\c\projects\B")]
+    assert m.needles() == [b"a"]
+
+
+def test_identity_first_wins_over_duplicate():
+    m = PathMap([(r"C:\X", r"C:\x"), (r"c:\x", r"D:\B")])
+    assert m.map_text(r"C:\X\f") == r"C:\X\f"
+    assert bool(m) is False
+    assert m.pairs == []
+    assert m.all_pairs == [(r"C:\X", r"C:\x")]
+    # ... and the other way round: the first (non-identity) pair wins.
+    m = PathMap([(r"C:\X", r"D:\B"), (r"c:\x", r"c:\x")])
+    assert m.map_text(r"C:\X\f") == r"D:\B\f"
+
+
+def test_identity_only_map_is_falsy_but_leaves_text():
+    m = PathMap([(r"C:\a", r"C:\a")])
+    assert not m
+    assert m.map_text(r"C:\a\x") == r"C:\a\x"
+    assert m.needles() == []
+
+
 def test_trailing_separator_stripped():
     m = PathMap([("C:\\a\\proj\\", "D:\\w\\proj2\\")])
     assert m.pairs == [(r"C:\a\proj", r"D:\w\proj2")]

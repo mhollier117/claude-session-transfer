@@ -33,26 +33,33 @@ def _components(path: str) -> list[str]:
 class PathMap:
     def __init__(self, pairs: list[tuple[str, str]]):
         seen: set[str] = set()
-        effective: list[tuple[str, str]] = []
+        kept: list[tuple[str, str]] = []
         for old, new in pairs:
             old = old.rstrip(_SEP_CHARS)
             new = new.rstrip(_SEP_CHARS)
             key = _norm(old)
             if not old or key in seen:
                 continue
-            seen.add(key)  # first pair wins, even if it is dropped as identity
-            if key == _norm(new):
-                continue
-            effective.append((old, new))
-        # Longest old first; the sort is stable, so ties keep their input order.
-        effective.sort(key=lambda p: len(p[0]), reverse=True)
-        self._pairs = effective
-        self._new_parts = [_components(new) for _, new in effective]
-        self._regex = self._build() if effective else None
+            seen.add(key)  # first pair wins, identity or not
+            kept.append((old, new))
+        # Longest old first; the sort is stable, so ties keep their input order. Identity pairs
+        # stay: they shadow shorter pairs (an identity pair's text is left as written).
+        kept.sort(key=lambda p: len(p[0]), reverse=True)
+        self._all = kept
+        self._identity = [_norm(old) == _norm(new) for old, new in kept]
+        self._pairs = [p for p, same in zip(kept, self._identity) if not same]
+        self._new_parts = [_components(new) for _, new in kept]
+        self._regex = self._build() if self._pairs else None
 
     @property
     def pairs(self) -> list[tuple[str, str]]:
+        """The effective non-identity old -> new pairs, longest old first."""
         return list(self._pairs)
+
+    @property
+    def all_pairs(self) -> list[tuple[str, str]]:
+        """Every kept pair including identities (which only shadow shorter pairs), longest old first."""
+        return list(self._all)
 
     def __bool__(self) -> bool:
         return bool(self._pairs)
@@ -61,7 +68,7 @@ class PathMap:
         """Byte strings for a cheap prefilter (ruling R1): a line whose lower-cased bytes hold
         none of them cannot contain an old path written in plain ASCII or UTF-8.
 
-        One needle per effective old prefix: its last component, lower-cased. A non-ASCII
+        One needle per effective (non-identity) old prefix: its last component, lower-cased. A non-ASCII
         component yields its longest ASCII run (taken from the original-case name, then lower-cased
         as bytes), and a component with none, or a bare drive (its Git Bash form has no colon),
         yields b"", which matches every line. This alone is not enough for exactness: the path
@@ -85,7 +92,7 @@ class PathMap:
 
     def _build(self) -> re.Pattern[str]:
         alts: list[str] = []
-        for i, (old, _new) in enumerate(self._pairs):
+        for i, (old, _new) in enumerate(self._all):
             parts = _components(old)
             esc = [re.escape(p) for p in parts]
             if len(esc) > 1:
@@ -126,6 +133,9 @@ class PathMap:
         def repl(m: re.Match[str]) -> str:
             name = m.lastgroup or ""
             # lastgroup is the outermost group that closed last: p<i> or g<i>.
-            return self._render(int(name[1:]), m)
+            i = int(name[1:])
+            if self._identity[i]:
+                return m.group(0)  # an identity pair: keep the matched text exactly as written
+            return self._render(i, m)
 
         return self._regex.sub(repl, text)

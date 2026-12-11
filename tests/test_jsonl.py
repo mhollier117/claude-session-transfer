@@ -333,6 +333,28 @@ def test_prefilter_differential(machine, tmp_path):
         assert s_on == s_off, name
 
 
+def test_identity_pair_shadows_in_rewrite(machine, tmp_path):
+    a = machine("a")
+    old = a.home / "projects" / "A"
+    new = a.home / "projects" / "B"
+    mem = old / "memory"
+    pm = PathMap([(str(mem), str(mem)), (str(old), str(new))])
+    assert pm and pm.pairs == [(str(old), str(new))]
+    lines = [
+        b'{"cwd":"' + _esc(old).encode() + b'","a":1}\n',
+        b'{"file":"' + _esc(mem / "x.md").encode() + b'"}\n',
+        b'{"text":"' + (str(mem) + "/x.md").replace("\\", "/").encode() + b'"}\n',
+        b'{"text":"nothing here"}\n',
+    ]
+    on, off, s_on, s_off = _both(pm, b"".join(lines), tmp_path)
+    assert on == off and s_on == s_off
+    out = on.decode().splitlines()
+    assert out[0] == '{"cwd":"' + _esc(new) + '","a":1}'
+    assert out[1] == lines[1].decode().rstrip("\n")  # memory path untouched
+    assert out[2] == lines[2].decode().rstrip("\n")
+    assert out[3] == lines[3].decode().rstrip("\n")
+
+
 def test_prefilter_invalid_counts_parsed_lines_only(world, tmp_path):
     _a, _old, _new, pm = world
     # an unterminated final line is always parsed, so it is counted
