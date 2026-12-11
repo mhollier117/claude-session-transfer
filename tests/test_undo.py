@@ -149,6 +149,38 @@ def test_apply_incoming_leaves_held_files_as_they_were(machine, tmp_path):
     assert machine_state(b, tmp_path / "b") == before
 
 
+def test_apply_and_undo_on_long_paths(machine, tmp_path, legacy_long_paths):
+    """Paths past 260 characters with LongPathsEnabled=0 (every file operation must go through
+    lp()), below a folder named with a space, an apostrophe and a non-ASCII letter (Review Focus 1)."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    rel = Path("node_modules", *(c * 50 for c in "abcde"), "index.js")
+    os.makedirs(lp((launch / rel).parent))
+    with open(lp(launch / rel), "wb") as f:
+        f.write(b"deep from a")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "OneDrive - Bastionpoint Technology LLC" / "Zoë's proj"
+    os.makedirs(lp((dest / rel).parent))
+    with open(lp(dest / rel), "wb") as f:
+        f.write(b"deep on b")
+    target = canonical_path(dest) / rel
+    assert len(str(target)) > 300
+    before = machine_state(b, tmp_path / "b")
+
+    legacy_long_paths()
+    r = run_import(b, z, dest)
+    assert r["incoming_files"] == [rel.as_posix()]
+    out = apply_incoming(b, r["import_id"])
+    assert out["applied"] == [rel.as_posix()] and out["failed"] == []
+    with open(lp(target), "rb") as f:
+        assert f.read() == b"deep from a"
+    u = undo_import(b, r["import_id"])
+
+    assert u["complete"] is True and u["changed"] == [] and u["errors"] == [] and u["conflicts"] == []
+    assert machine_state(b, tmp_path / "b") == before
+
+
 def test_apply_incoming_refuses_a_target_in_the_claude_dir(machine, tmp_path):
     """Ruling R21 again at apply time: a folder made a junction into the Claude dir after the
     import must not receive the incoming copy under its real name."""
