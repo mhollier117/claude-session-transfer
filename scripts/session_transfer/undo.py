@@ -1,0 +1,465 @@
+"""Apply-incoming and undo, driven by an import's log (spec 6.4). The log format and the undo
+contract are in importer.py's module docstring.
+
+apply_incoming(env, import_id, files=None) swaps in the incoming versions of conflicting project
+files. The import wrote each one as a `.incoming` copy beside its original. apply_incoming moves the
+original to this import's backups folder, then renames the `.incoming` copy over it. The entries go
+into the same log, write-ahead, as the importer's do:
+
+    {"op": "backup", "path": <original>, "backup": <backups/<n>-<name>>}
+    {"op": "create", "path": <original>, "sha256", "kind": "applied", "rel", "incoming": <the copy>}
+
+So undo puts the original back, and the copy is gone. The create's sha256 is the hash the import
+wrote the copy with. A copy edited since then is still applied, but undo keeps it (as changed)
+instead of deleting the edit. A batch logs all its backups and saves the log once, makes them,
+then does the same for its creates, so the log is not rewritten twice per file.
+
+undo_import(env, import_id) reverses an import in phases. A single reverse walk cannot restore a
+replaced session: a folder cannot be renamed onto one that a later create made again at its path.
+
+a. creates, newest first. A present file is deleted when its sha256 matches. With a null sha256, it
+   is deleted when the entry is `atomic` (it can only have come by an atomic rename into a free or
+   just backed-up path) or when the file matches the entry's `expected` hash. Any other present file
+   is kept and reported as changed; a missing one is already undone. A `.git` folder the import
+   created (it is in created_dirs) is removed whole at the end of this phase, so files git itself
+   rewrote since (the index after `git status`) do not keep it. A `.git` that was there before (the
+   fetch case) is never removed;
+b. temp files a hard stop left beside an atomic create (rewrite_jsonl's `<name>.tmp`), if modified
+   since the import began. Only atomic creates: a `.tmp` beside a project file may be the user's;
+c. created_dirs that are now empty, deepest first; a folder still holding something stays and is
+   reported;
+d. backups, newest first: each is moved back to its path. A backup that is missing was logged but
+   never made, and is skipped. A path that is taken (by a changed file kept in phase a, or a file
+   the user made) is a conflict: both are kept;
+e. git refs (ruling R25): under the logged prefix only, refs missing from refs_before are deleted
+   and refs that moved are reset to it. A ref of refs_before that is gone now was deleted by the
+   user (a fetch never deletes) and stays gone;
+f. history.jsonl lines are left, by design, and counted;
+g. the log is marked `undone: true`, and a second undo is refused (UndoError "already-undone").
+
+Every phase skips what is already undone. An undo that met an error (a file held open by another
+program, git failing) therefore leaves the log not undone, and can simply be run again.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from . import gitops
+from .archive import _remove_tree
+from .env import Env, lp, replace_with_retry
+from .gitops import _IMPORT_REF_PREFIX
+from .importer import _IMPORTS, _SHA_RE, _describe, _key, _move, _sha256
+from .planner import _Private, _executable_config
+
+_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_BACKUP_N_RE = re.compile(r"(\d+)-")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_TMP_SLACK_NS = 2 * 10**9  # file times and the clock are not exact; a temp file is newer than its log
+
+
+class UndoError(Exception):
+    """apply-incoming or undo cannot run. details: import_id, reason (invalid-id, not-found,
+    unreadable, already-undone)."""
+
+    def __init__(self, message: str, details: dict | None = None):
+        super().__init__(message)
+        self.details: dict = dict(details or {})
+
+
+# --------------------------------------------------------------------------- the log
+
+
+class _ImportLog:
+    """An import's log.json, loaded to be read, appended to and saved as importer._Log saves it.
+    The dict is changed in place, so its keys keep their order (_prior_copy reads zip_identity
+    from the top of the file)."""
+
+    def __init__(self, env: Env, import_id: str) -> None:
+        if not isinstance(import_id, str) or not _ID_RE.fullmatch(import_id):
+            raise UndoError(f"not an import id: {import_id!r}", {"import_id": import_id, "reason": "invalid-id"})
+        self.import_id = import_id
+        self.folder = env.claude_dir.joinpath(*_IMPORTS, import_id)
+        self.path = self.folder / "log.json"
+        self.backups = self.folder / "backups"
+        try:
+            with open(lp(self.path), "rb") as f:
+                data = json.loads(f.read())
+        except FileNotFoundError:
+            raise UndoError(f"there is no import {import_id} on this machine",
+                            {"import_id": import_id, "reason": "not-found"}) from None
+        except (OSError, ValueError, RecursionError) as e:
+            raise UndoError(f"the log of import {import_id} cannot be read: {_describe(e)}",
+                            {"import_id": import_id, "reason": "unreadable"}) from e
+        if (not isinstance(data, dict) or not isinstance(data.get("entries"), list)
+                or not all(isinstance(e, dict) for e in data["entries"])):
+            raise UndoError(f"the log of import {import_id} is not an import log",
+                            {"import_id": import_id, "reason": "unreadable"})
+        if data.get("undone"):
+            raise UndoError(f"import {import_id} is already undone", {"import_id": import_id, "reason": "already-undone"})
+        self.data = data
+
+    @property
+    def entries(self) -> list[dict]:
+        return self.data["entries"]
+
+    def drop(self, entry: dict) -> None:
+        """Remove an entry whose action did not happen (as importer._Log.fail trims them)."""
+        self.data["entries"] = [e for e in self.entries if e is not entry]
+
+    def save(self) -> None:
+        body = json.dumps(self.data, ensure_ascii=False, indent=1).encode("utf-8")
+        tmp = self.folder / "log.json.tmp"
+        with open(lp(tmp), "wb") as f:
+            f.write(body)
+        replace_with_retry(lp(tmp), lp(self.path))
+
+    def next_backup(self, name: str) -> Path:
+        """A free backups/<n>-<name>, n above every number the log's entries or the folder use.
+        Entries alone undercount: a failed import's log drops backups that were never made."""
+        names = [Path(e["backup"]).name for e in self.entries
+                 if e.get("op") == "backup" and isinstance(e.get("backup"), str)]
+        try:
+            with os.scandir(lp(self.backups)) as it:
+                names.extend(x.name for x in it)
+        except OSError:
+            pass
+        n = 1 + max((int(m.group(1)) for m in map(_BACKUP_N_RE.match, names) if m), default=0)
+        while os.path.lexists(lp(self.backups / f"{n}-{name}")):
+            n += 1
+        return self.backups / f"{n}-{name}"
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def _rel_key(rel: str) -> str:
+    return rel.replace("\\", "/").strip("/").casefold()
+
+
+def _under(path: str, folder: str) -> bool:
+    return _key(path).startswith(_key(folder) + "\\")
+
+
+def _unlink(path) -> None:
+    """Delete a file; a read-only one (git makes its objects read-only) is made writable first."""
+    try:
+        os.unlink(lp(path))
+    except PermissionError:
+        os.chmod(lp(path), stat.S_IWRITE)
+        os.unlink(lp(path))
+
+
+def _not_empty(folder: str) -> bool:
+    try:
+        with os.scandir(lp(folder)) as it:
+            return any(True for _ in it)
+    except OSError:
+        return False
+
+
+def _started_ns(data: dict) -> int | None:
+    """The import's created_at as nanoseconds since the epoch; None if the log has none."""
+    try:
+        t = datetime.strptime(data["created_at"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (t - _EPOCH) // timedelta(microseconds=1) * 1000
+
+
+def _matches(e: dict) -> bool:
+    """Phase a: is the file at a create's path the one the import wrote? OSError if it cannot be read."""
+    path = e["path"]
+    if not os.path.isfile(lp(path)):
+        return False  # a folder (or something else) where the import wrote a file
+    want = e.get("sha256")
+    if want is None and e.get("atomic"):
+        return True
+    if want is None:
+        want = e.get("expected")
+    return isinstance(want, str) and _sha256(path) == want
+
+
+def _created_git_dirs(created_dirs: list[str], creates: list[dict]) -> list[str]:
+    """The .git folders the import made (in created_dirs) and installed git files into."""
+    found: dict[str, str] = {}
+    for d in created_dirs:
+        if Path(d).name.casefold() == ".git":
+            found.setdefault(_key(d), d)
+    git_files = [e["path"] for e in creates if e.get("kind") == "git"]
+    return [d for d in found.values() if any(_under(p, d) for p in git_files)]
+
+
+# --------------------------------------------------------------------------- apply-incoming
+
+
+def apply_incoming(env: Env, import_id: str, files: list[str] | None = None) -> dict:
+    """Put the incoming versions of the import's conflicting project files in place (see the
+    module docstring). files limits it to those project-relative names ("/" or "\\", any case).
+
+    Returns {import_id, applied, missing, blocked, failed, executable_config, log}:
+    - applied: the rels now holding the incoming version;
+    - missing: rels whose .incoming copy is gone (applied before, or removed), and names in files
+      that the import has no .incoming copy for;
+    - blocked: rels whose target is in the Claude dir now (a junction made since, ruling R21);
+    - failed: [{rel, error}] for files that could not be moved (left as they were);
+    - executable_config: the applied rels that are executable config (planner's list, R22).
+
+    Raises UndoError when the import is unknown or already undone.
+    """
+    log = _ImportLog(env, import_id)
+    wanted = None if files is None else {_rel_key(f): f for f in files}
+    out: dict = {"import_id": import_id, "applied": [], "missing": [], "blocked": [], "failed": [],
+                 "executable_config": [], "log": str(log.path)}
+    private = _Private(env)
+    seen: set[str] = set()
+    todo: list[dict] = []
+    for e in log.entries:
+        rel, incoming, original = e.get("rel"), e.get("path"), e.get("original")
+        if e.get("op") != "create" or e.get("kind") != "incoming" or not all(
+                isinstance(x, str) for x in (rel, incoming, original)):
+            continue
+        k = _rel_key(rel)
+        if k in seen or (wanted is not None and k not in wanted):
+            continue
+        seen.add(k)
+        item = {"rel": rel, "incoming": Path(incoming), "original": Path(original)}
+        if not os.path.isfile(lp(incoming)):
+            out["missing"].append(rel)
+            continue
+        if private.refused(item["original"]):
+            out["blocked"].append(rel)
+            continue
+        item["sha256"] = e.get("sha256") or e.get("expected")
+        if not isinstance(item["sha256"], str):
+            try:
+                item["sha256"] = _sha256(incoming)
+            except OSError as ex:
+                out["failed"].append({"rel": rel, "error": _describe(ex)})
+                continue
+        todo.append(item)
+    if wanted is not None:
+        out["missing"].extend(f for k, f in wanted.items() if k not in seen)
+    if not todo:
+        return out
+
+    # 1. Back up the originals: log every backup, save, then move them.
+    for item in todo:
+        if os.path.lexists(lp(item["original"])):
+            item["backup"] = {"op": "backup", "path": str(item["original"]),
+                              "backup": str(log.next_backup(item["original"].name))}
+            log.entries.append(item["backup"])
+    ready: list[dict] = []
+    if any("backup" in item for item in todo):
+        log.save()
+        os.makedirs(lp(log.backups), exist_ok=True)
+    for item in todo:
+        if "backup" in item:
+            try:
+                _move(item["original"], Path(item["backup"]["backup"]))
+            except OSError as ex:
+                log.drop(item["backup"])
+                out["failed"].append({"rel": item["rel"], "error": _describe(ex)})
+                continue
+        ready.append(item)
+
+    # 2. Move each incoming copy over its (now free) original: log every create, save, then move.
+    for item in ready:
+        item["create"] = {"op": "create", "path": str(item["original"]), "sha256": item["sha256"],
+                          "kind": "applied", "rel": item["rel"], "incoming": str(item["incoming"])}
+        log.entries.append(item["create"])
+    if ready:
+        log.save()
+    for item in ready:
+        try:
+            if os.path.lexists(lp(item["original"])):  # appeared since its backup: never overwritten
+                raise FileExistsError(f"{item['original']} appeared while the incoming copy was applied")
+            _move(item["incoming"], item["original"])
+        except OSError as ex:
+            out["failed"].append({"rel": item["rel"], "error": _describe(ex)})
+            log.drop(item["create"])
+            backup = item.get("backup")
+            if backup is not None and not os.path.lexists(lp(item["original"])):
+                try:
+                    _move(Path(backup["backup"]), item["original"])
+                    log.drop(backup)
+                except OSError:
+                    pass  # still logged: undo puts it back
+            continue
+        out["applied"].append(item["rel"])
+        if _executable_config(item["rel"]):
+            out["executable_config"].append(item["rel"])
+    log.save()
+    return out
+
+
+# --------------------------------------------------------------------------- undo
+
+
+def _undo_refs(e: dict, out: dict) -> None:
+    """Phase e for one git-refs entry."""
+    repo, prefix, before = e.get("repo"), e.get("prefix"), e.get("refs_before")
+
+    def skip(reason: str) -> None:
+        out["refs_skipped"].append({"repo": repo, "prefix": prefix, "reason": reason})
+
+    if not isinstance(repo, str) or not isinstance(prefix, str) or not isinstance(before, dict):
+        return skip("malformed")
+    if (not prefix.startswith(_IMPORT_REF_PREFIX) or not prefix.endswith("/") or ".." in prefix
+            or len(prefix) <= len(_IMPORT_REF_PREFIX) + 1):
+        return skip("not-an-import-prefix")  # the log is a file anyone can edit
+    if not os.path.isdir(lp(repo)):
+        return skip("repo-missing")
+    if gitops.is_long(repo):
+        return skip("long-path")  # ruling R27: git cannot run there
+    now = gitops.list_refs(Path(repo), prefix.rstrip("/"))
+    if now is None:
+        out["errors"].append({"repo": repo, "error": f"git cannot list the refs under {prefix}"})
+        return
+    now = {ref: sha for ref, sha in now.items() if ref.startswith(prefix)}
+    want = {ref: sha for ref, sha in before.items()
+            if isinstance(ref, str) and ref.startswith(prefix) and isinstance(sha, str) and _SHA_RE.fullmatch(sha)}
+    for ref in sorted(now):
+        if ref not in want:
+            args, done = ("update-ref", "-d", ref, now[ref]), out["refs_deleted"]
+        elif now[ref] != want[ref]:
+            args, done = ("update-ref", ref, want[ref], now[ref]), out["refs_reset"]
+        else:
+            continue
+        r = gitops.git(*args, cwd=Path(repo), check=False)
+        if r.returncode == 0:
+            done.append(ref)
+        else:
+            out["errors"].append({"repo": repo, "ref": ref,
+                                  "error": (r.stderr or "").strip() or f"git exit {r.returncode}"})
+
+
+def undo_import(env: Env, import_id: str) -> dict:
+    """Reverse an import from its log, in the phases of the module docstring.
+
+    Returns {import_id, complete, removed, removed_git_dirs, changed, tmp_removed, removed_dirs,
+    kept_dirs, restored, conflicts, skipped_missing_backups, refs_deleted, refs_reset,
+    refs_skipped, history_lines_left, errors, log}. removed, removed_dirs, skipped_missing_backups
+    and history_lines_left are counts (removed: files deleted one by one; a removed .git is listed
+    in removed_git_dirs instead); conflicts are {path, backup}; refs_skipped are
+    {repo, prefix, reason}; errors are {path or repo, error}. complete is False when an error left
+    something undone; the log is then not marked undone, and undo can be run again.
+
+    Raises UndoError when the import is unknown or already undone.
+    """
+    log = _ImportLog(env, import_id)
+    entries = log.entries
+    out: dict = {"import_id": import_id, "complete": False, "removed": 0, "removed_git_dirs": [], "changed": [],
+                 "tmp_removed": [], "removed_dirs": 0, "kept_dirs": [], "restored": [], "conflicts": [],
+                 "skipped_missing_backups": 0, "refs_deleted": [], "refs_reset": [], "refs_skipped": [],
+                 "history_lines_left": 0, "errors": [], "log": str(log.path)}
+    errors = out["errors"]
+    creates = [e for e in entries if e.get("op") == "create" and isinstance(e.get("path"), str)]
+    created_dirs = [d for d in log.data.get("created_dirs") or [] if isinstance(d, str)]
+
+    # a. creates, newest first; a .git the import made goes as a whole.
+    git_dirs = _created_git_dirs(created_dirs, creates)
+    for e in reversed(creates):
+        path = e["path"]
+        if any(_under(path, g) for g in git_dirs) or not os.path.lexists(lp(path)):
+            continue
+        try:
+            if not _matches(e):
+                out["changed"].append(path)
+                continue
+            _unlink(path)
+        except OSError as ex:
+            errors.append({"path": path, "error": _describe(ex)})
+            continue
+        out["removed"] += 1
+    for g in git_dirs:
+        if not os.path.lexists(lp(g)):
+            continue
+        _remove_tree(Path(g))
+        if os.path.lexists(lp(g)):
+            errors.append({"path": g, "error": "the folder could not be removed completely"})
+        else:
+            out["removed_git_dirs"].append(g)
+
+    # b. temp files left beside atomic creates by a hard stop.
+    since = _started_ns(log.data)
+    for e in reversed(creates):
+        if not e.get("atomic") or since is None:
+            continue
+        tmp = Path(e["path"]).with_suffix(".tmp")  # jsonl.rewrite_jsonl's temp name
+        try:
+            st = os.stat(lp(tmp), follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_mtime_ns < since - _TMP_SLACK_NS:
+            continue
+        try:
+            _unlink(tmp)
+        except OSError as ex:
+            errors.append({"path": str(tmp), "error": _describe(ex)})
+            continue
+        out["tmp_removed"].append(str(tmp))
+
+    # c. created folders that are empty now, deepest first (a folder may be listed twice).
+    unique: dict[str, str] = {}
+    for d in reversed(created_dirs):
+        unique.setdefault(_key(d), d)
+    for d in sorted(unique.values(), key=lambda d: len(Path(d).parts), reverse=True):
+        try:
+            os.rmdir(lp(d))
+        except FileNotFoundError:
+            continue
+        except OSError as ex:
+            if _not_empty(d):
+                out["kept_dirs"].append(d)
+            else:
+                errors.append({"path": d, "error": _describe(ex)})
+            continue
+        out["removed_dirs"] += 1
+
+    # d. backups, newest first.
+    for e in reversed(entries):
+        path, backup = e.get("path"), e.get("backup")
+        if e.get("op") != "backup" or not isinstance(path, str) or not isinstance(backup, str):
+            continue
+        if not os.path.lexists(lp(backup)):
+            out["skipped_missing_backups"] += 1  # logged, never made
+            continue
+        if os.path.lexists(lp(path)):
+            out["conflicts"].append({"path": path, "backup": backup})
+            continue
+        try:
+            os.makedirs(lp(Path(path).parent), exist_ok=True)
+            _move(Path(backup), Path(path))
+        except OSError as ex:
+            errors.append({"path": path, "error": _describe(ex)})
+            continue
+        out["restored"].append(path)
+
+    # e. git refs; f. history lines.
+    for e in reversed(entries):
+        if e.get("op") == "git-refs":
+            _undo_refs(e, out)
+        elif e.get("op") == "history-append" and isinstance(e.get("count"), int):
+            out["history_lines_left"] += e["count"]
+
+    # g. the log.
+    out["complete"] = not errors
+    if errors:
+        log.data["undo_errors"] = errors
+    else:
+        log.data.pop("undo_errors", None)
+        log.data["undone"] = True
+        log.data["undone_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    log.save()
+    if not errors:
+        try:
+            os.rmdir(lp(log.backups))  # empty once every backup is back; kept when one is not
+        except OSError:
+            pass
+    return out
