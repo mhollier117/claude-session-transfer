@@ -904,6 +904,30 @@ def test_dest_casing_canonical(machine, tmp_path):
     assert load_log(r)["dest"] == str(D)
 
 
+def test_log_lists_a_folder_made_again_after_its_backup(tmp_path):
+    """Undo frees a backed-up folder's path by removing created_dirs before restoring backups, so a
+    folder moved to a backup and made again by a later create must be listed again."""
+    log = importer_mod._Log(tmp_path / "imports" / "x", {"import_id": "x"})
+    d = tmp_path / "data" / "sess"
+
+    def make(name: str):
+        def run() -> str:
+            os.makedirs(d, exist_ok=True)
+            write(d / name, name)
+            return "h"
+        return run
+
+    log.creates([importer_mod._Job(d / "a.txt", make("a.txt"), {"kind": "t"})])
+    assert log.data["created_dirs"] == [str(tmp_path / "data"), str(d)]
+    backup = log.backup(d)
+    log.creates([importer_mod._Job(d / "b.txt", make("b.txt"), {"kind": "t"})])
+
+    assert log.data["created_dirs"] == [str(tmp_path / "data"), str(d), str(d)]
+    assert (backup / "a.txt").is_file() and (d / "b.txt").is_file()
+    saved = json.loads((tmp_path / "imports" / "x" / "log.json").read_text(encoding="utf-8"))
+    assert [e["op"] for e in saved["entries"]] == ["create", "backup", "create"]
+
+
 def test_keep_staging(machine, tmp_path, monkeypatch):
     a, b = machine("a"), machine("b")
     launch = project(tmp_path)

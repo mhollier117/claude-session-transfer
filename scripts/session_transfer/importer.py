@@ -41,6 +41,19 @@ Entries, in the order their actions ran:
 On failure the log is trimmed to what exists: entries of files never written, backups never made
 and folders never created are removed. The error is recorded and ImportFailed is raised with the
 import id. Nothing is rolled back automatically; `undo` (Task 11) does that from the log.
+
+Undo order. A replace moves whole folders (the session folder, file-history/<sid>, tasks/<sid>) to
+backups, and creates then make them again at the same paths. A folder cannot be renamed onto an
+existing one, so undo must run in phases, not as one interleaved reverse walk:
+
+1. creates, newest first: delete the file if its hash still matches (sha256, or `expected` when
+   sha256 is null); otherwise keep it and report it as changed;
+2. created_dirs, in reverse list order (deepest first): remove each one that is empty;
+3. backups, newest first: move each backup back to its path (a path still taken is a conflict to
+   report: a changed create was kept there);
+4. git-refs: gitops.delete_refs(repo, prefix). history-append lines are left.
+
+This order restores a replace import exactly (checked against a file, byte and folder snapshot).
 """
 
 from __future__ import annotations
@@ -248,6 +261,10 @@ class _Log:
         self.save()
         os.makedirs(lp(self.backups), exist_ok=True)
         _move(path, dst)
+        # A folder moved away and made again by a later create must be listed in created_dirs, or
+        # undo could not free its path to restore the backup.
+        k = _key(path)
+        self._known = {x for x in self._known if x != k and not x.startswith(k + "\\")}
         return dst
 
     def git_refs(self, repo: Path, prefix: str) -> dict:
