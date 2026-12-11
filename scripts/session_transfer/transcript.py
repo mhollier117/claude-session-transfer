@@ -66,6 +66,8 @@ _TRIM = ".,;:)"
 # that starts a turn of its own without a human sending anything.
 _NOTICE = "<task-notification>"
 _CAVEAT = "<local-command-caveat>"  # opens a local-command turn (/exit, /rename, ...), ruling R42
+_COMMAND_NAME = "<command-name>"  # a local command's own record starts with it; a skill's starts <command-message>
+_COMMAND_OUTPUT = ("<local-command-stdout>", "<local-command-stderr>")
 _EXPORT_SKILL = "session-export"  # Skill input "session-transfer:session-export" or "session-export"
 _EXPORT_COMMAND = re.compile(r"<command-name>/?[\w:.-]*session-export</command-name>", re.IGNORECASE)
 _NOTICE_TOOL_USE = re.compile(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>")
@@ -441,13 +443,25 @@ def _starts_turn(obj: dict) -> bool:
     return (isinstance(pid, str) and pid != "") or any(t.strip() for t in _texts(obj))
 
 
-def _opens_local_command(obj: dict) -> bool:
-    """The isMeta caveat that opens a local-command turn (R42): its string content, or first text block,
-    starts with <local-command-caveat>."""
-    if obj.get("type") != "user" or obj.get("isMeta") is not True:
-        return False
+def _local_command_part(obj: dict) -> str | None:
+    """Which record of a local command (/exit, /copy, /rename, ...) a user record is (R42), judged by how its
+    string content, or first text block, starts:
+
+    - "caveat": the isMeta <local-command-caveat> record written before the command;
+    - "command": the <command-name> record (with <command-message> and <command-args>);
+    - "output": a <local-command-stdout> or <local-command-stderr> record.
+
+    None for anything else, bash mode's <bash-input> and <bash-stdout> records included.
+    """
+    if obj.get("type") != "user" or obj.get("isSidechain") is True:
+        return None
     texts = _texts(obj)
-    return bool(texts) and texts[0].lstrip().startswith(_CAVEAT)
+    text = texts[0].lstrip() if texts else ""
+    if obj.get("isMeta") is True:
+        return "caveat" if text.startswith(_CAVEAT) else None
+    if text.startswith(_COMMAND_NAME):
+        return "command"
+    return "output" if text.startswith(_COMMAND_OUTPUT) else None
 
 
 def _own_notice(obj: dict, tool_uses: set[str]) -> bool:
@@ -498,10 +512,14 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | No
     A record without a readable time counts as after exported_at: an unstamped prompt may be later work,
     and a smaller tail can only make the import copy rather than replace.
 
-    A local-command turn (R42: a turn whose first record is an isMeta user record starting with
-    <local-command-caveat>, as /exit, /rename or a plugin's /reload-plugins write) is not later work: all
-    records with its promptId, the <command-name> and <local-command-stdout> records included, are tail
-    and never end it. The next turn is judged as usual.
+    A local command after the export (R42: /exit, /copy, /rename, a plugin's /reload-plugins) is not later
+    work. In a local-command turn, one whose first record is the isMeta <local-command-caveat> record, the
+    command's own records are tail and never end it: the caveat, the <command-name> record that directly
+    follows a caveat of that turn, and <local-command-stdout> / <local-command-stderr> records. Nothing else
+    is exempt, even with the turn's promptId, because Claude Code reuses that promptId for what comes next:
+    the user's next message (typed or queued), another task's completion notice, and the work that
+    follows. Those are judged as above, and so are a bash-mode command (<bash-input>, <bash-stdout>, an
+    interrupt marker), a /compact summary and a skill command queued behind the local command.
 
     Without a readable exported_at (an older note), the tail is the export prompt's turn: up to the
     next user record with another promptId, or, without export_prompt_id, the next human prompt.
@@ -512,6 +530,7 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | No
     tool_uses: set[str] = set()  # ids of the tail's tool calls
     turns: set[str] = set()  # every promptId seen so far
     local_turns: set[str] = set()  # those whose first record is a local-command caveat (R42)
+    announced: str | None = None  # the promptId of the caveat, when the last user record was one
     started = False
     for _, raw, obj in iter_records(path):
         if not raw.endswith(b"\n"):
@@ -519,22 +538,27 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | No
         if obj is None:
             continue
         pid = obj.get("promptId") if obj.get("type") == "user" else None
-        if isinstance(pid, str) and pid and pid not in turns:
+        pid = pid if isinstance(pid, str) and pid else None
+        part = _local_command_part(obj)
+        if pid is not None and pid not in turns:
             turns.add(pid)
-            if _opens_local_command(obj):
+            if part == "caveat":
                 local_turns.add(pid)
+        # R42: a local command's own record. The caveat is a meta record, which never ends the tail.
+        own = pid in local_turns and (part == "output" or (part == "command" and announced == pid))
+        if obj.get("type") == "user" and obj.get("isSidechain") is not True:
+            announced = pid if part == "caveat" else None
         if not started:
             if needle not in raw or _uuid(obj) != export_prompt_uuid:
                 continue
             started = True
         elif after is not None:
             at = parse_timestamp(obj.get("timestamp"))
-            if (at is None or at > after) and pid not in local_turns and _ends_tail(obj, tool_uses):
+            if (at is None or at > after) and not own and _ends_tail(obj, tool_uses):
                 break
         elif obj.get("type") == "user":
             if export_prompt_id is not None:
-                pid = obj.get("promptId")
-                if isinstance(pid, str) and pid and pid != export_prompt_id:
+                if pid is not None and pid != export_prompt_id:
                     break
             elif is_real_user_prompt(obj):
                 break

@@ -806,6 +806,94 @@ def test_tail_keeps_local_command_turns(machine, tmp_path):
     assert tail_of(mixed, "s5") == tail
 
 
+def bash_mode(prefix, pid, command, result, minute, caveat=True):
+    """A bash-mode command (!cmd) as Claude Code writes it. With caveat (copied from 2.1.311): the isMeta caveat
+    first, <bash-input> (stamped when it was typed, so earlier), then the result. Without (copied from 2.1.292
+    and 2.1.304): <bash-input> opens the turn. All share one promptId."""
+    recs = [user(f"{prefix}-c", pid, PLUGIN_CAVEAT, isMeta=True, timestamp=at(minute, 20))] if caveat else []
+    recs.append(user(f"{prefix}-i", pid, f"<bash-input> {command}</bash-input>", timestamp=at(minute)))
+    recs.append(user(f"{prefix}-r", pid, result, timestamp=at(minute, 20)))
+    return recs
+
+
+INTERRUPTED = [{"type": "text", "text": "[Request interrupted by user]"}]
+
+
+def test_tail_exempts_only_a_local_commands_own_records(machine, tmp_path):
+    """R42 narrowed: in a local-command turn only the command's own records are exempt (the caveat, the
+    <command-name> record the caveat introduces, <local-command-stdout>/<local-command-stderr>). Any other
+    record that reuses the turn's promptId is judged as usual (R41). Shapes copied from real transcripts."""
+    head = dialogue_records()[:-4]
+    late = [notice("n2", "E", parent="a5", tool_use_id="t4", timestamp=at(9)),
+            {**assistant("a6", parent="n2"), "timestamp": at(9)}]
+    tail = EXPORT_DIALOGUE
+    sids = iter(range(100))
+
+    def tail_of(after: list[dict], before: list[dict] = late) -> set[str]:
+        _, p = sess(machine, tmp_path, head + before + after, sid=f"s{next(sids)}")
+        return export_tail_uuids(p, "p2", EXPORTED_AT)
+
+    def work(pid: str, minute: int) -> list[dict]:
+        return [{**assistant("w1", [tool_use("Edit", tool_id="tw", file_path="x")]), "timestamp": at(minute)},
+                user("w2", pid, [{"type": "tool_result", "tool_use_id": "tw", "content": "ok"}], timestamp=at(minute))]
+
+    exit_turn = local_command("x", "X", "exit", "See ya!", minute=11)
+    exit_tail = tail | {"x-c", "x-n", "x-o"}
+    # /exit, then another task's notice arrives with /exit's promptId (2.1.197, 2.1.308), then work.
+    other = notice("n3", "X", tool_use_id="toolu_other", timestamp=at(11, 1))
+    assert tail_of(exit_turn + [other] + work("X", 12)) == exit_tail
+    # ... but the export's own late notice stays tail there too (the usual exception).
+    own = notice("n2", "X", tool_use_id="t4", timestamp=at(11, 1))
+    assert tail_of(exit_turn + [own, {**assistant("a6", parent="n2"), "timestamp": at(12)}], before=[]) == exit_tail
+    # /login, then the next typed message is queued under /login's promptId (2.1.195).
+    typed = user("q9", "X", "now the docs", origin={"kind": "human"}, promptSource="queued", timestamp=at(11, 1))
+    assert tail_of(exit_turn + [typed] + work("X", 12)) == exit_tail
+    # A message typed mid-turn has no promptId at all (a queued_command attachment).
+    assert tail_of(exit_turn + [queued("q1", "now the docs", ts=at(12))] + work("X", 12)) == exit_tail
+
+    # Bash mode is never exempt. Caveat-opened and interrupted, then a queued message and Edit work under
+    # the same promptId (2.1.311): only the caveat (a meta record before the command) is tail.
+    typed = user("q9", "S", "it auto signed in with admin", origin={"kind": "human"}, promptSource="queued",
+                 timestamp=at(11, 21))
+    bang = bash_mode("b", "S", "pwsh -File deploy\\diag\\Test-Perms.ps1", INTERRUPTED, minute=11)
+    assert tail_of(bang + [typed] + work("S", 12)) == tail | {"b-c"}
+    # Caveat-opened, with output and nothing after it.
+    out = "<bash-stdout>Command was manually backgrounded by user with ID: bqrgotu6p.</bash-stdout>"
+    assert tail_of(bash_mode("b", "S", "pwsh -File x.ps1", out, minute=11)) == tail | {"b-c"}
+    # Opened by <bash-input>, no caveat (2.1.292).
+    plain = bash_mode("b", "S", "explorer", "<bash-stdout></bash-stdout><bash-stderr></bash-stderr>", minute=11,
+                      caveat=False)
+    assert tail_of(plain + [{**assistant("a9"), "timestamp": at(12)}]) == tail
+
+    # A <command-name> record is the command's own only right after the caveat. A prompt command (a skill)
+    # queued under the local command's promptId starts work, in either tag order.
+    copy = local_command("c", "Y", "copy", "Copied to clipboard (134 characters, 1 lines)", minute=11,
+                         caveat=PLUGIN_CAVEAT)
+    copy_tail = tail | {"c-c", "c-n", "c-o"}
+    loop = ("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n"
+            "<command-args>keep checking the build</command-args>")
+    body = user("sk", "Y", [{"type": "text", "text": "# /loop\n\nParse the input below."}], isMeta=True,
+                timestamp=at(12))
+    assert tail_of(copy + [user("q9", "Y", loop, timestamp=at(12)), body] + work("Y", 12)) == copy_tail
+    name_first = "<command-name>/loop</command-name>\n<command-message>loop</command-message>"
+    assert tail_of(copy + [user("q9", "Y", name_first, timestamp=at(12)), body] + work("Y", 12)) == copy_tail
+    # Two local commands under one promptId, each with its own caveat (2.1.212, 2.1.311): all tail.
+    model = local_command("m", "Y", "model", "Set model to Opus", minute=12)
+    assert tail_of(copy + model) == copy_tail | {"m-c", "m-n", "m-o"}
+    # <local-command-stderr> is output too.
+    failed = local_command("c", "Y", "copy", minute=11) + [
+        user("c-e", "Y", "<local-command-stderr>Error: nothing to copy</local-command-stderr>", timestamp=at(11))]
+    assert tail_of(failed) == tail | {"c-c", "c-n", "c-e"}
+    # /compact (2.1.117): the summary carries the command's promptId and is not exempt.
+    compact = local_command("k", "K", "compact", minute=11)
+    summary = user("k-s", "K", "This session is being continued from a previous conversation that ran out of "
+                   "context. The summary below covers the earlier portion of the conversation.",
+                   isCompactSummary=True, isVisibleInTranscriptOnly=True, timestamp=at(13))
+    done = user("k-o", "K", "<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>",
+                timestamp=at(13))
+    assert tail_of(compact + [summary, done]) == tail | {"k-c", "k-n"}
+
+
 def test_tail_ends_at_turn_start_without_prompt_ids(machine, tmp_path):
     """Older transcripts carry no promptId: a text prompt after exported_at still starts later work."""
     recs = [
