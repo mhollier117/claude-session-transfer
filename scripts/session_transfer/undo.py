@@ -27,12 +27,15 @@ a. creates, newest first. A present file is deleted when its sha256 matches. Wit
    saved right after each one; a newer one (a transcript resumed after a hard stop) is the user's.
    Any other present file is kept and reported as changed; a missing one is already undone.
    A `.git` folder the import created (it is in created_dirs) is removed whole at the end of this
-   phase when nobody committed in it (ruling R29): its ref files (HEAD, packed-refs, refs/**,
-   reftable/**) are exactly the ones the import wrote, unchanged. Changes elsewhere in it (the index
-   after `git status`, logs, new objects, config, hooks) do not keep it. Otherwise the whole `.git`
-   stays (kept_git_dirs), and so do the project files the import wrote in that repo's work tree
-   (kept), so the repo keeps its files, and so does any `.git` nested in that work tree. A `.git`
-   that was there before (the fetch case) is never removed;
+   phase when nobody committed in it (ruling R29, amended). That holds when every ref file in it,
+   at any depth (HEAD, packed-refs, refs/**, reftable/**, in modules/*/ and worktrees/*/ too, never
+   under logs/), is one the import wrote and, if present, still has its logged hash, and it has no
+   worktree folder the import did not make. A logged ref file that is missing is no change (a hard
+   stop inside the install batch). Changes elsewhere in it (the index after `git status`, logs, new
+   objects, config, hooks) do not keep it. Otherwise the whole `.git` stays (kept_git_dirs), and so
+   do the project files the import wrote in that repo's work tree (kept), so the repo keeps its
+   files, and so does any `.git` nested in that work tree. A `.git` that was there before (the
+   fetch case) is never removed;
 b. temp files a hard stop left beside an atomic create (rewrite_jsonl's `<name>.tmp`), if modified
    since the import began. Only atomic creates: a `.tmp` beside a project file may be the user's;
 c. created_dirs that are now empty, deepest first; a folder still holding something stays and is
@@ -46,8 +49,21 @@ e. git refs (ruling R25): under the logged prefix only, refs missing from refs_b
 f. history.jsonl lines are left, by design, and counted;
 g. the log is marked `undone: true`, and a second undo is refused (UndoError "already-undone").
 
-Every phase skips what is already undone. An undo that met an error (a file held open by another
-program, git failing) therefore leaves the log not undone, and can simply be run again.
+An undo that met an error (a file held open by another program, git failing) leaves the log not
+undone, and can be run again. That is safe because its progress is durable (ruling R31):
+- phase a records each create's outcome on its entry (`undo`: removed, missing, changed or kept)
+  and the log is saved before phase d;
+- phase d marks each backup "restoring" (saved) before its move and "restored" (saved) after;
+- a re-run skips every entry with an outcome, settles a "restoring" one from what is on disk
+  (backup there, path free: move it; path there, backup gone: restored; both there: conflict), and
+  never deletes a create or removes a created folder at or below a restored or never-made backup.
+Without this, a re-run could not tell an original that the first run put back from the import's
+file at the same path, and a round trip has many byte-identical ones.
+
+Known limit (Minor, deferred by the review): two fetches with the same label must be undone newest
+first. If the older one is undone first, it puts the prefix back as it was before both. The newer
+one's undo then moves any ref that existed before both fetches to the value the older fetch gave
+it, because that value is in the newer one's refs_before.
 
 The first time apply-incoming or undo saves a log, it records the importer's last save time as
 `import_saved_ns` (the file's modified time before that), so R30 measures against the importer's
@@ -237,29 +253,58 @@ def _git_rel_parts(path: str, git_dir: str) -> list[str]:
 
 
 def _is_ref_file(parts: list[str]) -> bool:
-    """R29: HEAD, packed-refs, refs/** or reftable/** inside a .git (parts casefolded)."""
-    return (len(parts) == 1 and parts[0] in _REF_FILES) or (len(parts) > 1 and parts[0] in _REF_DIRS)
+    """R29 (amended): a ref file at any depth in a .git, so in modules/<name>/ and worktrees/<name>/
+    too: HEAD or packed-refs, or anything under a refs/ or reftable/ folder; never anything under
+    a logs/ folder (reflogs). parts: the path below the .git, casefolded."""
+    for p in parts[:-1]:
+        if p in _REF_DIRS:
+            return True
+        if p == "logs":
+            return False
+    return parts[-1] in _REF_FILES
 
 
-def _git_refs_changed(git_dir: str, creates: list[dict], saved_ns: int) -> bool:
-    """R29: True unless the .git's ref files are exactly the ones the import wrote, unchanged."""
+def _git_refs_changed(git_dir: str, creates: list[dict]) -> bool:
+    """R29 (amended): has anyone committed in this .git since the import? True when it holds a ref
+    file the import did not write, a ref file whose content differs from the hash logged for it, or
+    a worktree folder (in any worktrees/ folder) the import did not make. A logged ref file that is
+    missing is no change: a hard stop inside the install batch leaves later ones unwritten."""
+    gk = _key(git_dir)
     logged: dict[str, dict] = {}
+    logged_dirs: set[str] = set()
     for e in creates:
-        if e.get("kind") == "git" and _under(e["path"], git_dir) and _is_ref_file(_git_rel_parts(e["path"], git_dir)):
-            logged[_key(e["path"])] = e
+        if e.get("kind") != "git" or not _under(e["path"], git_dir):
+            continue
+        k = _key(e["path"])
+        if _is_ref_file(_git_rel_parts(e["path"], git_dir)):
+            logged[k] = e
+        d = os.path.dirname(k)
+        while d.startswith(gk + "\\") and d not in logged_dirs:
+            logged_dirs.add(d)
+            d = os.path.dirname(d)
     for e in logged.values():
+        path = e["path"]
+        if not os.path.lexists(lp(path)):
+            continue
+        want = e.get("sha256") or e.get("expected")
         try:
-            if not _matches(e, saved_ns):
+            if not os.path.isfile(lp(path)) or _sha256(path) != want:
                 return True
         except OSError:
             return True
-    present = [os.path.join(git_dir, name) for name in ("HEAD", "packed-refs")
-               if os.path.lexists(lp(os.path.join(git_dir, name)))]
     base = lp(git_dir)
-    for d in _REF_DIRS:
-        for dirpath, _dirs, names in os.walk(os.path.join(base, d)):
-            present.extend(os.path.join(git_dir, os.path.relpath(os.path.join(dirpath, n), base)) for n in names)
-    return any(_key(p) not in logged for p in present)
+    for dirpath, dirnames, names in os.walk(base):
+        rel = os.path.relpath(dirpath, base)
+        parts = [] if rel == "." else [p.casefold() for p in rel.split("\\")]
+        if not any(p in _REF_DIRS for p in parts):
+            dirnames[:] = [d for d in dirnames if d.casefold() != "logs"]  # reflogs: never refs
+            if parts and parts[-1] == "worktrees":
+                if any(_key(os.path.join(git_dir, rel, d)) not in logged_dirs for d in dirnames):
+                    return True  # a worktree added since the import
+        for n in names:
+            if _is_ref_file(parts + [n.casefold()]) and _key(os.path.join(git_dir, rel, n)) not in logged:
+                return True
+    return False
 
 
 def _created_git_dirs(created_dirs: list[str], creates: list[dict]) -> list[str]:
@@ -447,44 +492,76 @@ def undo_import(env: Env, import_id: str) -> dict:
                  "errors": [], "log": str(log.path)}
     errors = out["errors"]
     creates = [e for e in entries if e.get("op") == "create" and isinstance(e.get("path"), str)]
+    backups = [e for e in entries if e.get("op") == "backup" and isinstance(e.get("path"), str)
+               and isinstance(e.get("backup"), str)]
     created_dirs = [d for d in log.data.get("created_dirs") or [] if isinstance(d, str)]
+    # R31 (d): paths that hold their original again (a backup marked restored), or never lost it
+    # (a backup that is gone: logged, never made). Nothing at or below them is the import's.
+    settled = [_key(e["path"]) for e in backups
+               if e.get("undo") == "restored" or not os.path.lexists(lp(e["backup"]))]
 
-    # a. creates, newest first; a .git the import made goes as a whole, unless someone committed
-    # in it: then it stays, and so do the project files of its work tree (R29).
+    def at_or_under(p: str, keys: list[str]) -> bool:
+        k = _key(p)
+        return any(k == s or k.startswith(s + "\\") for s in keys)
+
+    def at_settled(p: str) -> bool:
+        return bool(settled) and at_or_under(p, settled)
+
+    # a. creates, newest first. Each outcome is recorded on its entry (R31): a re-run skips it.
+    # A .git the import made goes as a whole, unless someone committed in it: then it stays, and so
+    # do the project files of its work tree (R29). A .git kept once stays kept.
     git_dirs = _created_git_dirs(created_dirs, creates)
     kept_roots = []
     for g in git_dirs:
-        if os.path.lexists(lp(g)) and _git_refs_changed(g, creates, saved_ns):
+        sticky = any(e.get("undo") == "kept" and _under(e["path"], g) for e in creates)
+        if os.path.lexists(lp(g)) and (sticky or _git_refs_changed(g, creates)):
             out["kept_git_dirs"].append({"path": g, "reason": _KEPT_GIT})
             kept_roots.append(str(Path(g).parent))
     for g in git_dirs:  # a repo nested in a kept repo's work tree stays with it
         if os.path.lexists(lp(g)) and str(Path(g).parent) not in kept_roots and any(_under(g, r) for r in kept_roots):
             out["kept_git_dirs"].append({"path": g, "reason": _INSIDE_KEPT})
     kept_roots += [str(Path(k["path"]).parent) for k in out["kept_git_dirs"] if k["reason"] == _INSIDE_KEPT]
+    git_keys, root_keys = [_key(g) for g in git_dirs], [_key(r) for r in kept_roots]
     for e in reversed(creates):
-        path = e["path"]
-        if any(_under(path, g) for g in git_dirs) or not os.path.lexists(lp(path)):
+        path, done = e["path"], e.get("undo")
+        if done is not None:  # decided by an earlier run; still reported while the file is there
+            if done in ("changed", "kept") and e.get("kind") != "git" and os.path.lexists(lp(path)):
+                out[done].append(path)
             continue
-        if e.get("kind") == "project" and any(_under(path, r) for r in kept_roots):
+        if git_keys and at_or_under(path, git_keys):
+            continue  # decided with its .git, below
+        if at_settled(path) or not os.path.lexists(lp(path)):
+            e["undo"] = "missing"
+            continue
+        if e.get("kind") == "project" and root_keys and at_or_under(path, root_keys):
+            e["undo"] = "kept"
             out["kept"].append(path)
             continue
         try:
             if not _matches(e, saved_ns):
+                e["undo"] = "changed"
                 out["changed"].append(path)
                 continue
             _unlink(path)
         except OSError as ex:
             errors.append({"path": path, "error": _describe(ex)})
             continue
+        e["undo"] = "removed"
         out["removed"] += 1
     for g in git_dirs:
-        if not os.path.lexists(lp(g)) or str(Path(g).parent) in kept_roots:
+        inside = [e for e in creates if e.get("undo") is None and _under(e["path"], g)]
+        if str(Path(g).parent) in kept_roots:
+            for e in inside:
+                e["undo"] = "kept"
             continue
-        _remove_tree(Path(g))
         if os.path.lexists(lp(g)):
-            errors.append({"path": g, "error": "the folder could not be removed completely"})
-        else:
+            _remove_tree(Path(g))
+            if os.path.lexists(lp(g)):
+                errors.append({"path": g, "error": "the folder could not be removed completely"})
+                continue
             out["removed_git_dirs"].append(g)
+        for e in inside:
+            e["undo"] = "removed"
 
     # b. temp files left beside atomic creates by a hard stop.
     since = _started_ns(log.data)
@@ -505,13 +582,14 @@ def undo_import(env: Env, import_id: str) -> dict:
             continue
         out["tmp_removed"].append(str(tmp))
 
-    # c. created folders that are empty now, deepest first (a folder may be listed twice).
+    # c. created folders that are empty now, deepest first (a folder may be listed twice). Not a
+    # kept repo's folders (R29), nor one at or below a restored backup (an original, maybe empty).
     unique: dict[str, str] = {}
     for d in reversed(created_dirs):
         unique.setdefault(_key(d), d)
     for d in sorted(unique.values(), key=lambda d: len(Path(d).parts), reverse=True):
-        if any(_key(d) == _key(r) or _under(d, r) for r in kept_roots):
-            continue  # a kept repo's folders (R29): not removed, not listed one by one
+        if any(_key(d) == _key(r) or _under(d, r) for r in kept_roots) or at_settled(d):
+            continue
         try:
             os.rmdir(lp(d))
         except FileNotFoundError:
@@ -523,16 +601,40 @@ def undo_import(env: Env, import_id: str) -> dict:
                 errors.append({"path": d, "error": _describe(ex)})
             continue
         out["removed_dirs"] += 1
+    log.save()  # R31 (a): phase a's outcomes are on disk before any backup comes back
 
-    # d. backups, newest first.
-    for e in reversed(entries):
-        path, backup = e.get("path"), e.get("backup")
-        if e.get("op") != "backup" or not isinstance(path, str) or not isinstance(backup, str):
+    # d. backups, newest first, write-ahead (R31 b): marked "restoring" and saved, moved, then
+    # marked "restored". A "restoring" left by a hard stop is settled from what is on disk.
+    todo: list[dict] = []
+    for e in reversed(backups):
+        path, backup, state = e["path"], e["backup"], e.get("undo")
+        if state == "restored":
             continue
-        if not os.path.lexists(lp(backup)):
+        have_backup, have_path = os.path.lexists(lp(backup)), os.path.lexists(lp(path))
+        if state == "restoring":
+            if have_backup and not have_path:
+                todo.append(e)  # the move never happened: do it now
+            elif have_path and not have_backup:
+                e["undo"] = "restored"  # the move happened; its mark did not
+                out["restored"].append(path)
+            elif have_path:
+                out["conflicts"].append({"path": path, "backup": backup})
+            else:
+                out["skipped_missing_backups"] += 1
+            continue
+        if not have_backup:
             out["skipped_missing_backups"] += 1  # logged, never made
-            continue
-        if os.path.lexists(lp(path)):
+        elif have_path:
+            out["conflicts"].append({"path": path, "backup": backup})
+        else:
+            todo.append(e)
+    for e in todo:
+        e["undo"] = "restoring"
+    if todo:
+        log.save()
+    for e in todo:
+        path, backup = e["path"], e["backup"]
+        if os.path.lexists(lp(path)):  # taken since the check (by a restore before it)
             out["conflicts"].append({"path": path, "backup": backup})
             continue
         try:
@@ -541,8 +643,10 @@ def undo_import(env: Env, import_id: str) -> dict:
         except OSError as ex:
             errors.append({"path": path, "error": _describe(ex)})
             continue
+        e["undo"] = "restored"
         out["restored"].append(path)
-
+    if todo:
+        log.save()
     # e. git refs; f. history lines.
     for e in reversed(entries):
         if e.get("op") == "git-refs":

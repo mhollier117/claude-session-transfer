@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import session_transfer.importer as importer_mod
+import session_transfer.undo as undo_mod
 from session_transfer.env import canonical_path, lp
 from session_transfer.importer import ImportFailed, run_import
 from session_transfer.undo import UndoError, apply_incoming, undo_import
@@ -217,7 +218,11 @@ def test_undo_restores_replaced_session(machine, tmp_path):
     assert u["skipped_missing_backups"] == 0 and u["history_lines_left"] == 0
     assert u["removed_dirs"] > 0 and u["kept_dirs"] == []
     after = load_log(r)
-    assert after["undone"] is True and after["entries"] == log["entries"]
+    assert after["undone"] is True
+    # R31: the entries are as logged, plus each one's recorded outcome.
+    assert [{k: v for k, v in e.items() if k != "undo"} for e in after["entries"]] == log["entries"]
+    assert {e["undo"] for e in creates(after)} == {"removed"}
+    assert {e["undo"] for e in after["entries"] if e["op"] == "backup"} == {"restored"}
 
 
 def test_undo_keeps_changed_files(machine, tmp_path):
@@ -660,3 +665,225 @@ def test_atomic_null_hash_deleted_only_if_untouched(machine, tmp_path, monkeypat
         assert u["changed"] == [str(transcript)] and transcript.is_file()
         assert u["conflicts"] == [{"path": str(transcript), "backup": backup}]
         assert Path(backup).is_file()
+
+# --------------------------------------------------------------------------- fix round 1
+
+
+@pytest.mark.parametrize("import_end", ["finished", "hard-stop", "outcomes-lost"])
+def test_rerun_after_an_error_keeps_restored_originals(machine, tmp_path, monkeypatch, import_end):
+    """R31: the first undo met an error (a file held open) but already put the replaced originals
+    back. The second run must not take them for the import's files (on a round trip many are byte
+    identical, and the hard-stopped transcript has no hash), nor remove a replaced folder that came
+    back empty, and ends exactly as before the import. "outcomes-lost": the creates' recorded
+    outcomes are gone from the log; the restored backups alone still protect the originals."""
+    a, z2, launch = rich_replace(machine, tmp_path)
+    for f in (a.claude_dir / "tasks" / SID).iterdir():
+        f.unlink()  # A's tasks folder is empty: replaced, made again by the import, restored empty
+    before = machine_state(a, tmp_path / "a")
+    if import_end == "hard-stop":
+        real = importer_mod.rewrite_jsonl
+
+        def die_after_rename(src, dst, pm, **kw):
+            stats = real(src, dst, pm, **kw)
+            if Path(dst).name == f"{SID}.jsonl":
+                raise Died()
+            return stats
+
+        monkeypatch.setattr(importer_mod, "rewrite_jsonl", die_after_rename)
+        monkeypatch.setattr(importer_mod._Log, "fail", lambda self, error: None)
+        with pytest.raises(Died):
+            run_import(a, z2, launch)
+    else:
+        run_import(a, z2, launch)
+    log = only_log(a)
+    held = next(e["path"] for e in creates(log) if e["kind"] == "incoming")
+
+    with open(held, "rb"):
+        first = undo_import(a, log["import_id"])
+    assert first["complete"] is False and [e["path"] for e in first["errors"]] == [held]
+    assert str(a.claude_dir / "tasks" / SID) in first["restored"]  # the originals are back already
+    if import_end == "outcomes-lost":
+        [log_path] = imports_of(a).glob("*/log.json")
+        data = json.loads(log_path.read_text(encoding="utf-8"))
+        for e in data["entries"]:
+            if e["op"] == "create":
+                e.pop("undo", None)
+        log_path.write_text(json.dumps(data), encoding="utf-8")
+
+    second = undo_import(a, log["import_id"])
+
+    assert second["complete"] is True and second["removed"] == 1 and second["changed"] == []
+    assert second["restored"] == [] and second["skipped_missing_backups"] == 0
+    assert machine_state(a, tmp_path / "a") == before
+
+
+def test_rerun_never_deletes_a_file_made_again_after_the_first_run(machine, tmp_path):
+    """R31 (a, c): a file the first run deleted, then made again by the user with the very same
+    bytes (an editor or git restoring it), is the user's now. Its recorded outcome makes the second
+    run skip it."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    r = run_import(b, export_zip(a, tmp_path), tmp_path / "b" / "work" / "proj")
+    D = canonical_path(tmp_path / "b" / "work" / "proj")
+    with open(D / "a.py", "rb"):
+        assert undo_import(b, r["import_id"])["complete"] is False
+    assert not (D / "sub" / "b.txt").exists()
+    write(D / "sub" / "b.txt", "bee")  # the same bytes the import wrote
+
+    u = undo_import(b, r["import_id"])
+
+    assert u["complete"] is True and u["removed"] == 1  # a.py only
+    assert (D / "sub" / "b.txt").read_bytes() == b"bee"
+
+
+def test_hard_stop_inside_restore_then_rerun(machine, tmp_path, monkeypatch):
+    """R31 (b, c): undo dies right after its first backup move, before that move is marked. The log
+    says "restoring" for every backup, and a re-run settles them from disk: exact restore."""
+    a, z2, launch = rich_replace(machine, tmp_path)
+    before = machine_state(a, tmp_path / "a")
+    r = run_import(a, z2, launch)
+    real = undo_mod._move
+
+    def move_then_die(src, dst):
+        real(src, dst)
+        raise Died()
+
+    monkeypatch.setattr(undo_mod, "_move", move_then_die)
+    with pytest.raises(Died):
+        undo_import(a, r["import_id"])
+    monkeypatch.setattr(undo_mod, "_move", real)
+    log = load_log(r)
+    marks = [e.get("undo") for e in log["entries"] if e["op"] == "backup"]
+    assert set(marks) == {"restoring"} and "undone" not in log
+    assert {e["undo"] for e in creates(log)} == {"removed"}
+
+    u = undo_import(a, r["import_id"])
+
+    assert u["complete"] is True and u["removed"] == 0 and u["changed"] == [] and u["conflicts"] == []
+    assert len(u["restored"]) == len(marks)
+    assert machine_state(a, tmp_path / "a") == before
+
+
+def installed_repo(machine, tmp_path, submodule: bool = False) -> tuple:
+    """A's project is a repo (with a submodule `mod` if asked); B imports it into a new folder,
+    so the import installs its .git: (b, report, dest, the import's project files)."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    if submodule:
+        upstream = init_repo(tmp_path / "upstream" / "lib", "lib content", "lib first")
+        git(launch, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "mod")
+        git(launch, "commit", "-q", "-m", "add submodule")
+    make_session(a, launch, SID)
+    r = run_import(b, export_zip(a, tmp_path), tmp_path / "b" / "work" / "proj")
+    D = canonical_path(tmp_path / "b" / "work" / "proj")
+    return b, r, D, [e["path"] for e in creates(load_log(r)) if e["kind"] == "project"]
+
+
+def test_undo_keeps_installed_git_after_a_submodule_commit(machine, tmp_path):
+    """R29 amended: a commit inside a submodule changes only .git/modules/mod/HEAD; the .git and
+    the work tree are kept, so the commit survives."""
+    b, r, D, project_files = installed_repo(machine, tmp_path, submodule=True)
+    assert any("\\modules\\mod\\" in e["path"] for e in creates(load_log(r)) if e["kind"] == "git")
+    git(D, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+    write(D / "mod" / "lib2.txt", "b's work")
+    git(D / "mod", "add", "lib2.txt")
+    git(D / "mod", "commit", "-q", "-m", "work on b inside the submodule")
+    sha = git(D / "mod", "rev-parse", "HEAD")
+
+    u = undo_import(b, r["import_id"])
+
+    assert u["kept_git_dirs"] == [{"path": str(D / ".git"), "reason": "new commits or refs since import"}]
+    assert u["removed_git_dirs"] == [] and sorted(u["kept"]) == sorted(project_files)
+    assert all(os.path.isfile(p) for p in project_files)
+    assert git(D / "mod", "cat-file", "-t", sha) == "commit" and u["complete"] is True
+
+
+def test_undo_keeps_installed_git_after_a_detached_worktree_commit(machine, tmp_path):
+    """R29 amended: a commit in a detached linked worktree changes only .git/worktrees/wt/HEAD (and
+    the worktree folder is new); the .git and the work tree are kept, so the commit survives."""
+    b, r, D, project_files = installed_repo(machine, tmp_path)
+    wt = tmp_path / "b" / "work" / "wt"
+    git(D, "worktree", "add", "-q", "--detach", str(wt))
+    write(wt / "new.txt", "b's work")
+    git(wt, "add", "new.txt")
+    git(wt, "commit", "-q", "-m", "work on b in a detached worktree")
+    sha = git(wt, "rev-parse", "HEAD")
+
+    u = undo_import(b, r["import_id"])
+
+    assert u["kept_git_dirs"] == [{"path": str(D / ".git"), "reason": "new commits or refs since import"}]
+    assert u["removed_git_dirs"] == [] and sorted(u["kept"]) == sorted(project_files)
+    assert git(wt, "cat-file", "-t", sha) == "commit" and u["complete"] is True
+
+
+def test_hard_stop_inside_git_install_then_undo(machine, tmp_path, monkeypatch):
+    """Important 3: a hard stop inside the .git install batch leaves logged ref files unwritten.
+    A missing ref file is no change, so undo removes the half-installed .git: exact restore."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    before = machine_state(b, tmp_path / "b")
+    real = importer_mod._copy_new
+    written: list = []
+
+    def die_midway(src, dst, mtime_ns=None):
+        if "\\.git\\" in str(dst):
+            if len(written) == 3:
+                raise Died()
+            written.append(dst)
+        return real(src, dst, mtime_ns)
+
+    monkeypatch.setattr(importer_mod, "_copy_new", die_midway)
+    monkeypatch.setattr(importer_mod._Log, "fail", lambda self, error: None)
+    with pytest.raises(Died):
+        run_import(b, z, dest)
+    log = only_log(b)
+    D = canonical_path(dest)
+    unwritten = [e["path"] for e in creates(log) if e["kind"] == "git" and not os.path.exists(e["path"])]
+    assert any("\\refs\\" in p for p in unwritten)  # logged ref files that were never written
+
+    u = undo_import(b, log["import_id"])
+
+    assert u["removed_git_dirs"] == [str(D / ".git")] and u["kept_git_dirs"] == [] and u["kept"] == []
+    assert u["complete"] is True and u["changed"] == []
+    assert machine_state(b, tmp_path / "b") == before
+
+def test_git_refs_changed_rules(tmp_path):
+    """R29 amended, rule by rule, on a synthetic .git the 'import' wrote (creates logged with hashes)."""
+    g = tmp_path / "proj" / ".git"
+    files = {"HEAD": "ref: refs/heads/main\n", "refs/heads/main": "a" * 40 + "\n", "index": "idx",
+             "logs/HEAD": "log", "modules/m/HEAD": "b" * 40 + "\n", "worktrees/wt/HEAD": "c" * 40 + "\n",
+             "worktrees/wt/gitdir": "C:/elsewhere/.git"}
+    logged = []
+    for rel, text in files.items():
+        p = write(g / rel, text)
+        logged.append({"op": "create", "path": str(p), "kind": "git", "sha256": sha256_of(p)})
+
+    def changed(creates=logged) -> bool:
+        return undo_mod._git_refs_changed(str(g), creates)
+
+    assert changed() is False
+    write(g / "index", "rewritten by git status")
+    write(g / "logs" / "HEAD", "a reflog line more")
+    write(g / "objects" / "ab" / "cdef", "a new loose object")
+    write(g / "config", "[core]")
+    assert changed() is False  # none of those are refs
+    os.unlink(g / "refs" / "heads" / "main")
+    assert changed() is False  # a logged ref file that is missing is no change (Important 3)
+    write(g / "refs" / "heads" / "main", "a" * 40 + "\n")
+    write(g / "modules" / "m" / "HEAD", "d" * 40 + "\n")
+    assert changed() is True  # a ref file at depth whose hash differs (a submodule commit)
+    write(g / "modules" / "m" / "HEAD", "b" * 40 + "\n")
+    write(g / "modules" / "m" / "refs" / "heads" / "x", "e" * 40 + "\n")
+    assert changed() is True  # a new ref file at depth
+    os.unlink(g / "modules" / "m" / "refs" / "heads" / "x")
+    write(g / "modules" / "m" / "logs" / "refs" / "heads" / "x", "reflog")
+    assert changed() is False  # under logs/: a reflog, not a ref
+    write(g / "packed-refs", "# pack-refs\n")
+    assert changed() is True  # a new packed-refs
+    os.unlink(g / "packed-refs")
+    write(g / "worktrees" / "wt2" / "gitdir", "C:/other/.git")
+    assert changed() is True  # a worktree folder the import did not make, even without a HEAD
