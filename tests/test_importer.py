@@ -1,0 +1,915 @@
+from __future__ import annotations
+
+import _winapi
+import json
+import os
+import subprocess
+import zipfile
+from pathlib import Path
+
+import pytest
+
+import session_transfer.importer as importer_mod
+from session_transfer.env import canonical_path, encode_folder_name, lp
+from session_transfer.exporter import ExportOptions, run_export
+from session_transfer.importer import ImportFailed, run_import
+from session_transfer.jsonl import DROP_TYPES, rewrite_jsonl
+from session_transfer.liveness import process_start_filetime
+from session_transfer.pathmap import PathMap
+from session_transfer.planner import build_plan
+
+from conftest import default_records, make_session
+
+SID = "11111111-2222-3333-4444-555555555555"
+SID2 = "22222222-3333-4444-5555-666666666666"
+TS = "2026-12-10T10:00:00.000Z"
+# autocrlf off: Git for Windows' system config turns it on, and a clone would then differ in bytes.
+IDENT = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false"]
+OLD_MTIME = 1_600_000_000_123_456_700  # 2020-09-13, a multiple of NTFS's 100 ns
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def git(cwd: Path, *args: str) -> str:
+    """Fixture helper: call git directly (ruling R5)."""
+    r = subprocess.run(["git", *IDENT, *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def init_repo(path: Path, content: str = "x", message: str = "first") -> Path:
+    """A repo whose every file is committed (a clean tree)."""
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    (path / "f.txt").write_text(content, encoding="utf-8")
+    git(path, "add", "-A")
+    git(path, "commit", "-q", "-m", message)
+    return path
+
+
+def clone(src: Path, dst: Path) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    git(dst.parent, "clone", "-q", str(src), str(dst))
+    return dst
+
+
+def write(path: Path, text: str = "x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+def project(tmp_path: Path, name: str = "myproj") -> Path:
+    launch = tmp_path / "a" / "work" / name
+    write(launch / "a.py", "print('a')\n")
+    write(launch / "sub" / "b.txt", "bee")
+    return canonical_path(launch)
+
+
+def tool_use(uuid: str, name: str, parent: str, sid: str = SID, **inp) -> dict:
+    return {"type": "assistant", "uuid": uuid, "parentUuid": parent, "sessionId": sid,
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"toolu_{uuid}", "name": name, "input": inp}]}}
+
+
+def turn(launch: Path, user_uuid: str, reply_uuid: str, parent: str, prompt_id: str, text: str,
+         sid: str = SID) -> list[dict]:
+    """A real user prompt and the assistant's reply."""
+    L = str(launch)
+    return [
+        {"type": "user", "uuid": user_uuid, "parentUuid": parent, "sessionId": sid, "cwd": L,
+         "promptId": prompt_id, "timestamp": TS, "message": {"role": "user", "content": text}},
+        {"type": "assistant", "uuid": reply_uuid, "parentUuid": user_uuid, "sessionId": sid, "cwd": L,
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}},
+    ]
+
+
+def two_turn_records(launch: Path, sid: str = SID) -> list[dict]:
+    """default_records, a finished second reply (u-4), then the 'export this' turn (u-5, u-6)."""
+    L = str(launch)
+    return default_records(launch, sid) + [
+        {"type": "assistant", "uuid": "u-4", "parentUuid": "u-3", "sessionId": sid, "cwd": L,
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}},
+    ] + turn(launch, "u-5", "u-6", "u-4", "p-2", "export this session", sid)
+
+
+def append_records(path: Path, records: list[dict]) -> None:
+    with open(lp(path), "ab") as f:
+        for r in records:
+            f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+
+
+def side_data(env, launch: Path, sid: str = SID) -> None:
+    """Claude data in every spec 3.11 location besides the transcript."""
+    L = str(launch)
+    folder = env.claude_dir / "projects" / encode_folder_name(L)
+    sdir = folder / sid
+    sub = {"type": "user", "uuid": "s-1", "parentUuid": None, "sessionId": sid, "cwd": L, "isSidechain": True,
+           "message": {"role": "user", "content": f"look at {L}\\a.py"}}
+    write(sdir / "subagents" / "agent-a1.jsonl", json.dumps(sub) + "\n")
+    write(sdir / "subagents" / "agent-a1.meta.json", json.dumps({"agentType": "general", "cwd": L}))
+    write(sdir / "tool-results" / "toolu_1.txt", f"output mentions {L}\\a.py")
+    write(sdir / "custom-title.json", '{"customTitle":"My session"}')
+    write(env.claude_dir / "file-history" / sid / "0123456789abcdef@v1", f"old a.py, once at {L}")
+    write(env.claude_dir / "todos" / f"{sid}-agent-{sid}.json",
+          json.dumps([{"content": f"edit {L}\\a.py", "status": "pending"}]))
+    write(env.claude_dir / "tasks" / sid / "1.json", json.dumps({"subject": "t", "description": f"see {L}"}))
+    write(env.claude_dir / "plans" / "bright-river.md", f"# plan\n- change {L}\\a.py\n")
+    write(env.claude_dir / "paste-cache" / "1ba319d9dbce3a9b.txt", "pasted text")
+    lines = [
+        {"display": "please read a.py", "pastedContents": {}, "timestamp": 1, "project": L, "sessionId": sid},
+        {"display": "[Pasted text #1]", "pastedContents": {"1": {"id": 1, "type": "text",
+         "contentHash": "1ba319d9dbce3a9b"}}, "timestamp": 2, "project": L, "sessionId": sid},
+    ]
+    with open(env.claude_dir / "history.jsonl", "ab") as f:
+        for x in lines:
+            f.write(json.dumps(x).encode("utf-8") + b"\n")
+
+
+def full_records(env, launch: Path, sid: str = SID) -> list[dict]:
+    """default_records plus a tool call naming the plan file, so the export picks it up."""
+    plan = env.claude_dir / "plans" / "bright-river.md"
+    return default_records(launch, sid) + [tool_use("u-7", "Write", "u-3", sid, file_path=str(plan),
+                                                    content="# plan")]
+
+
+def export_zip(env, tmp_path: Path, name: str = "s.zip", sid: str = SID, **kw) -> Path:
+    r = run_export(env, ExportOptions(session_id=sid, out=tmp_path / "zips" / name, **kw))
+    return Path(r["zip"])
+
+
+def member(zip_path: Path, name: str) -> bytes:
+    with zipfile.ZipFile(zip_path) as zf:
+        return zf.read(name)
+
+
+def manifest_of(zip_path: Path) -> dict:
+    return json.loads(member(zip_path, "manifest.json"))
+
+
+def records(path: Path) -> list[dict]:
+    with open(lp(path), "rb") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def folder_of(env, dest: Path) -> Path:
+    return env.claude_dir / "projects" / encode_folder_name(str(canonical_path(dest)))
+
+
+def load_log(report: dict) -> dict:
+    return json.loads(Path(report["log"]).read_text(encoding="utf-8"))
+
+
+def creates(log: dict) -> list[dict]:
+    return [e for e in log["entries"] if e["op"] == "create"]
+
+
+def tree(root: Path) -> dict[str, tuple]:
+    """Every folder and file below root, with sizes and modified times."""
+    out: dict[str, tuple] = {}
+    for dirpath, _dirs, files in os.walk(root):
+        out[dirpath] = ("dir", os.stat(dirpath).st_mtime_ns)
+        for f in files:
+            p = os.path.join(dirpath, f)
+            st = os.stat(p)
+            out[p] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def register_live(env, sid: str) -> None:
+    pid = os.getpid()
+    write(env.claude_dir / "sessions" / f"{pid}.json",
+          json.dumps({"pid": pid, "sessionId": sid, "cwd": "C:\\x",
+                      "procStart": str(process_start_filetime(pid))}))
+
+
+def resume(dest: Path, sid: str) -> str:
+    return f'cd "{dest}"; claude --resume {sid}'
+
+
+# --------------------------------------------------------------------------- a new session
+
+
+def test_import_new_session_resumable_layout(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    side_data(a, launch)
+    make_session(a, launch, SID, full_records(a, launch))
+    mem = folder_of(a, launch) / "memory"
+    write(mem / "MEMORY.md", "- [notes](notes.md)\n")
+    write(mem / "notes.md", f"the script is {launch}\\a.py\n")
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "My Proj é'x"  # spaces, an apostrophe, non-ASCII; not created yet
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    folder = folder_of(b, D)
+    assert r["status"] == "new" and r["session_action"] == "install" and r["sid"] == SID
+    assert r["resume_command"] == resume(D, SID)
+    assert r["verification"] == {"ok": True, "errors": []}
+    assert r["changed"] is True and r["dest"] == str(D)
+
+    # The transcript, where `claude --resume` looks for it, with every cwd rewritten.
+    t = folder / f"{SID}.jsonl"
+    recs = records(t)
+    assert {x["cwd"] for x in recs if "cwd" in x} == {str(D)}
+    assert {x["sessionId"] for x in recs if "sessionId" in x} == {SID}
+
+    # Project files and memory.
+    assert (D / "a.py").read_bytes() == b"print('a')\n" and (D / "sub" / "b.txt").read_bytes() == b"bee"
+    assert (folder / "memory" / "MEMORY.md").read_text(encoding="utf-8") == "- [notes](notes.md)\n"
+    assert (folder / "memory" / "notes.md").read_text(encoding="utf-8") == f"the script is {D}\\a.py\n"
+
+    # Claude side data, path-mapped where it is text.
+    sdir = folder / SID
+    sub = records(sdir / "subagents" / "agent-a1.jsonl")
+    assert sub[0]["cwd"] == str(D) and sub[0]["message"]["content"] == f"look at {D}\\a.py"
+    assert json.loads((sdir / "subagents" / "agent-a1.meta.json").read_text(encoding="utf-8"))["cwd"] == str(D)
+    assert (sdir / "tool-results" / "toolu_1.txt").read_text(encoding="utf-8") == f"output mentions {D}\\a.py"
+    assert (sdir / "custom-title.json").is_file()
+    # file-history backups are file contents: never rewritten.
+    fh = b.claude_dir / "file-history" / SID / "0123456789abcdef@v1"
+    assert fh.read_bytes() == f"old a.py, once at {launch}".encode("utf-8")
+    todo = json.loads((b.claude_dir / "todos" / f"{SID}-agent-{SID}.json").read_text(encoding="utf-8"))
+    assert todo[0]["content"] == f"edit {D}\\a.py"
+    task = json.loads((b.claude_dir / "tasks" / SID / "1.json").read_text(encoding="utf-8"))
+    assert task["description"] == f"see {D}"
+    assert (b.claude_dir / "plans" / "bright-river.md").read_text(encoding="utf-8") == f"# plan\n- change {D}\\a.py\n"
+    assert (b.claude_dir / "paste-cache" / "1ba319d9dbce3a9b.txt").read_bytes() == b"pasted text"
+    hist = records(b.claude_dir / "history.jsonl")
+    assert [(h["sessionId"], h["timestamp"], h["project"]) for h in hist] == [(SID, 1, str(D)), (SID, 2, str(D))]
+
+    # The log: R7's order, the transcript last, every create hashed, staging gone.
+    log = load_log(r)
+    assert Path(r["log"]) == b.claude_dir / "session-transfer" / "imports" / r["import_id"] / "log.json"
+    assert (log["import_id"], log["dest"], log["sid"], log["new_sid"]) == (r["import_id"], str(D), SID, None)
+    assert log["zip"] == str(z) and log["finished"] is True
+    kinds = [e.get("kind") if e["op"] == "create" else e["op"] for e in log["entries"]]
+    order = ["project", "session", "file-history", "todos", "tasks", "plans", "paste-cache", "memory",
+             "history-append", "transcript"]
+    assert [k for k in order if k in kinds] == order
+    assert sorted(kinds, key=order.index) == kinds  # never out of order
+    assert kinds[-1] == "transcript"
+    for e in creates(log):
+        assert e["sha256"] is not None and os.path.isfile(lp(e["path"]))
+    assert str(D) in log["created_dirs"]
+    assert not (b.staging_root / r["import_id"]).exists()
+
+
+def test_import_rewrites_home_and_relocations(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    ext = write(tmp_path / "a" / "outside" / "ref.txt", "reference")
+    old_tool_result = folder_of(a, launch) / SID / "tool-results" / "toolu_1.txt"
+    recs = default_records(launch, SID) + [
+        tool_use("u-7", "Read", "u-3", file_path=str(a.home / "notes.txt")),
+        tool_use("u-8", "Read", "u-7", file_path=str(ext)),
+        tool_use("u-9", "Bash", "u-8", command=f"cat {ext.as_posix()} > {launch.as_posix()}/copy.txt"),
+        tool_use("u-10", "Read", "u-9", file_path=str(old_tool_result)),
+    ]
+    make_session(a, launch, SID, recs)
+    z = export_zip(a, tmp_path, include_external=[ext])
+    dest = tmp_path / "b" / "work" / "proj"
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert r["verification"]["ok"] is True
+    assert (D / "session-files" / "ref.txt").read_bytes() == b"reference"
+    got = {x["uuid"]: x for x in records(folder_of(b, D) / f"{SID}.jsonl") if "uuid" in x}
+
+    def inp(u: str) -> dict:
+        return got[u]["message"]["content"][0]["input"]
+
+    assert inp("u-7")["file_path"] == str(b.home / "notes.txt")
+    assert inp("u-8")["file_path"] == str(D / "session-files" / "ref.txt")
+    assert inp("u-9")["command"] == f"cat {(D / 'session-files' / 'ref.txt').as_posix()} > {D.as_posix()}/copy.txt"
+    assert inp("u-10")["file_path"] == str(folder_of(b, D) / SID / "tool-results" / "toolu_1.txt")
+    # A thinking block is signed: it keeps the old path, byte for byte.
+    thinking = got["u-2"]["message"]["content"][0]
+    assert thinking == {"type": "thinking", "thinking": f"I should open {launch}\\a.py", "signature": "SIG-abc=="}
+
+
+def test_import_drops_machine_records(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    extra = [{"type": t, "sessionId": SID} for t in ("api-request", "api-request-blob", "dev-mods",
+                                                     "history-suppression")]
+    recs = default_records(launch, SID) + extra
+    make_session(a, launch, SID, recs)
+    z = export_zip(a, tmp_path)
+
+    r = run_import(b, z, tmp_path / "b" / "work" / "proj")
+
+    out = records(folder_of(b, tmp_path / "b" / "work" / "proj") / f"{SID}.jsonl")
+    assert not any(x.get("type") in DROP_TYPES for x in out)
+    assert len(out) == len(recs) - 7  # session-owner, bridge-session, api-request-shape and the four above
+    assert {x["type"] for x in out} == {"user", "assistant", "file-history-snapshot", "custom-title",
+                                        "last-prompt"}
+    assert r["transcript"]["dropped"] == 7 and r["verification"]["ok"] is True
+
+
+# --------------------------------------------------------------------------- project files
+
+
+def test_import_conflicts_write_incoming(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    write(dest / "a.py", "print('changed on b')\n")
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert (D / "a.py").read_bytes() == b"print('changed on b')\n"  # never overwritten
+    assert (D / "a.py.incoming").read_bytes() == b"print('a')\n"
+    assert (D / "sub" / "b.txt").read_bytes() == b"bee"
+    assert r["incoming_files"] == ["a.py"]
+    entry = next(e for e in creates(load_log(r)) if e["path"] == str(D / "a.py.incoming"))
+    assert entry["kind"] == "incoming" and entry["original"] == str(D / "a.py") and entry["rel"] == "a.py"
+    assert not any(e["path"] == str(D / "a.py") for e in load_log(r)["entries"])
+    assert r["verification"]["ok"] is True
+
+
+def test_import_mtime_restored(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    os.utime(launch / "a.py", ns=(OLD_MTIME, OLD_MTIME))
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    write(dest / "sub" / "b.txt", "different")  # its incoming copy keeps the source's time too
+    want = {f["path"]: f["mtime_ns"] for f in manifest_of(z)["files"]}
+
+    run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert os.stat(D / "a.py").st_mtime_ns == OLD_MTIME == want["project/a.py"]
+    assert os.stat(D / "sub" / "b.txt.incoming").st_mtime_ns == want["project/sub/b.txt"]
+
+
+# --------------------------------------------------------------------------- git
+
+
+def test_import_git_install_then_status_clean(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    assert git(launch, "status", "--porcelain") == ""
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert git(D, "status", "--porcelain") == ""
+    assert git(D, "rev-parse", "HEAD") == git(launch, "rev-parse", "HEAD")
+    assert [(g["rel"], g["action"]) for g in r["git"]] == [(".", "install")]
+    git_files = [f for f in manifest_of(z)["files"] if f["path"].startswith("project/.git/")]
+    logged = [e for e in creates(load_log(r)) if e["kind"] == "git"]
+    assert len(logged) == len(git_files) > 0
+    assert r["verification"]["ok"] is True
+
+
+def test_import_git_fetch_into_clone(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    first = git(launch, "rev-parse", "HEAD")
+    dest = canonical_path(clone(launch, tmp_path / "b" / "work" / "clone"))  # cloned before A's new work
+    write(launch / "f.txt", "changed on a")
+    git(launch, "commit", "-q", "-am", "second")
+    git(launch, "branch", "feature")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+
+    r = run_import(b, z, dest, label="Ann K")
+
+    g = r["git"][0]
+    assert (g["rel"], g["action"], g["prefix"]) == (".", "fetch", "refs/remotes/import-Ann-K/")
+    assert {"refs/remotes/import-Ann-K/main", "refs/remotes/import-Ann-K/feature"} <= set(g["refs"])
+    assert git(dest, "rev-parse", "refs/remotes/import-Ann-K/main") == git(launch, "rev-parse", "main")
+    assert git(dest, "rev-parse", "main") == first  # b's own branch is not touched
+    log = load_log(r)
+    assert {"op": "git-refs", "repo": str(dest), "prefix": "refs/remotes/import-Ann-K/"} in log["entries"]
+    # The incoming .git is never written into the clone; a differing file comes in beside the original.
+    assert not any(e["kind"] == "git" for e in creates(log))
+    assert (dest / "f.txt").read_text(encoding="utf-8") == "x"
+    assert (dest / "f.txt.incoming").read_text(encoding="utf-8") == "changed on a"
+    assert r["incoming_files"] == ["f.txt"] and r["verification"]["ok"] is True
+
+
+# --------------------------------------------------------------------------- round trip
+
+
+def full_session(env, launch: Path, recs: list[dict]) -> Path:
+    side_data(env, launch)
+    return make_session(env, launch, SID, recs)
+
+
+def test_round_trip_incoming_extends(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    a_transcript = full_session(a, launch, two_turn_records(launch))
+    # 1. A exports from inside the session: cut before the export prompt (u-5); A keeps that turn.
+    z1 = export_zip(a, tmp_path, "a.zip", cut="last-prompt")
+    a_before = a_transcript.read_bytes()
+
+    # 2. B imports and continues.
+    destb = tmp_path / "b" / "work" / "proj"
+    assert run_import(b, z1, destb)["status"] == "new"
+    DB = canonical_path(destb)
+    append_records(folder_of(b, DB) / f"{SID}.jsonl", turn(DB, "u-7", "u-8", "u-4", "p-3", "continue on b"))
+
+    # 3. B exports everything.
+    z2 = export_zip(b, tmp_path, "b.zip", cut="end")
+
+    # 4. A imports B's longer copy over its own.
+    plan = build_plan(a, z2, launch)
+    assert plan.status == "incoming_extends"
+    r = run_import(a, z2, launch)
+
+    assert (r["status"], r["session_action"], r["sid"]) == ("incoming_extends", "replace", SID)
+    assert r["verification"]["ok"] is True and r["resume_command"] == resume(launch, SID)
+    log = load_log(r)
+    backups = {e["path"]: e["backup"] for e in log["entries"] if e["op"] == "backup"}
+    assert Path(backups[str(a_transcript)]).read_bytes() == a_before
+    assert Path(backups[str(a_transcript.parent / SID)]).is_dir()  # the old session folder
+    assert str(a.claude_dir / "file-history" / SID) in backups
+    for e in log["entries"]:
+        if e["op"] == "backup":
+            assert Path(e["backup"]).parent == Path(r["log"]).parent / "backups"
+
+    # The transcript is B's, mapped back to A's folders.
+    src = tmp_path / "expected-src.jsonl"
+    src.write_bytes(member(z2, f"claude/transcript/{SID}.jsonl"))
+    expected = tmp_path / "expected.jsonl"
+    rewrite_jsonl(src, expected, PathMap(plan.pathmap_pairs))
+    assert a_transcript.read_bytes() == expected.read_bytes()
+    uuids = [x["uuid"] for x in records(a_transcript) if "uuid" in x]
+    assert uuids == ["u-1", "u-2", "u-3", "u-4", "u-7", "u-8"]
+    assert {x["cwd"] for x in records(a_transcript) if "cwd" in x} == {str(launch)}
+    assert (a_transcript.parent / SID / "subagents" / "agent-a1.jsonl").is_file()
+
+
+def test_round_trip_diverged_copy(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    a_transcript = full_session(a, launch, two_turn_records(launch))
+    z1 = export_zip(a, tmp_path, "a.zip", cut="last-prompt")
+    # A keeps working after the export: a real prompt the zip never saw.
+    append_records(a_transcript, turn(launch, "u-9", "u-10", "u-6", "p-4", "more work on a"))
+    a_before = a_transcript.read_bytes()
+
+    destb = tmp_path / "b" / "work" / "proj"
+    run_import(b, z1, destb)
+    DB = canonical_path(destb)
+    append_records(folder_of(b, DB) / f"{SID}.jsonl", turn(DB, "u-7", "u-8", "u-4", "p-3", "continue on b"))
+    z2 = export_zip(b, tmp_path, "b.zip", cut="end")
+
+    r = run_import(a, z2, launch)
+
+    new = r["sid"]
+    assert (r["status"], r["session_action"]) == ("diverged", "copy") and new != SID
+    assert r["verification"]["ok"] is True and r["resume_command"] == resume(launch, new)
+    folder = folder_of(a, launch)
+    recs = records(folder / f"{new}.jsonl")
+    assert {x["sessionId"] for x in recs if "sessionId" in x} == {new}
+    assert [x["uuid"] for x in recs if "uuid" in x] == ["u-1", "u-2", "u-3", "u-4", "u-7", "u-8"]
+    sub = records(folder / new / "subagents" / "agent-a1.jsonl")
+    assert sub[0]["sessionId"] == new
+    assert (a.claude_dir / "file-history" / new / "0123456789abcdef@v1").is_file()
+    assert (a.claude_dir / "todos" / f"{new}-agent-{new}.json").is_file()
+    assert (a.claude_dir / "tasks" / new / "1.json").is_file()
+    hist = [h for h in records(a.claude_dir / "history.jsonl") if h["sessionId"] == new]
+    assert [h["timestamp"] for h in hist] == [1, 2]
+    # A's own copy is untouched.
+    assert a_transcript.read_bytes() == a_before
+    assert (folder / SID / "subagents" / "agent-a1.jsonl").is_file()
+    assert (a.claude_dir / "file-history" / SID / "0123456789abcdef@v1").is_file()
+    assert not any(e["op"] == "backup" for e in load_log(r)["entries"])
+
+
+# --------------------------------------------------------------------------- live sessions (Review Focus 3)
+
+
+def test_replace_refused_when_live(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = canonical_path(tmp_path / "b" / "work" / "proj")
+    make_session(b, dest, SID, default_records(dest, SID)[:2])  # the zip extends it: auto is replace
+    register_live(b, SID)
+    before = tree(tmp_path)
+
+    for mode in ("auto", "replace"):
+        with pytest.raises(ImportFailed) as ei:
+            run_import(b, z, dest, session_mode=mode)
+        assert ei.value.details["reason"] == "session-live" and ei.value.details["import_id"] is None
+
+    assert tree(tmp_path) == before  # nothing written: no staging, no log, no project files
+    assert not b.staging_root.exists()
+
+
+def test_import_here_new_while_live_ok(machine, tmp_path, monkeypatch):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    # The importing session runs in dest ("here") and is live; it is another session.
+    here = canonical_path(tmp_path / "b" / "work" / "proj")
+    write(here / "notes.txt", "b's own file")
+    running = make_session(b, here, SID2, default_records(here, SID2))
+    register_live(b, SID2)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SID2)
+    running_bytes = running.read_bytes()
+
+    r = run_import(b, z, here)
+
+    assert (r["status"], r["session_action"]) == ("new", "install")
+    assert (folder_of(b, here) / f"{SID}.jsonl").is_file()
+    assert running.read_bytes() == running_bytes
+    assert r["verification"]["ok"] is True
+
+
+def test_import_here_replace_mode_of_new_session_while_live(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    register_live(b, SID)  # the sid is live elsewhere (another machine dir) but not installed here
+    r = run_import(b, z, tmp_path / "b" / "work" / "proj", session_mode="replace")
+    assert (r["status"], r["session_action"]) == ("new", "install") and r["verification"]["ok"] is True
+
+
+def test_move_refused_when_live(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    old = tmp_path / "b" / "work" / "old-place"
+    old.mkdir(parents=True)
+    make_session(b, canonical_path(old), SID, default_records(canonical_path(old), SID))
+    register_live(b, SID)
+    before = tree(tmp_path)
+
+    with pytest.raises(ImportFailed) as ei:
+        run_import(b, z, tmp_path / "b" / "work" / "new-place", move_existing=True)
+
+    assert ei.value.details["reason"] == "session-live"
+    assert tree(tmp_path) == before
+
+
+# --------------------------------------------------------------------------- replace
+
+
+def test_replace_moves_every_existing_copy(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    old = tmp_path / "b" / "work" / "old-place"
+    old.mkdir(parents=True)
+    old = canonical_path(old)
+    loc = make_session(b, old, SID, default_records(old, SID)[:2])  # u-1, u-2: the zip extends it
+    old_bytes = loc.read_bytes()
+    write(b.claude_dir / "todos" / f"{SID}-agent-{SID}.json", "[]")
+    dest = tmp_path / "b" / "work" / "new-place"
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert (r["status"], r["session_action"]) == ("incoming_extends", "replace")
+    assert f"existing-other-folder:{loc.parent}" in r["warnings"]
+    assert not loc.exists()  # one session id, one project folder
+    assert (folder_of(b, D) / f"{SID}.jsonl").is_file() and r["resume_command"] == resume(D, SID)
+    backups = {e["path"]: e["backup"] for e in load_log(r)["entries"] if e["op"] == "backup"}
+    assert Path(backups[str(loc)]).read_bytes() == old_bytes
+    assert str(b.claude_dir / "todos" / f"{SID}-agent-{SID}.json") in backups
+    assert r["verification"]["ok"] is True
+
+
+# --------------------------------------------------------------------------- changes since the plan
+
+
+def junction(link: Path, target: Path) -> Path:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    _winapi.CreateJunction(str(target), str(link))
+    return link
+
+
+def test_file_appearing_after_plan_is_not_overwritten(machine, tmp_path, monkeypatch):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    real_plan = importer_mod.build_plan
+
+    def plan_then_write(*args, **kw):
+        plan = real_plan(*args, **kw)
+        write(dest / "a.py", "saved by an editor meanwhile")
+        return plan
+
+    monkeypatch.setattr(importer_mod, "build_plan", plan_then_write)
+    with pytest.raises(ImportFailed, match="FileExistsError") as ei:
+        run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert (D / "a.py").read_text(encoding="utf-8") == "saved by an editor meanwhile"
+    log = json.loads(Path(ei.value.details["log"]).read_text(encoding="utf-8"))
+    present = {str(p) for p in D.rglob("*") if p.is_file()} - {str(D / "a.py")}
+    assert {e["path"] for e in creates(log)} == present
+
+
+def test_junction_made_after_plan_is_refused(machine, tmp_path, monkeypatch):
+    """Defence in depth (R21/R23 at write time): a .claude junction into the Claude dir made between
+    the plan and the import must not let project files land in the Claude dir."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    write(launch / ".claude" / "settings.json", '{"hooks": {}}')
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    real_plan = importer_mod.build_plan
+
+    def plan_then_link(*args, **kw):
+        plan = real_plan(*args, **kw)
+        junction(dest / ".claude", b.claude_dir)
+        return plan
+
+    monkeypatch.setattr(importer_mod, "build_plan", plan_then_link)
+    r = run_import(b, z, dest)
+
+    assert "blocked-claude-dir:.claude/settings.json" in r["warnings"]
+    assert not (b.claude_dir / "settings.json").exists()
+    assert (canonical_path(dest) / "a.py").is_file() and r["verification"]["ok"] is True
+
+
+# --------------------------------------------------------------------------- re-import (Review Focus 5)
+
+
+def test_reimport_identical_noop(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    mem = folder_of(a, launch) / "memory"
+    write(mem / "MEMORY.md", "- [notes](notes.md)\n")
+    write(mem / "notes.md", "remember")
+    side_data(a, launch)
+    make_session(a, launch, SID, full_records(a, launch))
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    write(dest / "a.py", "b's a.py")  # a conflict: the first import leaves a.py.incoming
+    first = run_import(b, z, dest)
+    assert first["status"] == "new" and first["incoming_files"] == ["a.py"]
+    assert [g["action"] for g in first["git"]] == ["install"]
+    before = tree(tmp_path)
+
+    r = run_import(b, z, dest)
+
+    assert (r["status"], r["session_action"], r["changed"]) == ("identical", "skip", False)
+    assert r["import_id"] is None and r["log"] is None
+    assert [g["action"] for g in r["git"]] == ["up-to-date"]
+    assert r["incoming_files"] == [] and r["memory_incoming"] == []
+    assert r["resume_command"] == resume(canonical_path(dest), SID)
+    assert tree(tmp_path) == before
+
+
+def test_reimport_after_fetch_noop(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    dest = canonical_path(clone(launch, tmp_path / "b" / "work" / "clone"))
+    write(launch / "f.txt", "changed on a")
+    git(launch, "commit", "-q", "-am", "second")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    assert run_import(b, z, dest)["git"][0]["action"] == "fetch"
+    before = tree(tmp_path)
+
+    r = run_import(b, z, dest)
+
+    assert r["changed"] is False and [g["action"] for g in r["git"]] == ["up-to-date"]
+    assert tree(tmp_path) == before
+
+
+# --------------------------------------------------------------------------- existing copy elsewhere
+
+
+def test_move_existing_from_other_folder(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    old = tmp_path / "b" / "work" / "old-place"
+    old.mkdir(parents=True)
+    old = canonical_path(old)
+    loc = make_session(b, old, SID, default_records(old, SID))  # the same uuids, in another folder
+    write(loc.parent / SID / "tool-results" / "x.txt", f"made in {old}\\a.py")
+    old_bytes = loc.read_bytes()
+    new = tmp_path / "b" / "work" / "new-place"
+
+    # Left where it is: the resume command names its folder, and nothing of it moves.
+    r = run_import(b, z, new)
+    N = canonical_path(new)
+    assert (r["status"], r["session_action"]) == ("identical", "skip")
+    assert r["resume_command"] == resume(old, SID)
+    assert loc.read_bytes() == old_bytes and not (folder_of(b, N) / f"{SID}.jsonl").exists()
+
+    # Moved: one session id is never left in two project folders.
+    r = run_import(b, z, new, move_existing=True)
+
+    moved = folder_of(b, N) / f"{SID}.jsonl"
+    assert r["resume_command"] == resume(N, SID) and r["verification"]["ok"] is True
+    assert not loc.exists() and not (loc.parent / SID).exists()
+    assert {x["cwd"] for x in records(moved) if "cwd" in x} == {str(N)}
+    assert (folder_of(b, N) / SID / "tool-results" / "x.txt").read_text(encoding="utf-8") == f"made in {N}\\a.py"
+    # The importer's own records stay (nothing is dropped from its own copy).
+    assert [x.get("type") for x in records(moved)] == [x.get("type") for x in default_records(old, SID)]
+    backups = {e["path"]: e["backup"] for e in load_log(r)["entries"] if e["op"] == "backup"}
+    assert Path(backups[str(loc)]).read_bytes() == old_bytes
+    assert Path(backups[str(loc.parent / SID)]).is_dir()
+
+
+# --------------------------------------------------------------------------- memory
+
+
+def test_memory_merge_index_and_incoming(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    mem = folder_of(a, launch) / "memory"
+    write(mem / "MEMORY.md", "- [notes](notes.md)\n- [other](other.md)\n")
+    write(mem / "notes.md", f"the script is {launch}\\a.py\n")
+    write(mem / "other.md", "incoming other")
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    md = build_plan(b, z, dest).memory_dir
+    write(md / "MEMORY.md", "- [mine](mine.md)\r\n- [notes](notes.md)")  # CRLF, no final newline
+    write(md / "other.md", "b's other")
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert (md / "MEMORY.md").read_bytes() == b"- [mine](mine.md)\r\n- [notes](notes.md)\r\n- [other](other.md)\r\n"
+    assert (md / "other.md").read_text(encoding="utf-8") == "b's other"
+    assert (md / "other.incoming.md").read_text(encoding="utf-8") == "incoming other"
+    assert (md / "notes.md").read_text(encoding="utf-8") == f"the script is {D}\\a.py\n"
+    assert r["memory_incoming"] == ["other.md"] and r["memory_merged"] == ["MEMORY.md"]
+    log = load_log(r)
+    backup = next(e for e in log["entries"] if e["op"] == "backup" and e["path"] == str(md / "MEMORY.md"))
+    assert Path(backup["backup"]).read_bytes() == b"- [mine](mine.md)\r\n- [notes](notes.md)"
+    index = [e for e in creates(log) if e["path"] == str(md / "MEMORY.md")]
+    assert len(index) == 1 and index[0]["kind"] == "memory"
+    incoming = next(e for e in creates(log) if e["path"] == str(md / "other.incoming.md"))
+    assert incoming["kind"] == "memory-incoming" and incoming["original"] == str(md / "other.md")
+
+
+# --------------------------------------------------------------------------- long paths
+
+
+def test_long_node_modules_path(machine, tmp_path, legacy_long_paths):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    deep = launch.joinpath("node_modules", *(c * 50 for c in "abcde"))
+    os.makedirs(lp(deep))
+    with open(lp(deep / "index.js"), "wb") as f:
+        f.write(b"deep")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    D = canonical_path(dest)
+    target = D / (deep / "index.js").relative_to(launch)
+    assert len(str(target)) > 300
+
+    legacy_long_paths()
+    r = run_import(b, z, dest)
+
+    with open(lp(target), "rb") as f:
+        assert f.read() == b"deep"
+    assert r["verification"] == {"ok": True, "errors": []}
+    assert any(e["path"] == str(target) for e in creates(json.loads(open(lp(r["log"]), "rb").read())))
+
+
+# --------------------------------------------------------------------------- verification
+
+
+def test_verification_reports_ok(machine, tmp_path, monkeypatch):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    side_data(a, launch)
+    make_session(a, launch, SID, full_records(a, launch))
+    z = export_zip(a, tmp_path)
+
+    r = run_import(b, z, tmp_path / "b" / "work" / "one")
+    assert r["verification"] == {"ok": True, "errors": []}
+    assert load_log(r)["verification"] == r["verification"]
+
+    # A transcript that does not match its source, and a project file that does not match the
+    # manifest, are reported; nothing is undone automatically.
+    real_rewrite = importer_mod.rewrite_jsonl
+    real_writer = importer_mod._write_project_file
+
+    def bad_rewrite(src, dst, pm, **kw):
+        stats = real_rewrite(src, dst, pm, **kw)
+        if Path(dst).name == f"{SID}.jsonl":
+            with open(dst, "ab") as f:
+                f.write(b'{"type":"junk"}\n')
+        return stats
+
+    def bad_writer(src, dst, mtime_ns):
+        digest = real_writer(src, dst, mtime_ns)
+        if dst.name == "a.py":
+            with open(lp(dst), "ab") as f:
+                f.write(b"#")
+        return digest
+
+    monkeypatch.setattr(importer_mod, "rewrite_jsonl", bad_rewrite)
+    monkeypatch.setattr(importer_mod, "_write_project_file", bad_writer)
+    c = machine("c")  # on b the session is already installed now (identical): nothing would be written
+    r = run_import(c, z, tmp_path / "c" / "work" / "two")
+
+    v = r["verification"]
+    assert v["ok"] is False
+    assert any(e.startswith(f"{SID}.jsonl:") and "line count" in e for e in v["errors"]), v["errors"]
+    assert any(e.startswith("a.py:") and "sha256" in e for e in v["errors"]), v["errors"]
+    assert r["import_id"] and Path(r["log"]).is_file() and load_log(r)["verification"] == v
+    assert (folder_of(c, tmp_path / "c" / "work" / "two") / f"{SID}.jsonl").is_file()
+
+
+# --------------------------------------------------------------------------- failure
+
+
+def test_failure_midway_then_undo(machine, tmp_path, monkeypatch):
+    """Task 10's half: the raise, and a log that lists exactly the files present (Task 11 undoes)."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    for i in range(4):
+        write(launch / f"c{i}.txt", f"c{i}")
+    side_data(a, launch)
+    make_session(a, launch, SID, full_records(a, launch))
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    written: list[Path] = []
+    real = importer_mod._write_project_file
+
+    def flaky(src, dst, mtime_ns):
+        if len(written) == 3:
+            raise OSError("simulated disk failure")
+        digest = real(src, dst, mtime_ns)
+        written.append(dst)
+        return digest
+
+    monkeypatch.setattr(importer_mod, "_write_project_file", flaky)
+    with pytest.raises(ImportFailed) as ei:
+        run_import(b, z, dest)
+
+    d = ei.value.details
+    assert d["import_id"] and "simulated disk failure" in str(ei.value)
+    log_path = b.claude_dir / "session-transfer" / "imports" / d["import_id"] / "log.json"
+    assert d["log"] == str(log_path)
+    log = json.loads(log_path.read_text(encoding="utf-8"))
+    assert log["finished"] is False and "simulated disk failure" in log["error"]
+    D = canonical_path(dest)
+    present = {str(p) for p in D.rglob("*") if p.is_file()}
+    assert {e["path"] for e in creates(log)} == present == {str(p) for p in written}
+    assert len(present) == 3 and all(e["sha256"] for e in creates(log))
+    assert all(os.path.isdir(p) for p in log["created_dirs"])
+    assert not (folder_of(b, D) / f"{SID}.jsonl").exists()
+    assert not (b.claude_dir / "history.jsonl").exists()
+    assert not (b.staging_root / d["import_id"]).exists()
+
+
+# --------------------------------------------------------------------------- destination
+
+
+def test_dest_casing_canonical(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    real = tmp_path / "b" / "work" / "MixedCase"
+    real.mkdir(parents=True)
+    D = canonical_path(real)
+    assert D.name == "MixedCase"
+
+    r = run_import(b, z, Path(str(real).lower()))
+
+    folder = b.claude_dir / "projects" / encode_folder_name(str(D))
+    assert "MixedCase" in folder.name
+    assert {x["cwd"] for x in records(folder / f"{SID}.jsonl") if "cwd" in x} == {str(D)}
+    assert r["dest"] == str(D) and r["resume_command"] == resume(D, SID)
+    assert load_log(r)["dest"] == str(D)
+
+
+def test_keep_staging(machine, tmp_path, monkeypatch):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    monkeypatch.setenv("ST_KEEP_STAGING", "1")
+    r = run_import(b, z, tmp_path / "b" / "work" / "proj")
+    assert r["staging"] == str(b.staging_root / r["import_id"])
+    assert (b.staging_root / r["import_id"] / "project" / "a.py").is_file()
