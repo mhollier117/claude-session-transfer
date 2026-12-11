@@ -214,7 +214,12 @@ JSON `error`. `--claude-dir` and `--home` overrides exist for tests. Defaults: `
 **Step 2: cut and snapshot the transcript** *[call]*.
 
 - The transcript is still being appended while the running session is exported. The engine cuts it **before the
-  message that asked for the export**: the last real user prompt, not a tool result or meta record.
+  message that asked for the export**. That message is the start of the turn holding the last invocation of the
+  export skill: either a `Skill` tool call whose skill ends in `session-export`, or a `<command-name>` record naming
+  it.
+- Task notifications and chat replies that arrive during the export conversation don't move the cut.
+- When no invocation is found (a hand-run CLI export), the cut falls back to the last human prompt. Task
+  notifications don't count as human prompts.
 - Everything after that is left out, so the coworker resumes at the end of the previous turn instead of halfway
   through the export.
 - The cut copy is written to a temp file, up to that record's line.
@@ -413,9 +418,13 @@ long-path-safe file access. Compare the sets of every record `uuid`. None of the
 | `diverged` | Neither contains the other | `copy`: install under a new session ID |
 
 *[call]* **Export tail (the round trip).** When the importer's machine has an export note for this session, the
-export turn is left out of the comparison. The note gives `cut_after_uuid` and `export_prompt_uuid`. The export
-turn is the existing copy's records from the export prompt up to, but not including, the next real user prompt.
-They're found in the existing transcript at import time, because records keep arriving after the note is written.
+export tail is left out of the comparison.
+
+- The tail is the existing copy's records from `export_prompt_uuid` up to, but not including, the first human
+  prompt timestamped after the note's `exported_at`.
+- So task notifications, tool results and chat replies during the export conversation all belong to the tail.
+- The tail is found in the existing transcript at import time, because records keep arriving after the note is
+  written.
 
 - So when A exported, B continued, and A imports B's zip, the status is `incoming_extends`, and A's copy is
   replaced (with a backup).
