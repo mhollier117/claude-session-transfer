@@ -32,6 +32,7 @@ from .env import Env, canonical_path, encode_folder_name, lp
 from .liveness import is_live
 from .pathmap import PathMap
 from .priorcopy import PriorCopy, find_prior_copy, zip_identity
+from .safetext import canonical_sid, launch_name_info, require_sid
 
 SESSION_MODES = ("auto", "replace", "copy", "skip")
 STATUSES = ("new", "identical", "incoming_extends", "existing_extends", "diverged")
@@ -166,14 +167,8 @@ def _safe_rel(rel: str, what: str) -> None:
 def _read_source(manifest: dict) -> _Source:
     """The manifest fields the plan turns into paths, checked (validate_zip checks only files[])."""
     source, exporter = manifest.get("source"), manifest.get("exporter")
-    sid = _text(source, "sid", "source")
-    try:
-        if "/" in sid:
-            raise UnsafeZipError("it contains '/'")
-        check_entry_name(sid)
-        check_entry_name(f"{sid}.jsonl")
-    except UnsafeZipError as e:
-        raise UnsafeZipError(f"manifest session id {sid!r} is not a safe file name: {e}") from None
+    # Ruling R36: the id names files and folders and goes into commands: a UUID, lower-cased, or refused.
+    sid = require_sid(_text(source, "sid", "source"))
     names: dict[str, str] = {}
     for key in ("folder_name", "memory_folder_name"):
         v = _text(source, key, "source")
@@ -690,14 +685,29 @@ def _memory_actions(zip_path: Path, files: list[dict], memory_dir: Path, pm: Pat
 # --------------------------------------------------------------------------- build
 
 
-def _venvs(manifest: dict) -> list[str]:
-    out = []
+def _venvs(manifest: dict) -> tuple[list[str], bool]:
+    """(the virtualenv folders to recreate, whether an unsafe one was dropped), project-relative.
+
+    Ruling R36: a venv exclusion's path must be project/<rel>, and check_entry_name must accept it
+    (no "..", not absolute, no drive letter, no backslash). The report tells the user to recreate
+    these folders, so nothing else is listed.
+    """
+    out: list[str] = []
+    dropped = False
     excluded = manifest.get("excluded")
     for e in excluded if isinstance(excluded, list) else []:
-        if (isinstance(e, dict) and e.get("reason") == "venv" and isinstance(e.get("path"), str)
-                and e["path"].startswith(_PROJECT)):
-            out.append(e["path"][len(_PROJECT):])
-    return out
+        if not (isinstance(e, dict) and e.get("reason") == "venv"):
+            continue
+        path = e.get("path")
+        try:
+            if not isinstance(path, str) or not path.startswith(_PROJECT):
+                raise UnsafeZipError("not a path inside project/")
+            check_entry_name(path)
+        except UnsafeZipError:
+            dropped = True
+            continue
+        out.append(path[len(_PROJECT):])
+    return out, dropped
 
 
 def _mcp(manifest: dict) -> list[str]:
@@ -720,7 +730,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     """
     if session_mode not in SESSION_MODES:
         raise ValueError(f"unknown session mode {session_mode!r} (expected one of {', '.join(SESSION_MODES)})")
-    if new_sid is not None and str(uuid.UUID(new_sid)) != new_sid:  # becomes a file and folder name
+    if new_sid is not None and canonical_sid(new_sid) != new_sid:  # becomes a file and folder name
         raise ValueError(f"new_sid {new_sid!r} is not a canonical uuid")
     zip_path = Path(zip_path)
     manifest = validate_zip(zip_path)
@@ -733,6 +743,8 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     warnings: list[str] = []
     if isinstance(manifest.get("warnings"), list) and "launch-folder-guessed" in manifest["warnings"]:
         warnings.append("launch-folder-guessed")
+    if launch_name_info(src.launch).unsafe:  # R36: not refused, the import does not depend on the name
+        warnings.append("unsafe-launch-name")
     home_root = _home_or_drive_root(dest, env.home)
     if home_root:
         warnings.append("dest-is-home-or-drive-root")
@@ -801,9 +813,11 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
             executable.append(g["arc_prefix"][len(_PROJECT):] + "config")
     executable.sort()
 
-    venvs, mcp = _venvs(manifest), _mcp(manifest)
+    (venvs, unsafe_venv), mcp = _venvs(manifest), _mcp(manifest)
     if venvs:
         warnings.append("venvs:" + ",".join(venvs))
+    if unsafe_venv:
+        warnings.append("unsafe-venv-path")  # R36: dropped from the list; its text is never repeated
     if mcp:
         warnings.append("mcp-servers:" + ",".join(mcp))
     if prior is not None:
@@ -861,7 +875,7 @@ def plan_to_dict(plan: ImportPlan) -> dict:
         "staging": str(plan.staging),
         "label": plan.label,
         "source": {
-            "sid": source.get("sid"),
+            "sid": plan.sid,  # checked and lower-cased (R36), not the manifest's own text
             "title": source.get("title"),
             "launch_folder": source.get("launch_folder"),
             "claude_version": source.get("claude_version"),

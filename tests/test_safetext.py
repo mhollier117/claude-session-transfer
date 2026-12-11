@@ -1,0 +1,232 @@
+"""Ruling R36: text taken from an untrusted zip is checked or neutralised where it first enters."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from session_transfer.safetext import (
+    canonical_sid,
+    has_quote_chars,
+    is_safe_folder_name,
+    launch_name_info,
+    resume_command,
+)
+
+SID = "11111111-2222-3333-4444-555555555555"
+HEX = "aabbccdd-eeff-4a1b-8c2d-3e4f5a6b7c8d"
+
+
+# --------------------------------------------------------------------------- session id
+
+
+def test_canonical_sid_accepts_uuids_and_lowercases_them():
+    assert canonical_sid(SID) == SID
+    assert canonical_sid(HEX.upper()) == HEX
+    assert canonical_sid("AbCdEf01-2345-6789-aBcD-eF0123456789") == "abcdef01-2345-6789-abcd-ef0123456789"
+
+
+@pytest.mark.parametrize("bad", [
+    "abc; Write-Output PWNED",
+    "$(Write-Output PWNED)",
+    "",
+    SID + "\n",  # "$" in a regex would let this through
+    "\n" + SID,
+    " " + SID,
+    SID + " ",
+    "{" + SID + "}",
+    "urn:uuid:" + SID,
+    SID.replace("-", ""),
+    SID[:-1] + "g",
+    SID[:-1],
+    SID + "0",
+    SID.replace("1", "\uff11"),  # full-width digits
+    "x/" + SID,
+    5,
+    None,
+    SID.encode("ascii"),
+])
+def test_canonical_sid_refuses_everything_else(bad):
+    assert canonical_sid(bad) is None
+
+
+# --------------------------------------------------------------------------- folder names
+
+
+@pytest.mark.parametrize("name", ["myproj", "My Proj \u00e9", "a b", " lead", "dots.in.name", "x'y", "x\u2019y",
+                                  "OneDrive - Bastionpoint Technology LLC", "a(1)", "a&b", "a$b", "a`b", "a;b",
+                                  "a[b]", "a{b}", "a,b", "a=b", "a%b", "a!b", "a#b", "a@b", "a^b", "a+b", "a~b"])
+def test_safe_folder_names(name):
+    assert is_safe_folder_name(name) is True
+
+
+@pytest.mark.parametrize("name", [
+    "", ".", "..",
+    "a\x00b", "a\x01b", "a\x09b", "a\x0ab", "a\x0db", "a\x1fb", "\x7f", "a\x7fb",
+    "a<b", "a>b", "a:b", 'a"b', "a/b", "a\\b", "a|b", "a?b", "a*b",
+    "proj ", "proj.", "proj. ", "proj  ",
+])
+def test_unsafe_folder_names(name):
+    assert is_safe_folder_name(name) is False
+
+
+@pytest.mark.parametrize("name", ["O'Brien", "Mike\u2018s", "Mike\u2019s", "a\u201ab", "a\u201bb", "'", "\u2019"])
+def test_quote_characters_are_found(name):
+    assert has_quote_chars(name) is True
+    assert is_safe_folder_name(name) is True  # allowed: Office users make such names
+
+
+@pytest.mark.parametrize("name", ["myproj", 'say "hi"', "a\u201cb", "a\u201db", "a\u2032b", "a`b"])
+def test_other_characters_are_not_quote_characters(name):
+    assert has_quote_chars(name) is False
+
+
+def test_launch_name_info_plain_names():
+    assert launch_name_info("C:\\work\\myproj") == ("myproj", False, False)
+    assert launch_name_info("C:\\work\\myproj\\") == ("myproj", False, False)
+    assert launch_name_info("C:/work/myproj/") == ("myproj", False, False)
+    assert launch_name_info("\\\\server\\share\\proj") == ("proj", False, False)
+    assert launch_name_info("C:\\Users\\mike\\OneDrive - Bastionpoint Technology LLC\\Proj") == (
+        "Proj", False, False)
+
+
+def test_launch_name_info_quotes_are_allowed_and_flagged():
+    assert launch_name_info("C:\\work\\O'Brien") == ("O'Brien", False, True)
+    assert launch_name_info("C:\\work\\Mike\u2019s") == ("Mike\u2019s", False, True)
+    for ch in "\u2018\u2019\u201a\u201b'":
+        assert launch_name_info(f"C:\\work\\a{ch}b") == (f"a{ch}b", False, True)
+
+
+@pytest.mark.parametrize("launch", [
+    "D:\\",  # a drive root has no name
+    "D:",
+    "C:\\work\\.",
+    "C:\\work\\..",
+    "C:\\work\\a\x01b",
+    "C:\\work\\a\x7fb",
+    "C:\\work\\a\nb",
+    "C:\\work\\a<b",
+    "C:\\work\\a>b",
+    "C:\\work\\a:b",
+    'C:\\work\\a"b',
+    "C:\\work\\a|b",
+    "C:\\work\\a?b",
+    "C:\\work\\a*b",
+    "C:\\work\\proj ",
+    "C:\\work\\proj.",
+    "C:\\work\\proj. .",
+    "C:\\work\\x' ; Write-Output PWNED ; '\x00",
+])
+def test_launch_name_info_unsafe(launch):
+    assert launch_name_info(launch) == (None, True, False)
+
+
+@pytest.mark.parametrize("launch", [None, "", 5, ["C:\\x"]])
+def test_launch_name_info_nothing_to_judge(launch):
+    assert launch_name_info(launch) == (None, False, False)
+
+
+# --------------------------------------------------------------------------- resume command
+
+
+def test_resume_command_format():
+    assert resume_command(Path("C:\\Users\\Bob\\proj"), SID) == (
+        f"Set-Location -LiteralPath 'C:\\Users\\Bob\\proj'; claude --resume {SID}")
+    assert resume_command("C:\\Users\\Bob\\proj", HEX.upper()) == (  # a string folder; the id comes out lower-case
+        f"Set-Location -LiteralPath 'C:\\Users\\Bob\\proj'; claude --resume {HEX}")
+    assert '"' not in resume_command("C:\\a b\\proj", SID)  # double quotes expand $() and backticks
+
+
+def test_resume_command_doubles_every_single_quote_character():
+    assert resume_command("C:\\work\\it's", SID).startswith("Set-Location -LiteralPath 'C:\\work\\it''s'; ")
+    for ch in "\u2018\u2019\u201a\u201b":
+        cmd = resume_command(f"C:\\work\\a{ch}b", SID)
+        assert cmd.startswith(f"Set-Location -LiteralPath 'C:\\work\\a{ch}{ch}b'; "), repr(ch)
+    # Characters that mean nothing inside single quotes are left alone.
+    assert resume_command("C:\\work\\$(x)`;", SID).startswith("Set-Location -LiteralPath 'C:\\work\\$(x)`;'; ")
+
+
+@pytest.mark.parametrize("bad", ["abc; Write-Output PWNED", "", SID + "\n", "{" + SID + "}", None, 5])
+def test_resume_command_refuses_a_session_id_that_is_not_a_uuid(bad):
+    with pytest.raises(ValueError, match="session id is not a UUID"):
+        resume_command("C:\\work\\proj", bad)
+
+
+POWERSHELL = shutil.which("powershell")
+
+_PARSE_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($env:ST_CMD, [ref]$tokens, [ref]$errors)
+$cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+$names = @($cmds | ForEach-Object { $_.GetCommandName() })
+$lit = $null
+$set = $cmds | Where-Object { $_.GetCommandName() -eq 'Set-Location' } | Select-Object -First 1
+if ($set) {
+    $els = @($set.CommandElements)
+    for ($i = 0; $i -lt $els.Count - 1; $i++) {
+        if ($els[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $els[$i].ParameterName -eq 'LiteralPath') {
+            $v = $els[$i + 1]
+            if ($v -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $lit = $v.Value }
+        }
+    }
+}
+$resume = $null
+$claude = $cmds | Where-Object { $_.GetCommandName() -eq 'claude' } | Select-Object -First 1
+if ($claude) { $resume = @($claude.CommandElements | ForEach-Object { $_.Extent.Text }) }
+$out = [ordered]@{
+    errors = @($errors).Count
+    statements = @($ast.EndBlock.Statements).Count
+    names = $names
+    literal_equals_dest = (($null -ne $lit) -and ($lit -ceq $env:ST_DEST))
+    literal_b64 = $(if ($null -ne $lit) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($lit)) } else { $null })
+    claude_args = $resume
+}
+$out | ConvertTo-Json -Compress
+"""
+
+
+def parse_in_powershell(command: str, dest: str) -> dict:
+    """What PowerShell's own parser makes of command; ASCII-only output, the destination read back as base64."""
+    encoded = base64.b64encode(_PARSE_SCRIPT.encode("utf-16-le")).decode("ascii")
+    env = {**os.environ, "ST_CMD": command, "ST_DEST": dest}
+    proc = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                          env=env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    if out["literal_b64"] is not None:
+        out["literal"] = base64.b64decode(out["literal_b64"]).decode("utf-8")
+    return out
+
+
+HOSTILE_DESTS = [
+    "C:\\Users\\Bob\\proj",
+    "C:\\work\\it's",
+    "C:\\work\\O\u2019Brien",
+    "C:\\work\\a\u2018b\u201ac\u201bd",
+    "C:\\work\\$(Write-Output PWNED)",
+    "C:\\work\\back`tick",
+    "C:\\work\\semi;colon & pipe | $env:USERNAME",
+    "C:\\work\\it's \u2019 $(x) ` ; end",
+    "C:\\x' ; Write-Output PWNED ; '",
+    "C:\\x\u2019 ; Write-Output PWNED ; \u2018",
+    "C:\\OneDrive - Bastionpoint Technology LLC\\My Proj \u00e9'x",
+]
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="powershell is not available")
+@pytest.mark.parametrize("dest", HOSTILE_DESTS)
+def test_resume_command_parses_as_exactly_two_commands(dest):
+    cmd = resume_command(dest, SID)
+    parsed = parse_in_powershell(cmd, dest)
+    assert parsed["errors"] == 0
+    assert parsed["statements"] == 2
+    assert parsed["names"] == ["Set-Location", "claude"]  # nested commands (a $() inside a string) would show up
+    assert parsed["literal_equals_dest"] is True and parsed["literal"] == dest
+    assert parsed["claude_args"] == ["claude", "--resume", SID]

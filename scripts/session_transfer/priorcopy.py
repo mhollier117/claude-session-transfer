@@ -14,13 +14,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import transcript as tr
 from .archive import MANIFEST_NAME, UnsafeZipError, open_member
 from .env import Env, lp
+from .safetext import canonical_sid
 
 IMPORTS = ("session-transfer", "imports")  # under the Claude dir: one folder per import
 _LOG_HEAD = 16 * 1024  # zip_identity sits near the top of a log.json
@@ -76,11 +76,8 @@ def find_prior_copy(env: Env, identity: str, source_sid: str | None) -> PriorCop
                 or log.get("source_sid") != source_sid or log.get("finished") is not True
                 or log.get("undone") or log.get("session_action") != "copy"):
             continue
-        new_sid = log.get("new_sid")
-        try:
-            if not isinstance(new_sid, str) or str(uuid.UUID(new_sid)) != new_sid:
-                continue
-        except ValueError:
+        new_sid = canonical_sid(log.get("new_sid"))  # R36: the copy's id names files and goes into commands
+        if new_sid is None:
             continue
         locations = tr.find_sessions(env.claude_dir, new_sid)
         if locations:

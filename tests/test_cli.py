@@ -20,6 +20,7 @@ from session_transfer.findzips import find_zips, removable_roots
 from conftest import make_session
 from test_importer import (SID, diverged, export_zip, folder_of, full_records, init_repo, project, side_data,
                            two_turn_records, write)
+from test_planner import with_manifest
 
 ST = Path(__file__).resolve().parents[1] / "scripts" / "st.py"
 ISO_UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
@@ -66,6 +67,11 @@ def run_main(capsys, *args: str) -> tuple[int, dict]:
     captured = capsys.readouterr()
     assert captured.err == ""
     return code, json.loads(captured.out)
+
+
+def uid(n: int) -> str:
+    """A canonical session id for a zip that only needs a manifest (find and inspect show it)."""
+    return f"a0000000-0000-4000-8000-{n:012x}"
 
 
 def session_zip(path: Path, *, sid: str = SID, title: str | None = "A session", launch: str = "C:\\work\\myproj",
@@ -144,7 +150,7 @@ def test_cli_export_import_subprocess(machine, tmp_path):
     D = canonical_path(dest)
     assert done["status"] == "new" and done["changed"] is True and done["import_id"]
     assert done["verification"] == {"ok": True, "errors": []}
-    assert done["resume_command"] == f'cd "{D}"; claude --resume {SID}'
+    assert done["resume_command"] == f"Set-Location -LiteralPath '{D}'; claude --resume {SID}"
     assert (D / "a.py").read_bytes() == b"print('a')\n"
     transcript = folder_of(b, D) / f"{SID}.jsonl"
     assert transcript.is_file()
@@ -418,15 +424,56 @@ def test_inspect_summary_and_full(machine, capsys, tmp_path):
     assert {k: v for k, v in full.items() if k != "manifest"} == out
 
 
+def test_inspect_neutralises_text_that_reaches_commands(machine, capsys, tmp_path):
+    """R36: the launch folder's name and the session id are checked where inspect first reads them."""
+    a = machine("a")
+    launch = project(tmp_path)
+    hexsid = "aabbccdd-eeff-4a1b-8c2d-3e4f5a6b7c8d"
+    make_session(a, launch, hexsid, full_records(a, launch, hexsid))
+    z = export_zip(a, tmp_path, sid=hexsid)
+
+    def inspect(name: str, **source) -> tuple[int, dict]:
+        bad = with_manifest(z, tmp_path / "zips" / name, lambda m: m["source"].update(source))
+        return run_main(capsys, "inspect", "--zip", str(bad))
+
+    code, out = inspect("plain.zip")
+    assert code == 0 and out["sid"] == hexsid
+    assert (out["project"], out["launch_name"], out["launch_name_unsafe"], out["launch_name_has_quotes"]) == (
+        "myproj", "myproj", False, False)
+
+    # Quote characters are allowed in a folder name, but flagged: the skill asks for a name instead of suggesting one.
+    for name in ("O'Brien", "Mike\u2019s", "a\u2018b", "a\u201bb"):
+        code, out = inspect("quotes.zip", launch_folder=f"C:\\work\\{name}")
+        assert code == 0
+        assert (out["launch_name"], out["launch_name_unsafe"], out["launch_name_has_quotes"]) == (name, False, True)
+        assert out["project"] == name
+
+    # An unusable name is not reported at all; the import does not depend on it.
+    for launch_folder in ("C:\\work\\a<b", "C:\\work\\proj.", "C:\\work\\a\x1b[31mb", "C:\\work\\..", "D:\\",
+                          "C:\\work\\x' ; Write-Output PWNED ; '\n"):
+        code, out = inspect("unsafe.zip", launch_folder=launch_folder)
+        assert code == 0, launch_folder
+        assert (out["project"], out["launch_name"], out["launch_name_unsafe"]) == (None, None, True), launch_folder
+        assert out["launch_name_has_quotes"] is False
+
+    code, out = inspect("upper.zip", sid=hexsid.upper())
+    assert code == 0 and out["sid"] == hexsid
+
+    for value in ("abc; Write-Output PWNED", "$(x)", hexsid + "\n", "{" + hexsid + "}"):
+        code, out = inspect("badsid.zip", sid=value)
+        assert code == 1 and out["ok"] is False and "session id is not a UUID" in out["error"], value
+
+
 # --------------------------------------------------------------------------- find
 
 
 def test_find_zips_in_roots(tmp_path):
     usb = tmp_path / "usb"
-    new = session_zip(usb / "new.zip", sid="s-new", title="Newest", mtime=2_000_000_000)
-    upper = session_zip(usb / "UPPER.ZIP", sid="s-upper", mtime=1_900_000_000)
-    old = session_zip(usb / "sub" / "old.zip", sid="s-old", title=None, launch="D:\\", mtime=1_800_000_000)
-    deeper = session_zip(usb / "sub" / "deeper" / "x.zip", sid="s-deep", mtime=2_100_000_000)  # two levels down
+    new = session_zip(usb / "new.zip", sid=uid(0xa), title="Newest", mtime=2_000_000_000)
+    upper = session_zip(usb / "UPPER.ZIP", sid=uid(0xb), mtime=1_900_000_000)
+    old = session_zip(usb / "sub" / "old.zip", sid=uid(0xc), title=None, launch="D:\\",
+                      mtime=1_800_000_000)
+    deeper = session_zip(usb / "sub" / "deeper" / "x.zip", sid=uid(0xd), mtime=2_100_000_000)  # two levels down
     with zipfile.ZipFile(write(usb / "plain.zip", ""), "w") as zf:
         zf.writestr("hello.txt", "no manifest")
     write(usb / "junk.zip", "not a zip")
@@ -437,34 +484,71 @@ def test_find_zips_in_roots(tmp_path):
     write(usb / "notes.txt", "x")
     (usb / "folder.zip").mkdir()  # a folder named like a zip
 
-    other = session_zip(tmp_path / "other" / "o.zip", sid="s-other", mtime=1_950_000_000)
+    other = session_zip(tmp_path / "other" / "o.zip", sid=uid(0xe), mtime=1_950_000_000)
     found = find_zips(Env(tmp_path / "c", tmp_path / "h", tmp_path / "s", "u", "pc"),
                       roots=[usb, tmp_path / "no-such-drive", write(tmp_path / "a-file.txt"), other.parent])
 
-    assert [z["sid"] for z in found] == ["s-new", "s-other", "s-upper", "s-old"]  # newest first; deeper is not seen
+    assert [z["sid"] for z in found] == [uid(0xa), uid(0xe), uid(0xb), uid(0xc)]  # newest first; deeper is not seen
     assert [Path(z["path"]) for z in found] == [new, other, upper, old]
     assert deeper.exists()
     first = found[0]
-    assert set(first) == {"path", "bytes", "modified", "sid", "title", "project", "exporter", "created_at"}
+    assert set(first) == {"path", "bytes", "modified", "sid", "title", "project", "exporter", "created_at",
+                          "launch_name", "launch_name_unsafe", "launch_name_has_quotes"}
     assert first["bytes"] == new.stat().st_size and first["title"] == "Newest"
     assert ISO_UTC.fullmatch(first["modified"]) and first["modified"] == "2033-05-18T03:33:20Z"
     assert first["project"] == "myproj" and first["created_at"] == "2026-12-10T10:00:00.000000Z"
+    assert (first["launch_name"], first["launch_name_unsafe"], first["launch_name_has_quotes"]) == (
+        "myproj", False, False)
     assert first["exporter"] == {"username": "alice", "computer": "ALICE-PC"}
-    assert found[3]["title"] is None and found[3]["project"] == "D:\\"  # a drive-root launch folder
+    # A drive-root launch folder has no name to suggest as a folder: reported as unsafe, never as "D:\\".
+    assert found[3]["title"] is None and found[3]["project"] is None and found[3]["launch_name"] is None
+    assert found[3]["launch_name_unsafe"] is True
     assert not any(z["path"].startswith("\\\\?\\") for z in found)
+
+
+def test_find_reports_launch_name_safety_and_neutralises_the_session_id(tmp_path):
+    usb = tmp_path / "usb"
+    cases = {  # launch folder -> (launch_name, launch_name_unsafe, launch_name_has_quotes)
+        "C:\\work\\myproj": ("myproj", False, False),
+        "C:\\work\\My Proj \u00e9": ("My Proj \u00e9", False, False),
+        "C:\\work\\O'Brien": ("O'Brien", False, True),
+        "C:\\work\\Mike\u2019s": ("Mike\u2019s", False, True),
+        "C:\\work\\a|b": (None, True, False),
+        "C:\\work\\a\x07b": (None, True, False),
+        "C:\\work\\a\x7fb": (None, True, False),
+        "C:\\work\\proj ": (None, True, False),
+        "D:\\": (None, True, False),
+    }
+    for i, launch in enumerate(cases, 1):
+        session_zip(usb / f"z{i}.zip", sid=uid(i), launch=launch)
+    odd = {"abc; Write-Output PWNED": None, "": None, 5: None, uid(0xab).upper(): uid(0xab)}
+    for i, sid in enumerate(odd, 100):
+        session_zip(usb / f"z{i}.zip", sid=sid)
+
+    rows = find_zips(Env(tmp_path / "c", tmp_path / "h", tmp_path / "s", "u", "pc"), roots=[usb])
+
+    by_name = {Path(r["path"]).name: r for r in rows}
+    for i, (launch, (name, unsafe, quotes)) in enumerate(cases.items(), 1):
+        row = by_name[f"z{i}.zip"]
+        assert row["sid"] == uid(i)
+        assert (row["launch_name"], row["launch_name_unsafe"], row["launch_name_has_quotes"]) == (
+            name, unsafe, quotes), launch
+        assert row["project"] == name  # the older key, with the same safe value
+    # A session id that is not a UUID is not reported; an upper-case one comes out lower-case.
+    assert [by_name[f"z{i}.zip"]["sid"] for i in range(100, 104)] == list(odd.values())
 
 
 def test_find_zips_default_roots_and_dedupe(machine, monkeypatch, tmp_path):
     env = machine("a")
     usb = tmp_path / "usb"
     monkeypatch.setattr(findzips, "removable_roots", lambda: [usb])
-    a = session_zip(usb / "a.zip", sid="s-a", mtime=1_700_000_003)
-    b = session_zip(env.home / "Downloads" / "b.zip", sid="s-b", mtime=1_700_000_002)
-    c = session_zip(env.home / "Desktop" / "folder" / "c.zip", sid="s-c", mtime=1_700_000_001)
-    session_zip(env.home / "Documents" / "d.zip", sid="s-d")  # not a default root
+    a = session_zip(usb / "a.zip", sid=uid(0xa1), mtime=1_700_000_003)
+    b = session_zip(env.home / "Downloads" / "b.zip", sid=uid(0xb2), mtime=1_700_000_002)
+    c = session_zip(env.home / "Desktop" / "folder" / "c.zip", sid=uid(0xc3), mtime=1_700_000_001)
+    session_zip(env.home / "Documents" / "d.zip", sid=uid(0xd4))  # not a default root
 
     assert [Path(z["path"]) for z in find_zips(env)] == [a, b, c]
-    assert [z["sid"] for z in find_zips(env, roots=[usb, usb, usb / "."])] == ["s-a"]  # the same file once
+    assert [z["sid"] for z in find_zips(env, roots=[usb, usb, usb / "."])] == [uid(0xa1)]  # the same file once
     assert find_zips(env, roots=[]) == []  # an explicit empty list is not "use the defaults"
 
 
@@ -494,7 +578,7 @@ def test_removable_roots_real_machine():
 def test_cli_find_uses_default_roots(machine, monkeypatch, capsys, tmp_path):
     env = machine("a")
     monkeypatch.setattr(findzips, "removable_roots", lambda: [])
-    z = session_zip(env.home / "Downloads" / "s.zip", sid="s-dl")
+    z = session_zip(env.home / "Downloads" / "s.zip", sid=uid(0xd6))
     code, out = run_main(capsys, "find", *machine_flags(env))
     assert code == 0 and [Path(x["path"]) for x in out["zips"]] == [z]
     code, out = run_main(capsys, "find", "--root", str(tmp_path / "empty"), *machine_flags(env))
@@ -514,9 +598,9 @@ def test_find_zips_default_roots_are_the_known_folders(machine, monkeypatch, tmp
 
     monkeypatch.setattr(findzips, "removable_roots", lambda: [])
     monkeypatch.setattr(findzips, "known_folder", where)
-    on_desktop = session_zip(desktop / "d.zip", sid="s-desk", mtime=1_700_000_002)
-    in_downloads = session_zip(downloads / "dl.zip", sid="s-dl", mtime=1_700_000_001)
-    session_zip(env.home / "Desktop" / "old.zip", sid="s-old")  # the profile's own folder is no longer a root
+    on_desktop = session_zip(desktop / "d.zip", sid=uid(0xd5), mtime=1_700_000_002)
+    in_downloads = session_zip(downloads / "dl.zip", sid=uid(0xd6), mtime=1_700_000_001)
+    session_zip(env.home / "Desktop" / "old.zip", sid=uid(0xc))  # the profile's own folder is no longer a root
 
     assert [Path(z["path"]) for z in find_zips(env)] == [on_desktop, in_downloads]
     assert sorted(asked) == [("Desktop", env.home), ("Downloads", env.home)]

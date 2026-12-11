@@ -40,6 +40,7 @@ from .exporter import ExportOptions, export_dry_run, run_export
 from .findzips import find_zips, manifest_summary
 from .importer import run_import
 from .planner import SESSION_MODES, build_plan, plan_to_dict
+from .safetext import require_sid
 from .transcript import list_sessions
 from .undo import apply_incoming, undo_import
 
@@ -195,6 +196,7 @@ def _cmd_inspect(env: Env, a: argparse.Namespace) -> dict:
     zip_path = _zip_arg(a.zip)
     manifest = validate_zip(zip_path)
     source = manifest.get("source") if isinstance(manifest.get("source"), dict) else {}
+    require_sid(source.get("sid"))  # R36: the import would refuse a session id that is not a UUID; so does inspect
     git = manifest.get("git") if isinstance(manifest.get("git"), dict) else {}
     files = [f for f in manifest.get("files", []) if isinstance(f, dict)]
     repos = [{k: r.get(k) for k in _REPO_KEYS} for r in git.get("repos", []) if isinstance(r, dict)]

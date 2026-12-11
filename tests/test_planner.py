@@ -1245,6 +1245,104 @@ def test_plan_rejects_unsafe_manifest_fields(machine, tmp_path):
         build_plan(b, garbage, dest)
 
 
+# --------------------------------------------------------------------------- R36: zip text that reaches commands
+
+
+def test_plan_requires_a_uuid_session_id(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+
+    hostile = ["abc; Write-Output PWNED", "$(Write-Output PWNED)", "`whoami`", "x' ; Write-Output PWNED ; '",
+               SID + "\n", "{" + SID + "}", "urn:uuid:" + SID, SID.replace("-", ""), SID[:-1] + "g",
+               SID + "0", "..", "CON", "x/y", "a" * 5000]
+    for i, value in enumerate(hostile):
+        bad = with_manifest(z, tmp_path / "zips" / f"badsid{i}.zip",
+                            lambda m, v=value: m["source"].__setitem__("sid", v))
+        with pytest.raises(UnsafeZipError, match="session id is not a UUID") as e:
+            build_plan(b, bad, dest)
+        assert len(str(e.value)) < 300  # a huge value is not echoed whole
+
+
+def test_plan_lowercases_an_uppercase_session_id(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    hexsid = "aabbccdd-eeff-4a1b-8c2d-3e4f5a6b7c8d"  # SID is all digits: case would not show
+    make_session(a, launch, hexsid, default_records(launch, hexsid))
+    z = export_zip(a, tmp_path, sid=hexsid)
+    up = with_manifest(z, tmp_path / "zips" / "up.zip", lambda m: m["source"].__setitem__("sid", hexsid.upper()))
+    dest = tmp_path / "b" / "work" / "proj"
+
+    plan = build_plan(b, up, dest)
+
+    assert plan.sid == hexsid and plan.status == "new"
+    d = plan_to_dict(plan)
+    assert d["source"]["sid"] == hexsid and d["session"]["sid"] == hexsid
+    assert d["session"]["transcript"].endswith(f"{hexsid}.jsonl")
+    assert hexsid.upper() not in json.dumps(d)
+    # The old session folder in the path map is named with the lower-case id too (a copy renames it).
+    copy = build_plan(b, up, dest, session_mode="copy", new_sid=SID2)
+    assert any(old.endswith("\\" + hexsid) and new.endswith("\\" + SID2) for old, new in copy.pathmap_pairs)
+    assert not any(hexsid.upper() in old for old, _new in copy.pathmap_pairs)
+
+
+def test_plan_flags_an_unsafe_launch_name_without_refusing(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    assert "unsafe-launch-name" not in build_plan(b, z, dest).warnings
+
+    unsafe = ["D:\\", "C:\\work\\.", "C:\\work\\..", "C:\\work\\a\x01b", "C:\\work\\a\x7fb", "C:\\work\\a<b",
+              "C:\\work\\a>b", "C:\\work\\a:b", 'C:\\work\\a"b', "C:\\work\\a|b", "C:\\work\\a?b", "C:\\work\\a*b",
+              "C:\\work\\proj ", "C:\\work\\proj.", "C:\\work\\x' ; Write-Output PWNED ; '\n"]
+    for i, name in enumerate(unsafe):
+        odd = with_manifest(z, tmp_path / "zips" / f"launch{i}.zip",
+                            lambda m, v=name: m["source"].__setitem__("launch_folder", v))
+        plan = build_plan(b, odd, dest)  # the import does not depend on the name: not refused
+        assert "unsafe-launch-name" in plan.warnings, name
+        assert plan.status == "new"
+        assert not any("PWNED" in w for w in plan.warnings)  # a warning never carries the text
+
+    # Quote characters are allowed: only inspect and find flag them, so the skill can ask for a name.
+    for i, name in enumerate(["C:\\work\\O'Brien", "C:\\work\\Mike\u2019s", "C:\\work\\My Proj \u00e9"]):
+        ok = with_manifest(z, tmp_path / "zips" / f"launchok{i}.zip",
+                           lambda m, v=name: m["source"].__setitem__("launch_folder", v))
+        assert "unsafe-launch-name" not in build_plan(b, ok, dest).warnings, name
+
+
+def test_plan_drops_unsafe_venv_paths(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    write(launch / ".venv" / "pyvenv.cfg", "home = C:\\Python")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    clean = build_plan(b, z, dest)
+    assert clean.venvs == [".venv"] and "unsafe-venv-path" not in clean.warnings
+
+    bad_paths = ["project/../../evil", "../../evil", "project/a/../../b", "project/C:\\evil", "project/a\\..\\b",
+                 "project//x", "project/", "project", "/abs/evil", "C:/evil", "project/x\ny", "project/CON",
+                 "project/trailing.", "project/GIT~1", "project/ev\x00il"]
+
+    def add(m):
+        m["excluded"].extend({"path": p, "reason": "venv"} for p in bad_paths)
+        m["excluded"].append({"path": "project/ok env", "reason": "venv"})
+        m["excluded"].append({"path": "project/not-a-venv/../../x", "reason": "node_modules"})  # not a venv: ignored
+
+    plan = build_plan(b, with_manifest(z, tmp_path / "zips" / "venvs.zip", add), dest)
+
+    assert plan.venvs == [".venv", "ok env"]  # the manifest order; the unsafe ones are dropped
+    assert plan.warnings.count("unsafe-venv-path") == 1
+    assert "venvs:.venv,ok env" in plan.warnings
+    assert not any("evil" in w for w in plan.warnings)
+    d = plan_to_dict(plan)
+    assert d["venvs"] == [".venv", "ok env"] and "unsafe-venv-path" in d["warnings"]
+
+
 # --------------------------------------------------------------------------- writes nothing
 
 

@@ -8,7 +8,6 @@ Nothing here writes, extracts or runs anything from a zip.
 from __future__ import annotations
 
 import ctypes
-import ntpath
 import os
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -18,6 +17,7 @@ from typing import Iterator
 
 from .archive import read_manifest
 from .env import Env, known_folder, lp
+from .safetext import canonical_sid, launch_name_info
 
 _DRIVE_REMOVABLE = 2
 _SEM_FAILCRITICALERRORS = 0x0001  # no "there is no disk in the drive" dialog for an empty card reader
@@ -100,18 +100,33 @@ def _dict(value) -> dict:
 
 
 def launch_name(launch: str | None) -> str | None:
-    """The last folder of a launch folder path ("myproj"), or the whole path for a drive root."""
-    return (ntpath.basename(launch.rstrip("\\/")) or launch) if launch else None
+    """The last folder of a launch folder path ("myproj") when it is fit to suggest as a folder name, else None.
+
+    A drive root has no name, and a name Windows cannot use as a folder (or that could break a
+    command) is not offered either (ruling R36): see safetext.launch_name_info.
+    """
+    return launch_name_info(launch).name
 
 
 def manifest_summary(manifest: dict) -> dict:
-    """{sid, title, project, exporter {username, computer}, created_at} read defensively: the manifest
-    is only known to have the right format and version, so a field of the wrong type reads as None."""
+    """{sid, title, project, launch_name, launch_name_unsafe, launch_name_has_quotes, exporter {username,
+    computer}, created_at} read defensively: the manifest is only known to have the right format and
+    version, so a field of the wrong type reads as None.
+
+    Ruling R36: sid is the lower-case UUID, or None when the manifest's is not one. launch_name (and
+    ``project``, the same value under its older key) is None when the folder's name is unusable, with
+    launch_name_unsafe true. launch_name_has_quotes marks a usable name that holds ' or U+2018-U+201B:
+    the skill asks the user for a folder name instead of suggesting that one.
+    """
     source, exporter = _dict(manifest.get("source")), _dict(manifest.get("exporter"))
+    name = launch_name_info(_text(source.get("launch_folder")))
     return {
-        "sid": _text(source.get("sid")),
+        "sid": canonical_sid(source.get("sid")),
         "title": _text(source.get("title")),
-        "project": launch_name(_text(source.get("launch_folder"))),
+        "project": name.name,
+        "launch_name": name.name,
+        "launch_name_unsafe": name.unsafe,
+        "launch_name_has_quotes": name.has_quotes,
         "exporter": {"username": _text(exporter.get("username")), "computer": _text(exporter.get("computer"))},
         "created_at": _text(manifest.get("created_at")),
     }

@@ -23,6 +23,7 @@ from session_transfer.pathmap import PathMap
 from session_transfer.planner import build_plan, plan_to_dict
 
 from conftest import default_records, make_session
+from test_planner import with_manifest
 
 SID = "11111111-2222-3333-4444-555555555555"
 SID2 = "22222222-3333-4444-5555-666666666666"
@@ -241,8 +242,12 @@ def register_live(env, sid: str) -> None:
                       "procStart": str(process_start_filetime(pid))}))
 
 
+_SINGLE_QUOTES = {ord(c): c * 2 for c in ("'", *map(chr, range(0x2018, 0x201C)))}  # PowerShell's single quotes
+
+
 def resume(dest: Path, sid: str) -> str:
-    return f'cd "{dest}"; claude --resume {sid}'
+    """The command the import prints (R36), written out independently of the engine's helper."""
+    return f"Set-Location -LiteralPath '{str(dest).translate(_SINGLE_QUOTES)}'; claude --resume {sid}"
 
 
 # --------------------------------------------------------------------------- a new session
@@ -707,6 +712,82 @@ def test_prior_copy_lives_in_the_shared_module(machine, tmp_path):
     found = find_prior_copy(a, identity, SID)
     assert found is not None and found.sid == first["sid"]
     assert find_prior_copy(a, identity, None) is None and find_prior_copy(a, "0" * 64, SID) is None
+
+
+def test_prior_copy_ignores_a_log_whose_new_sid_is_not_a_uuid(machine, tmp_path):
+    """R36: a new_sid read from an earlier import log follows the session-id rule; junk means no prior copy."""
+    from session_transfer.priorcopy import find_prior_copy, zip_identity
+
+    a, launch, z2, _ = diverged(machine, tmp_path)
+    identity = zip_identity(z2)
+    first = run_import(a, z2, launch)
+    new = first["sid"]
+    log_path = Path(first["log"])
+    original = log_path.read_text(encoding="utf-8")
+
+    def tamper(value) -> None:
+        log = json.loads(original)
+        log["new_sid"] = value
+        log_path.write_text(json.dumps(log), encoding="utf-8")
+
+    for junk in ("x; Write-Output PWNED", "../../evil", new + "\n", "{" + new + "}", new.replace("-", ""), "", 5, None):
+        tamper(junk)
+        assert find_prior_copy(a, identity, SID) is None, junk
+        assert build_plan(a, z2, launch).prior is None, junk
+
+    tamper(new.upper())  # an upper-case id is the same id: accepted and lower-cased
+    found = find_prior_copy(a, identity, SID)
+    assert found is not None and found.sid == new
+
+
+def test_import_uppercase_manifest_sid_is_lowercased_everywhere(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    hexsid = "aabbccdd-eeff-4a1b-8c2d-3e4f5a6b7c8d"  # SID is all digits: case would not show
+    side_data(a, launch, hexsid)
+    make_session(a, launch, hexsid, full_records(a, launch, hexsid))
+    z = export_zip(a, tmp_path, sid=hexsid)
+    up = with_manifest(z, tmp_path / "zips" / "up.zip", lambda m: m["source"].__setitem__("sid", hexsid.upper()))
+    dest = tmp_path / "b" / "work" / "proj"
+
+    r = run_import(b, up, dest)
+
+    D = canonical_path(dest)
+    assert r["verification"]["ok"] is True and r["session_action"] == "install"
+    assert (r["sid"], r["source_sid"]) == (hexsid, hexsid) and r["resume_command"] == resume(D, hexsid)
+    assert hexsid.upper() not in json.dumps(r)
+    log = load_log(r)
+    assert (log["sid"], log["source_sid"]) == (hexsid, hexsid)
+    assert (folder_of(b, D) / f"{hexsid}.jsonl").is_file()
+    assert (folder_of(b, D) / hexsid / "subagents" / "agent-a1.jsonl").is_file()
+    assert (b.claude_dir / "file-history" / hexsid / "0123456789abcdef@v1").is_file()
+    assert not any(hexsid.upper() in p.name for p in (b.claude_dir / "todos").iterdir())
+    assert any(rec.get("sessionId") == hexsid for rec in records(folder_of(b, D) / f"{hexsid}.jsonl"))
+
+    again = run_import(b, up, dest)  # the same zip again: nothing to do, and the same lower-case id
+    assert (again["status"], again["changed"], again["sid"]) == ("identical", False, hexsid)
+
+
+def test_resume_command_is_safe_for_a_hostile_destination(machine, tmp_path):
+    """R36: whatever the destination's name holds, the printed command is one Set-Location and one claude."""
+    from test_safetext import POWERSHELL, parse_in_powershell
+
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / ("it's O" + chr(0x2019) + "Brien $(Write-Output PWNED) `tick; & x")
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert r["resume_command"] == resume(D, SID)
+    assert r["resume_command"].startswith("Set-Location -LiteralPath '") and '"' not in r["resume_command"]
+    if POWERSHELL is not None:
+        parsed = parse_in_powershell(r["resume_command"], str(D))
+        assert parsed["errors"] == 0 and parsed["names"] == ["Set-Location", "claude"] and parsed["statements"] == 2
+        assert parsed["literal_equals_dest"] is True
+        assert parsed["claude_args"] == ["claude", "--resume", SID]
 
 
 # --------------------------------------------------------------------------- hard stop (undo contract)
