@@ -250,6 +250,13 @@ def resume(dest: Path, sid: str) -> str:
     return f"Set-Location -LiteralPath '{str(dest).translate(_SINGLE_QUOTES)}'; claude --resume {sid}"
 
 
+def assert_resume(r: dict, folder: Path, sid: str) -> None:
+    """R43: the raw fields beside resume_command (a skill builds its own commands from them), and the
+    display command holds exactly those two values."""
+    assert r["resume_folder"] == str(folder) and r["resume_sid"] == sid
+    assert r["resume_command"] == resume(Path(r["resume_folder"]), r["resume_sid"]) == resume(folder, sid)
+
+
 # --------------------------------------------------------------------------- a new session
 
 
@@ -269,7 +276,8 @@ def test_import_new_session_resumable_layout(machine, tmp_path):
     D = canonical_path(dest)
     folder = folder_of(b, D)
     assert r["status"] == "new" and r["session_action"] == "install" and r["sid"] == SID
-    assert r["resume_command"] == resume(D, SID)
+    assert_resume(r, D, SID)  # a folder with an apostrophe: resume_folder is the raw path, the command doubles it
+    assert "''" in r["resume_command"] and "'" in r["resume_folder"] and "''" not in r["resume_folder"]
     assert r["verification"] == {"ok": True, "errors": []}
     assert r["changed"] is True and r["dest"] == str(D)
 
@@ -641,7 +649,7 @@ def test_reimport_after_diverged_copy_noop(machine, tmp_path):
 
     assert (r["status"], r["session_action"], r["changed"], r["sid"]) == ("identical", "skip", False, new)
     assert r["import_id"] is None and r["log"] is None
-    assert r["resume_command"] == resume(launch, new)
+    assert_resume(r, launch, new)  # the earlier copy, under its own id
     assert f"already-imported-as:{new}" in r["warnings"]
     assert tree(tmp_path) == before
 
@@ -754,7 +762,8 @@ def test_import_uppercase_manifest_sid_is_lowercased_everywhere(machine, tmp_pat
 
     D = canonical_path(dest)
     assert r["verification"]["ok"] is True and r["session_action"] == "install"
-    assert (r["sid"], r["source_sid"]) == (hexsid, hexsid) and r["resume_command"] == resume(D, hexsid)
+    assert (r["sid"], r["source_sid"]) == (hexsid, hexsid)
+    assert_resume(r, D, hexsid)
     assert hexsid.upper() not in json.dumps(r)
     log = load_log(r)
     assert (log["sid"], log["source_sid"]) == (hexsid, hexsid)
@@ -781,13 +790,28 @@ def test_resume_command_is_safe_for_a_hostile_destination(machine, tmp_path):
     r = run_import(b, z, dest)
 
     D = canonical_path(dest)
-    assert r["resume_command"] == resume(D, SID)
+    assert_resume(r, D, SID)
     assert r["resume_command"].startswith("Set-Location -LiteralPath '") and '"' not in r["resume_command"]
     if POWERSHELL is not None:
-        parsed = parse_in_powershell(r["resume_command"], str(D))
+        # R43: what PowerShell reads out of the command is exactly the two raw fields.
+        parsed = parse_in_powershell(r["resume_command"], r["resume_folder"])
         assert parsed["errors"] == 0 and parsed["names"] == ["Set-Location", "claude"] and parsed["statements"] == 2
-        assert parsed["literal_equals_dest"] is True
-        assert parsed["claude_args"] == ["claude", "--resume", SID]
+        assert parsed["literal_equals_dest"] is True and parsed["literal"] == r["resume_folder"] == str(D)
+        assert parsed["claude_args"] == ["claude", "--resume", r["resume_sid"]]
+
+
+def test_resume_fields_are_absent_values_when_the_session_is_nowhere(machine, tmp_path, monkeypatch):
+    """R43: resume_folder and resume_sid sit beside resume_command and are None together with it."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    monkeypatch.setattr(importer_mod, "_resume_folder", lambda plan, moved: None)
+
+    r = run_import(b, z, tmp_path / "b" / "work" / "proj")
+
+    assert (r["resume_command"], r["resume_folder"], r["resume_sid"]) == (None, None, None)
+    assert r["sid"] == SID
 
 
 # --------------------------------------------------------------------------- hard stop (undo contract)
@@ -1039,7 +1063,7 @@ def test_reimport_identical_noop(machine, tmp_path):
     assert r["import_id"] is None and r["log"] is None
     assert [g["action"] for g in r["git"]] == ["up-to-date"]
     assert r["incoming_files"] == [] and r["memory_incoming"] == []
-    assert r["resume_command"] == resume(canonical_path(dest), SID)
+    assert_resume(r, canonical_path(dest), SID)
     assert tree(tmp_path) == before
 
 
@@ -1080,14 +1104,22 @@ def test_move_existing_from_other_folder(machine, tmp_path):
     r = run_import(b, z, new)
     N = canonical_path(new)
     assert (r["status"], r["session_action"]) == ("identical", "skip")
-    assert r["resume_command"] == resume(old, SID)
+    assert_resume(r, old, SID)  # R43: the existing copy's folder, not dest
+    assert r["resume_folder"] != r["dest"]
     assert loc.read_bytes() == old_bytes and not (folder_of(b, N) / f"{SID}.jsonl").exists()
+
+    # Again, with nothing left to do (changed false): it still points at the existing copy's folder.
+    again = run_import(b, z, new)
+    assert (again["status"], again["session_action"], again["changed"]) == ("identical", "skip", False)
+    assert_resume(again, old, SID)
+    assert again["resume_folder"] != again["dest"]
 
     # Moved: one session id is never left in two project folders.
     r = run_import(b, z, new, move_existing=True)
 
     moved = folder_of(b, N) / f"{SID}.jsonl"
-    assert r["resume_command"] == resume(N, SID) and r["verification"]["ok"] is True
+    assert_resume(r, N, SID)
+    assert r["verification"]["ok"] is True
     assert not loc.exists() and not (loc.parent / SID).exists()
     assert {x["cwd"] for x in records(moved) if "cwd" in x} == {str(N)}
     assert (folder_of(b, N) / SID / "tool-results" / "x.txt").read_text(encoding="utf-8") == f"made in {N}\\a.py"

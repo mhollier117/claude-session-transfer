@@ -95,7 +95,7 @@ from .jsonl import (DROP_TYPES, RewriteStats, dumps_compact, rewrite_jsonl, rewr
 from .pathmap import PathMap
 from .planner import ImportPlan, _Private, build_plan, memory_index_missing_lines
 from .priorcopy import IMPORTS as _IMPORTS
-from .safetext import resume_command
+from .safetext import canonical_sid, resume_command
 
 _CHUNK = 1024 * 1024
 _MIN_BATCH = 64
@@ -893,7 +893,11 @@ def _report(plan: ImportPlan, *, changed: bool, import_id: str | None, log: Path
         "sid": sid,
         "source_sid": plan.sid,
         "dest": str(plan.dest),
-        "resume_command": resume_command(resume_at, sid) if resume_at is not None else None,  # R36
+        # R36 / R43: resume_command is for display. A skill builds its own commands from the two raw
+        # fields beside it: the exact folder (unquoted; it can differ from dest) and the canonical id.
+        "resume_command": resume_command(resume_at, sid) if resume_at is not None else None,
+        "resume_folder": str(resume_at) if resume_at is not None else None,
+        "resume_sid": canonical_sid(sid) if resume_at is not None else None,
         "incoming_files": list(c.incoming_files) if c else [],
         "memory_incoming": list(c.memory_incoming) if c else [],
         "memory_merged": list(c.memory_merged) if c else [],

@@ -151,12 +151,14 @@ def test_cli_export_import_subprocess(machine, tmp_path):
     assert done["status"] == "new" and done["changed"] is True and done["import_id"]
     assert done["verification"] == {"ok": True, "errors": []}
     assert done["resume_command"] == f"Set-Location -LiteralPath '{D}'; claude --resume {SID}"
+    assert (done["resume_folder"], done["resume_sid"]) == (str(D), SID)  # R43: raw fields beside the command
     assert (D / "a.py").read_bytes() == b"print('a')\n"
     transcript = folder_of(b, D) / f"{SID}.jsonl"
     assert transcript.is_file()
 
     again = st(b, work, "import", "--zip", str(zip_path), "--dest", str(dest))
     assert again["status"] == "identical" and again["changed"] is False and again["import_id"] is None
+    assert (again["resume_folder"], again["resume_sid"]) == (str(D), SID)
 
     undone = st(b, work, "undo", "--import", done["import_id"])
     assert undone["complete"] is True and undone["import_id"] == done["import_id"]
