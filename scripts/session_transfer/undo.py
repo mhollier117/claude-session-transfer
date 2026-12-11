@@ -27,10 +27,12 @@ a. creates, newest first. A present file is deleted when its sha256 matches. Wit
    saved right after each one; a newer one (a transcript resumed after a hard stop) is the user's.
    Any other present file is kept and reported as changed; a missing one is already undone.
    A `.git` folder the import created (it is in created_dirs) is removed whole at the end of this
-   phase when nobody committed in it (ruling R29, amended). That holds when every ref file in it,
-   at any depth (HEAD, packed-refs, refs/**, reftable/**, in modules/*/ and worktrees/*/ too, never
-   under logs/), is one the import wrote and, if present, still has its logged hash, and it has no
-   worktree folder the import did not make. A logged ref file that is missing is no change (a hard
+   phase when nobody committed in it (ruling R29, amended and clarified). That holds when every
+   ref file in it, at any depth (HEAD, packed-refs, refs/**, reftable/**, in modules/<path>/ and
+   worktrees/<name>/ too), is one the import wrote and, if present, still has its logged hash, and
+   it has no worktree folder the import did not make. Reflogs never count: a logs/ folder directly
+   inside a git dir (a folder holding HEAD that is the .git, modules/<path>/ or worktrees/<name>/).
+   Any other `logs` folder (a submodule at logs or vendor/logs, a worktree named logs) is ordinary. A logged ref file that is missing is no change (a hard
    stop inside the install batch). Changes elsewhere in it (the index after `git status`, logs, new
    objects, config, hooks) do not keep it. Otherwise the whole `.git` stays (kept_git_dirs), and so
    do the project files the import wrote in that repo's work tree (kept), so the repo keeps its
@@ -78,6 +80,7 @@ import re
 import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 from . import gitops, liveness
 from .archive import _remove_tree
@@ -252,14 +255,36 @@ def _git_rel_parts(path: str, git_dir: str) -> list[str]:
     return os.path.relpath(_key(path), _key(git_dir)).split("\\")
 
 
-def _is_ref_file(parts: list[str]) -> bool:
-    """R29 (amended): a ref file at any depth in a .git, so in modules/<name>/ and worktrees/<name>/
-    too: HEAD or packed-refs, or anything under a refs/ or reftable/ folder; never anything under
-    a logs/ folder (reflogs). parts: the path below the .git, casefolded."""
-    for p in parts[:-1]:
+def _git_dir_test(git_dir: str, logged: set[str]) -> Callable[[list[str]], bool]:
+    """R29 (clarified): is this folder below the .git (parts casefolded; [] is the .git itself) a
+    git dir? Only the .git itself, modules/<any path>/ or worktrees/<name>/ holding a HEAD (on disk
+    or logged). Only a logs/ folder directly inside a git dir holds reflogs."""
+    cache: dict[tuple, bool] = {}
+
+    def is_git_dir(parts: list[str]) -> bool:
+        if not parts:
+            return True
+        if not ((parts[0] == "modules" and len(parts) >= 2) or (parts[0] == "worktrees" and len(parts) == 2)):
+            return False
+        t = tuple(parts)
+        if t not in cache:
+            head = os.path.join(git_dir, *parts, "HEAD")
+            cache[t] = _key(head) in logged or os.path.isfile(lp(head))
+        return cache[t]
+
+    return is_git_dir
+
+
+def _is_ref_file(parts: list[str], is_git_dir: Callable[[list[str]], bool]) -> bool:
+    """R29 (amended, clarified): a ref file at any depth in a .git, so in modules/<path>/ and
+    worktrees/<name>/ too: HEAD or packed-refs, or anything under a refs/ or reftable/ folder; never
+    anything under a reflog folder (a logs/ folder directly inside a git dir). Any other `logs`
+    component (a submodule at logs or vendor/logs, a worktree named logs) is an ordinary folder.
+    parts: the path below the .git, casefolded."""
+    for i, p in enumerate(parts[:-1]):
         if p in _REF_DIRS:
             return True
-        if p == "logs":
+        if p == "logs" and is_git_dir(parts[:i]):
             return False
     return parts[-1] in _REF_FILES
 
@@ -267,16 +292,17 @@ def _is_ref_file(parts: list[str]) -> bool:
 def _git_refs_changed(git_dir: str, creates: list[dict]) -> bool:
     """R29 (amended): has anyone committed in this .git since the import? True when it holds a ref
     file the import did not write, a ref file whose content differs from the hash logged for it, or
-    a worktree folder (in any worktrees/ folder) the import did not make. A logged ref file that is
-    missing is no change: a hard stop inside the install batch leaves later ones unwritten."""
+    a worktree folder (in a worktrees/ folder directly inside a git dir) the import did not make. A
+    logged ref file that is missing is no change: a hard stop inside the install batch leaves later
+    ones unwritten."""
     gk = _key(git_dir)
+    mine = [e for e in creates if e.get("kind") == "git" and _under(e["path"], git_dir)]
+    is_git_dir = _git_dir_test(git_dir, {_key(e["path"]) for e in mine})
     logged: dict[str, dict] = {}
     logged_dirs: set[str] = set()
-    for e in creates:
-        if e.get("kind") != "git" or not _under(e["path"], git_dir):
-            continue
+    for e in mine:
         k = _key(e["path"])
-        if _is_ref_file(_git_rel_parts(e["path"], git_dir)):
+        if _is_ref_file(_git_rel_parts(e["path"], git_dir), is_git_dir):
             logged[k] = e
         d = os.path.dirname(k)
         while d.startswith(gk + "\\") and d not in logged_dirs:
@@ -297,15 +323,15 @@ def _git_refs_changed(git_dir: str, creates: list[dict]) -> bool:
         rel = os.path.relpath(dirpath, base)
         parts = [] if rel == "." else [p.casefold() for p in rel.split("\\")]
         if not any(p in _REF_DIRS for p in parts):
-            dirnames[:] = [d for d in dirnames if d.casefold() != "logs"]  # reflogs: never refs
-            if parts and parts[-1] == "worktrees":
+            if is_git_dir(parts):
+                dirnames[:] = [d for d in dirnames if d.casefold() != "logs"]  # its reflogs: never refs
+            if parts and parts[-1] == "worktrees" and is_git_dir(parts[:-1]):
                 if any(_key(os.path.join(git_dir, rel, d)) not in logged_dirs for d in dirnames):
                     return True  # a worktree added since the import
         for n in names:
-            if _is_ref_file(parts + [n.casefold()]) and _key(os.path.join(git_dir, rel, n)) not in logged:
+            if _is_ref_file(parts + [n.casefold()], is_git_dir) and _key(os.path.join(git_dir, rel, n)) not in logged:
                 return True
     return False
-
 
 def _created_git_dirs(created_dirs: list[str], creates: list[dict]) -> list[str]:
     """The .git folders the import made (in created_dirs) and installed git files into."""

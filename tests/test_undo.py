@@ -765,56 +765,96 @@ def test_hard_stop_inside_restore_then_rerun(machine, tmp_path, monkeypatch):
     assert machine_state(a, tmp_path / "a") == before
 
 
-def installed_repo(machine, tmp_path, submodule: bool = False) -> tuple:
-    """A's project is a repo (with a submodule `mod` if asked); B imports it into a new folder,
-    so the import installs its .git: (b, report, dest, the import's project files)."""
+def installed_repo(machine, tmp_path, submodule: str | None = None, a_worktree: str | None = None) -> tuple:
+    """A's project is a repo (with a submodule at the path `submodule`, and a linked worktree named
+    `a_worktree` outside the project, if asked); B imports it into a new folder, so the import
+    installs its .git: (b, report, dest, the import's project files)."""
     a, b = machine("a"), machine("b")
     launch = init_repo(project(tmp_path))
     if submodule:
         upstream = init_repo(tmp_path / "upstream" / "lib", "lib content", "lib first")
-        git(launch, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "mod")
+        git(launch, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), submodule)
         git(launch, "commit", "-q", "-m", "add submodule")
+    if a_worktree:
+        git(launch, "worktree", "add", "-q", "--detach", str(tmp_path / "a" / a_worktree))
     make_session(a, launch, SID)
     r = run_import(b, export_zip(a, tmp_path), tmp_path / "b" / "work" / "proj")
     D = canonical_path(tmp_path / "b" / "work" / "proj")
     return b, r, D, [e["path"] for e in creates(load_log(r)) if e["kind"] == "project"]
 
 
-def test_undo_keeps_installed_git_after_a_submodule_commit(machine, tmp_path):
-    """R29 amended: a commit inside a submodule changes only .git/modules/mod/HEAD; the .git and
-    the work tree are kept, so the commit survives."""
-    b, r, D, project_files = installed_repo(machine, tmp_path, submodule=True)
-    assert any("\\modules\\mod\\" in e["path"] for e in creates(load_log(r)) if e["kind"] == "git")
+@pytest.mark.parametrize("name", ["mod", "logs", "vendor/logs"])
+def test_undo_keeps_installed_git_after_a_submodule_commit(machine, tmp_path, name):
+    """R29 amended and clarified: a commit inside a submodule changes only .git/modules/<name>/HEAD;
+    the .git and the work tree are kept, so the commit survives. A submodule at logs or vendor/logs
+    is an ordinary folder, not a reflog folder."""
+    b, r, D, project_files = installed_repo(machine, tmp_path, submodule=name)
+    module = "\\modules\\" + name.replace("/", "\\") + "\\"
+    assert any(module in e["path"] for e in creates(load_log(r)) if e["kind"] == "git")
+    sub = D.joinpath(*name.split("/"))
     git(D, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
-    write(D / "mod" / "lib2.txt", "b's work")
-    git(D / "mod", "add", "lib2.txt")
-    git(D / "mod", "commit", "-q", "-m", "work on b inside the submodule")
-    sha = git(D / "mod", "rev-parse", "HEAD")
+    write(sub / "lib2.txt", "b's work")
+    git(sub, "add", "lib2.txt")
+    git(sub, "commit", "-q", "-m", "work on b inside the submodule")
+    sha = git(sub, "rev-parse", "HEAD")
 
     u = undo_import(b, r["import_id"])
 
     assert u["kept_git_dirs"] == [{"path": str(D / ".git"), "reason": "new commits or refs since import"}]
     assert u["removed_git_dirs"] == [] and sorted(u["kept"]) == sorted(project_files)
     assert all(os.path.isfile(p) for p in project_files)
-    assert git(D / "mod", "cat-file", "-t", sha) == "commit" and u["complete"] is True
+    assert git(sub, "cat-file", "-t", sha) == "commit" and u["complete"] is True
 
 
-def test_undo_keeps_installed_git_after_a_detached_worktree_commit(machine, tmp_path):
-    """R29 amended: a commit in a detached linked worktree changes only .git/worktrees/wt/HEAD (and
-    the worktree folder is new); the .git and the work tree are kept, so the commit survives."""
+@pytest.mark.parametrize("name", ["wt", "logs"])
+def test_undo_keeps_installed_git_after_a_detached_worktree_commit(machine, tmp_path, name):
+    """R29 amended and clarified: a commit in a detached linked worktree changes only
+    .git/worktrees/<name>/HEAD (and the worktree folder is new); the .git and the work tree are
+    kept, so the commit survives. A worktree named logs is not a reflog folder."""
     b, r, D, project_files = installed_repo(machine, tmp_path)
-    wt = tmp_path / "b" / "work" / "wt"
+    wt = tmp_path / "b" / "work" / name
     git(D, "worktree", "add", "-q", "--detach", str(wt))
     write(wt / "new.txt", "b's work")
     git(wt, "add", "new.txt")
     git(wt, "commit", "-q", "-m", "work on b in a detached worktree")
     sha = git(wt, "rev-parse", "HEAD")
+    assert (D / ".git" / "worktrees" / name / "HEAD").is_file()  # git named its git dir after the folder
 
     u = undo_import(b, r["import_id"])
 
     assert u["kept_git_dirs"] == [{"path": str(D / ".git"), "reason": "new commits or refs since import"}]
     assert u["removed_git_dirs"] == [] and sorted(u["kept"]) == sorted(project_files)
     assert git(wt, "cat-file", "-t", sha) == "commit" and u["complete"] is True
+
+
+def test_undo_removes_installed_git_after_reflog_only_changes(machine, tmp_path):
+    """R29 clarified: reflogs in the .git, in a submodule's git dir and in a worktree's git dir
+    (a logs/ folder directly inside each) are tolerated: with nothing else changed the .git goes
+    and the machine is exactly as before."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    upstream = init_repo(tmp_path / "upstream" / "lib", "lib content", "lib first")
+    git(launch, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "mod")
+    git(launch, "commit", "-q", "-m", "add submodule")
+    git(launch, "worktree", "add", "-q", "--detach", str(tmp_path / "a" / "wt"))
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    before = machine_state(b, tmp_path / "b")
+    r = run_import(b, z, dest)
+    D = canonical_path(dest)
+    logged = [e["path"] for e in creates(load_log(r)) if e["kind"] == "git"]
+    for git_dir in (D / ".git", D / ".git" / "modules" / "mod", D / ".git" / "worktrees" / "wt"):
+        assert str(git_dir / "HEAD") in logged  # each one came in with the import
+        with open(git_dir / "logs" / "HEAD", "ab") as f:  # a reflog line more (or a new reflog)
+            f.write(b"0" * 40 + b" " + b"1" * 40 + b" b <b@x> 1 +0000\tcheckout: on b\n")
+        write(git_dir / "logs" / "refs" / "heads" / "on-b", "a new reflog file\n")
+
+    u = undo_import(b, r["import_id"])
+
+    assert u["removed_git_dirs"] == [str(D / ".git")] and u["kept_git_dirs"] == [] and u["kept"] == []
+    assert u["complete"] is True and u["changed"] == []
+    assert machine_state(b, tmp_path / "b") == before
 
 
 def test_hard_stop_inside_git_install_then_undo(machine, tmp_path, monkeypatch):
@@ -887,3 +927,23 @@ def test_git_refs_changed_rules(tmp_path):
     os.unlink(g / "packed-refs")
     write(g / "worktrees" / "wt2" / "gitdir", "C:/other/.git")
     assert changed() is True  # a worktree folder the import did not make, even without a HEAD
+    shutil.rmtree(g / "worktrees" / "wt2")
+    # Clarified: only a logs/ folder directly inside a git dir (holding HEAD) holds reflogs.
+    write(g / "worktrees" / "wt" / "logs" / "HEAD", "reflog")
+    write(g / "modules" / "m" / "logs" / "HEAD", "reflog")
+    assert changed() is False  # reflogs of the .git's own worktree and submodule
+    write(g / "modules" / "logs" / "HEAD", "f" * 40 + "\n")
+    assert changed() is True  # a submodule at logs: its HEAD is a ref file
+    shutil.rmtree(g / "modules" / "logs")
+    write(g / "modules" / "vendor" / "logs" / "refs" / "heads" / "main", "f" * 40 + "\n")
+    assert changed() is True  # a submodule at vendor/logs
+    shutil.rmtree(g / "modules" / "vendor")
+    write(g / "refs" / "heads" / "logs" / "x", "f" * 40 + "\n")
+    assert changed() is True  # a branch under refs/heads/logs/
+    shutil.rmtree(g / "refs" / "heads" / "logs")
+    assert changed() is False
+    # A submodule at the path `worktrees` is not a worktrees/ folder: a new folder in it is no worktree.
+    p = write(g / "modules" / "worktrees" / "HEAD", "9" * 40 + "\n")
+    with_sub = logged + [{"op": "create", "path": str(p), "kind": "git", "sha256": sha256_of(p)}]
+    write(g / "modules" / "worktrees" / "objects" / "ab" / "cdef", "a new loose object")
+    assert changed(with_sub) is False
