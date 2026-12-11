@@ -18,7 +18,7 @@ from session_transfer.exporter import ExportOptions
 from session_transfer.findzips import find_zips, removable_roots
 
 from conftest import make_session
-from test_importer import (SID, export_zip, folder_of, full_records, init_repo, project, side_data,
+from test_importer import (SID, diverged, export_zip, folder_of, full_records, init_repo, project, side_data,
                            two_turn_records, write)
 
 ST = Path(__file__).resolve().parents[1] / "scripts" / "st.py"
@@ -499,3 +499,54 @@ def test_cli_find_uses_default_roots(machine, monkeypatch, capsys, tmp_path):
     assert code == 0 and [Path(x["path"]) for x in out["zips"]] == [z]
     code, out = run_main(capsys, "find", "--root", str(tmp_path / "empty"), *machine_flags(env))
     assert (code, out) == (0, {"ok": True, "zips": []})
+
+
+def test_find_zips_default_roots_are_the_known_folders(machine, monkeypatch, tmp_path):
+    """R32: Downloads and the Desktop are where Windows says (OneDrive moves them), not under the profile."""
+    env = machine("a")
+    desktop = tmp_path / "OneDrive - Bastionpoint Technology LLC" / "Desktop"
+    downloads = tmp_path / "elsewhere" / "Downloads"
+    asked = []
+
+    def where(name, home):
+        asked.append((name, home))
+        return {"Desktop": desktop, "Downloads": downloads}[name]
+
+    monkeypatch.setattr(findzips, "removable_roots", lambda: [])
+    monkeypatch.setattr(findzips, "known_folder", where)
+    on_desktop = session_zip(desktop / "d.zip", sid="s-desk", mtime=1_700_000_002)
+    in_downloads = session_zip(downloads / "dl.zip", sid="s-dl", mtime=1_700_000_001)
+    session_zip(env.home / "Desktop" / "old.zip", sid="s-old")  # the profile's own folder is no longer a root
+
+    assert [Path(z["path"]) for z in find_zips(env)] == [on_desktop, in_downloads]
+    assert sorted(asked) == [("Desktop", env.home), ("Downloads", env.home)]
+
+
+# --------------------------------------------------------------------------- plan agrees with import (R26)
+
+
+def test_cli_plan_agrees_with_import_about_an_earlier_copy(machine, tmp_path):
+    """After a diverged zip was imported as a copy, `plan` says what `import` will say: identical."""
+    a, launch, z2, _ = diverged(machine, tmp_path)
+    work = tmp_path / "cwd"
+    work.mkdir()
+
+    before = st(a, work, "plan", "--zip", str(z2), "--dest", str(launch))
+    assert (before["session"]["status"], before["session"]["action"]) == ("diverged", "copy")
+    assert before["session"]["new_sid"] and not any(w.startswith("already-imported-as:") for w in before["warnings"])
+
+    first = st(a, work, "import", "--zip", str(z2), "--dest", str(launch))
+    copy_sid = first["sid"]
+    assert first["session_action"] == "copy" and copy_sid != SID
+
+    planned = st(a, work, "plan", "--zip", str(z2), "--dest", str(launch))
+    assert (planned["session"]["status"], planned["session"]["action"], planned["session"]["new_sid"]) == (
+        "identical", "skip", None)
+    assert f"already-imported-as:{copy_sid}" in planned["warnings"]
+    assert planned["session"]["transcript"] == str(folder_of(a, launch) / f"{copy_sid}.jsonl")
+    assert [x["transcript"] for x in planned["session"]["existing"]] == [planned["session"]["transcript"]]
+
+    again = st(a, work, "import", "--zip", str(z2), "--dest", str(launch))
+    assert (again["status"], again["session_action"], again["changed"], again["sid"]) == (
+        planned["session"]["status"], planned["session"]["action"], False, copy_sid)
+    assert f"already-imported-as:{copy_sid}" in again["warnings"]

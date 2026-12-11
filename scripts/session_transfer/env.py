@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import time
+import uuid
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +37,60 @@ def default_env() -> Env:
         username=os.environ.get("USERNAME", ""),
         computer=os.environ.get("COMPUTERNAME", ""),
     )
+
+
+_KNOWN_FOLDER_IDS = {
+    "Desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",  # FOLDERID_Desktop
+    "Downloads": "374DE290-123F-4565-9164-39C4925E467B",  # FOLDERID_Downloads
+}
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8)]
+
+
+def _shell_known_folder(folder_id: str) -> str | None:
+    """SHGetKnownFolderPath for the current user, or None when the call fails."""
+    u = uuid.UUID(folder_id)
+    guid = _GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    shell32.SHGetKnownFolderPath.argtypes = [ctypes.POINTER(_GUID), wintypes.DWORD, wintypes.HANDLE,
+                                             ctypes.POINTER(ctypes.c_void_p)]
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long  # HRESULT
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+    out = ctypes.c_void_p()
+    hr = shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out))
+    try:
+        return ctypes.wstring_at(out.value) if hr >= 0 and out.value else None
+    finally:
+        if out.value:  # to be freed whether the call succeeded or not
+            ole32.CoTaskMemFree(out)
+
+
+def known_folder(name: str, home: Path) -> Path:
+    """The user's real Desktop or Downloads folder (ruling R32).
+
+    OneDrive can move these out of the profile (``...\\OneDrive - <company>\\Desktop``), so
+    ``home\\Desktop`` is not always where the user's Desktop is. The Windows Known Folder is used only
+    when home is the real user profile (``%USERPROFILE%``); for any other home (a fake machine in a
+    test, ``--home``) the answer is ``home / name``, which also is the fallback when Windows cannot
+    answer.
+    """
+    folder_id = _KNOWN_FOLDER_IDS.get(name)
+    if folder_id is None:
+        raise ValueError(f"unknown folder {name!r} (expected one of {', '.join(_KNOWN_FOLDER_IDS)})")
+    profile = os.environ.get("USERPROFILE")
+    if profile and os.path.normcase(os.path.normpath(str(home))) == os.path.normcase(os.path.normpath(profile)):
+        try:
+            found = _shell_known_folder(folder_id)
+        except (OSError, AttributeError):
+            found = None
+        if found:
+            return Path(found)
+    return home / name
 
 
 def _utf16_units(s: str) -> list[int]:

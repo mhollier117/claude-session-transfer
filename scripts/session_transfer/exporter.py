@@ -39,7 +39,7 @@ from pathlib import Path
 from . import FORMAT, FORMAT_VERSION, __version__, gitops
 from . import transcript as tr
 from .archive import UnsafeZipError, ZipBuilder, validate_zip
-from .env import Env, encode_folder_name, lp, replace_with_retry
+from .env import Env, encode_folder_name, known_folder, lp, replace_with_retry
 from .exporter_collect import (Collector, Item, PrivateGuard, TreeStats, forms, plan_files, readable,
                                scan_transcript)
 
@@ -119,7 +119,7 @@ def _taken(path: Path) -> bool:
 def _output_path(env: Env, opts: ExportOptions, name: str) -> Path:
     """The zip path to write: never an existing zip, nor one whose .partial exists (-2, -3, ...)."""
     if opts.out is None:
-        out = env.home / "Desktop" / name
+        out = known_folder("Desktop", env.home) / name  # R32: OneDrive may have moved it
     else:
         out = Path(os.path.abspath(str(opts.out)))
         if os.path.isdir(lp(out)):

@@ -257,3 +257,83 @@ def test_replace_with_retry_does_not_retry_other_errors(monkeypatch, tmp_path):
     with pytest.raises(FileNotFoundError):
         env_mod.replace_with_retry(tmp_path / "a", tmp_path / "b")
     assert calls["n"] == 1
+
+
+# --------------------------------------------------------------------------- known_folder (ruling R32)
+
+
+def _powershell(command: str) -> str:
+    import subprocess
+
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + command],
+        capture_output=True, check=True, timeout=120,
+    ).stdout
+    return out.decode("utf-8").strip()
+
+
+def test_known_folder_real_profile_matches_windows():
+    import os
+
+    from session_transfer.env import known_folder
+
+    profile = Path(os.environ["USERPROFILE"])
+    assert known_folder("Desktop", profile) == Path(_powershell("[Environment]::GetFolderPath('Desktop')"))
+    downloads = _powershell("(New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path")
+    assert known_folder("Downloads", profile) == Path(downloads)
+    # The home is compared the way Windows compares paths: case and a trailing slash do not matter.
+    assert known_folder("Desktop", Path(str(profile).upper() + "\\")) == known_folder("Desktop", profile)
+
+
+def test_known_folder_fake_home_never_asks_windows(monkeypatch, tmp_path):
+    import session_transfer.env as env_mod
+
+    def boom(folder_id):
+        raise AssertionError("a fake home must not use the real Known Folder")
+
+    monkeypatch.setattr(env_mod, "_shell_known_folder", boom)
+    home = tmp_path / "Users" / "bob"
+    assert env_mod.known_folder("Desktop", home) == home / "Desktop"
+    assert env_mod.known_folder("Downloads", home) == home / "Downloads"
+
+
+def test_known_folder_follows_a_redirect_only_for_the_real_profile(monkeypatch, tmp_path):
+    import session_transfer.env as env_mod
+
+    profile = tmp_path / "Users" / "mhollier"
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    asked = []
+    redirected = r"C:\Users\mhollier\OneDrive - Bastionpoint Technology LLC\Desktop"
+    monkeypatch.setattr(env_mod, "_shell_known_folder", lambda fid: asked.append(fid) or redirected)
+    assert env_mod.known_folder("Desktop", profile) == Path(redirected)
+    assert asked == ["B4BFCC3A-DB2C-424C-B029-7FE99A87C641"]
+    assert env_mod.known_folder("Desktop", tmp_path / "Users" / "someone-else") == (
+        tmp_path / "Users" / "someone-else" / "Desktop")
+    assert len(asked) == 1  # the other home never reached Windows
+
+
+def test_known_folder_falls_back_when_windows_cannot_answer(monkeypatch, tmp_path):
+    import session_transfer.env as env_mod
+
+    profile = tmp_path / "Users" / "mhollier"
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    for answer in (None, ""):
+        monkeypatch.setattr(env_mod, "_shell_known_folder", lambda fid, a=answer: a)
+        assert env_mod.known_folder("Downloads", profile) == profile / "Downloads"
+
+    def fails(fid):
+        raise OSError("no shell")
+
+    monkeypatch.setattr(env_mod, "_shell_known_folder", fails)
+    assert env_mod.known_folder("Downloads", profile) == profile / "Downloads"
+    monkeypatch.delenv("USERPROFILE")
+    assert env_mod.known_folder("Desktop", profile) == profile / "Desktop"
+
+
+def test_known_folder_rejects_other_names(tmp_path):
+    import pytest
+
+    from session_transfer.env import known_folder
+
+    with pytest.raises(ValueError, match="Documents"):
+        known_folder("Documents", tmp_path)

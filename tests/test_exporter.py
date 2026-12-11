@@ -759,6 +759,21 @@ def test_default_output_on_desktop(machine, tmp_path):
     assert re.fullmatch(r"claude-session-myproj-my-session-\d{8}-\d{4}\.zip", z.name)
 
 
+def test_default_output_uses_the_real_desktop(machine, monkeypatch, tmp_path):
+    """R32: the Desktop is where Windows says, which OneDrive may have moved out of the profile."""
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    desktop = tmp_path / "OneDrive - Bastionpoint Technology LLC" / "Desktop"
+    asked = []
+    monkeypatch.setattr(exporter, "known_folder", lambda name, home: asked.append((name, home)) or desktop)
+    dry = export_dry_run(env, opts())
+    assert Path(dry["out"]).parent == desktop and asked == [("Desktop", env.home)]
+    z = Path(run_export(env, opts())["zip"])
+    assert z.parent == desktop and z.is_file()
+    assert not (env.home / "Desktop").exists()
+
+
 def test_output_zip_inside_project_excluded(machine, tmp_path):
     env = machine("a")
     launch = project(tmp_path)

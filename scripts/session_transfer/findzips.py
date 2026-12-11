@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .archive import read_manifest
-from .env import Env, lp
+from .env import Env, known_folder, lp
 
 _DRIVE_REMOVABLE = 2
 _SEM_FAILCRITICALERRORS = 0x0001  # no "there is no disk in the drive" dialog for an empty card reader
@@ -140,7 +140,7 @@ def find_zips(env: Env, roots: list[Path] | None = None) -> list[dict]:
     """
     with _quiet_drives():
         if roots is None:
-            roots = [*removable_roots(), env.home / "Downloads", env.home / "Desktop"]
+            roots = [*removable_roots(), known_folder("Downloads", env.home), known_folder("Desktop", env.home)]
         seen: set[str] = set()
         found: list[tuple[int, str, dict]] = []
 

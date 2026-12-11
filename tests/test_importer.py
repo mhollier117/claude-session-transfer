@@ -20,7 +20,7 @@ from session_transfer.importer import ImportFailed, run_import
 from session_transfer.jsonl import DROP_TYPES, rewrite_jsonl
 from session_transfer.liveness import process_start_filetime
 from session_transfer.pathmap import PathMap
-from session_transfer.planner import build_plan
+from session_transfer.planner import build_plan, plan_to_dict
 
 from conftest import default_records, make_session
 
@@ -588,6 +588,68 @@ def test_reimport_after_diverged_copy_noop(machine, tmp_path):
     Path(first["log"]).write_text(json.dumps(log), encoding="utf-8")
     again = run_import(a, z2, launch)
     assert (again["session_action"], again["changed"]) == ("copy", True) and again["sid"] not in (SID, new)
+
+
+def test_plan_after_diverged_copy_says_identical(machine, tmp_path):
+    """R26: `plan` agrees with `import` about an earlier copy of the same zip (the planner finds it)."""
+    a, launch, z2, _ = diverged(machine, tmp_path)
+    ahead = build_plan(a, z2, launch)
+    assert (ahead.status, ahead.session_action, ahead.prior) == ("diverged", "copy", None)  # no copy yet
+    first = run_import(a, z2, launch)
+    new = first["sid"]
+    before = tree(tmp_path)
+
+    plan = build_plan(a, z2, launch)
+
+    assert (plan.status, plan.session_action, plan.new_sid) == ("identical", "skip", None)
+    assert plan.prior is not None and (plan.prior.sid, plan.prior.import_id) == (new, first["import_id"])
+    assert [x.transcript for x in plan.existing] == [folder_of(a, launch) / f"{new}.jsonl"]
+    assert plan.compared is None and (plan.incoming_only, plan.existing_only) == (0, 0)
+    assert f"already-imported-as:{new}" in plan.warnings
+    with zipfile.ZipFile(z2) as zf:
+        assert plan.zip_identity == hashlib.sha256(zf.read("manifest.json")).hexdigest()
+    assert any(new_side == str(folder_of(a, launch) / new) for _old, new_side in plan.pathmap_pairs)
+    d = plan_to_dict(plan)["session"]
+    assert (d["status"], d["action"], d["new_sid"]) == ("identical", "skip", None)
+    assert d["transcript"] == str(folder_of(a, launch) / f"{new}.jsonl")
+    assert tree(tmp_path) == before  # a plan writes nothing
+
+    # An explicit copy asks for the same, so it finds the same copy; replace and skip never make a copy.
+    assert build_plan(a, z2, launch, session_mode="copy").prior.sid == new
+    replace = build_plan(a, z2, launch, session_mode="replace")
+    assert (replace.session_action, replace.prior, replace.new_sid) == ("replace", None, None)
+    assert build_plan(a, z2, launch, session_mode="skip").prior is None
+    # A caller that names the copy's id decides for itself.
+    given = "99999999-8888-4777-8666-555555555555"
+    named = build_plan(a, z2, launch, new_sid=given)
+    assert (named.session_action, named.new_sid, named.prior) == ("copy", given, None)
+
+    # The import goes through the same plan: nothing to do, the copy reported.
+    r = run_import(a, z2, launch)
+    assert (r["status"], r["session_action"], r["changed"], r["sid"]) == ("identical", "skip", False, new)
+
+    # Once the copy's import is undone (or the copy is gone), the zip makes a copy again.
+    log = load_log(first)
+    log["undone"] = True
+    Path(first["log"]).write_text(json.dumps(log), encoding="utf-8")
+    after = build_plan(a, z2, launch)
+    assert (after.status, after.session_action, after.prior) == ("diverged", "copy", None)
+    assert after.new_sid not in (None, SID, new)
+
+
+def test_prior_copy_lives_in_the_shared_module(machine, tmp_path):
+    """The importer keeps no copy of the detection (one helper, used by the planner)."""
+    assert not hasattr(importer_mod, "_prior_copy") and not hasattr(importer_mod, "_zip_identity")
+    from session_transfer.priorcopy import IMPORTS, find_prior_copy, zip_identity
+
+    a, launch, z2, _ = diverged(machine, tmp_path)
+    assert IMPORTS == importer_mod._IMPORTS
+    identity = zip_identity(z2)
+    assert find_prior_copy(a, identity, SID) is None
+    first = run_import(a, z2, launch)
+    found = find_prior_copy(a, identity, SID)
+    assert found is not None and found.sid == first["sid"]
+    assert find_prior_copy(a, identity, None) is None and find_prior_copy(a, "0" * 64, SID) is None
 
 
 # --------------------------------------------------------------------------- hard stop (undo contract)

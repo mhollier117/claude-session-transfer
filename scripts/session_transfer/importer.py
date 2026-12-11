@@ -19,7 +19,9 @@ Import log: <claude>/session-transfer/imports/<import_id>/log.json, a write-ahea
 
 `zip_identity` is the sha256 of the zip's manifest.json bytes and `source_sid` the session id it
 holds (ruling R26): a re-import of a zip that was already installed as a copy finds that copy
-through them instead of making another one.
+through them instead of making another one. The planner does the finding (priorcopy.py), so `plan`
+and `import` agree: with an earlier copy the plan is status identical, action skip, new_sid None
+and plan.prior set; the import then reports the copy's sid and logs new_sid null.
 
 Entries, in the order their actions ran:
 
@@ -78,7 +80,6 @@ import os
 import re
 import shutil
 import subprocess
-import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -87,12 +88,13 @@ from typing import Callable
 
 from . import gitops
 from . import transcript as tr
-from .archive import MANIFEST_NAME, UnsafeZipError, _remove_tree, extract_verified, open_member
+from .archive import _remove_tree, extract_verified, open_member
 from .env import Env, encode_folder_name, lp, replace_with_retry
 from .jsonl import (DROP_TYPES, RewriteStats, dumps_compact, rewrite_jsonl, rewrite_text_file,
                     transform_record, verify_jsonl)
 from .pathmap import PathMap
 from .planner import ImportPlan, _Private, build_plan, memory_index_missing_lines
+from .priorcopy import IMPORTS as _IMPORTS
 
 _CHUNK = 1024 * 1024
 _MIN_BATCH = 64
@@ -102,9 +104,6 @@ _HEADS = "refs/heads/"
 _NO_DROP: frozenset[str] = frozenset()
 _INSTALLS = ("install", "replace", "copy")
 _SOURCE_LIMIT = gitops.GIT_DIR_LIMIT  # a staged .git this long is moved to a short name before a fetch
-_IMPORTS = ("session-transfer", "imports")
-_LOG_HEAD = 16 * 1024  # zip_identity sits near the top of a log.json
-_MAX_MANIFEST = 256 * 1024 * 1024
 
 
 class ImportFailed(Exception):
@@ -883,7 +882,7 @@ def _verify(c: _Ctx) -> dict:
 
 def _report(plan: ImportPlan, *, changed: bool, import_id: str | None, log: Path | None, c: _Ctx | None,
             git: list[dict], resume_at: Path | None, verification: dict, staging: Path | None) -> dict:
-    sid = plan.new_sid or plan.sid
+    sid = plan.new_sid or (plan.prior.sid if plan.prior is not None else plan.sid)  # a prior copy is the session
     stats = c.transcript_stats if c is not None else None
     return {
         "import_id": import_id,
@@ -916,70 +915,11 @@ def _report(plan: ImportPlan, *, changed: bool, import_id: str | None, log: Path
 # --------------------------------------------------------------------------- earlier copies (R26)
 
 
-def _zip_identity(zip_path: Path) -> tuple[str, str | None]:
-    """Ruling R26: (sha256 of the zip's manifest.json bytes, the session id it names or None)."""
-    with open_member(zip_path, MANIFEST_NAME) as f:
-        data = f.read(_MAX_MANIFEST + 1)
-    if len(data) > _MAX_MANIFEST:
-        raise UnsafeZipError(f"{MANIFEST_NAME} is implausibly large")
-    sid = None
-    try:
-        source = json.loads(data).get("source")
-        sid = source.get("sid") if isinstance(source, dict) else None
-    except (ValueError, AttributeError, RecursionError):
-        pass
-    return hashlib.sha256(data).hexdigest(), sid if isinstance(sid, str) else None
-
-
-@dataclass
-class _Prior:
-    sid: str
-    locations: list[tr.SessionLocation]
-    import_id: str
-
-
-def _prior_copy(env: Env, identity: str, source_sid: str | None) -> _Prior | None:
-    """The newest finished, not undone import of this same zip (zip_identity and source_sid) that
-    installed the session as a copy whose transcript is still on this machine."""
-    if not source_sid:
-        return None
-    folder = env.claude_dir.joinpath(*_IMPORTS)
-    try:
-        with os.scandir(lp(folder)) as it:
-            names = sorted((e.name for e in it if e.is_dir(follow_symlinks=False)), reverse=True)
-    except OSError:
-        return None
-    needle = identity.encode("ascii")
-    for name in names:  # import ids start with the time: newest first
-        try:
-            with open(lp(folder / name / "log.json"), "rb") as f:
-                if needle not in f.read(_LOG_HEAD):
-                    continue
-                f.seek(0)
-                log = json.loads(f.read())
-        except (OSError, ValueError, RecursionError):
-            continue
-        if (not isinstance(log, dict) or log.get("zip_identity") != identity
-                or log.get("source_sid") != source_sid or log.get("finished") is not True
-                or log.get("undone") or log.get("session_action") != "copy"):
-            continue
-        new_sid = log.get("new_sid")
-        try:
-            if not isinstance(new_sid, str) or str(uuid.UUID(new_sid)) != new_sid:
-                continue
-        except ValueError:
-            continue
-        locations = tr.find_sessions(env.claude_dir, new_sid)
-        if locations:
-            return _Prior(new_sid, locations, name)
-    return None
-
-
-def _prior_folder(plan: ImportPlan, prior: _Prior) -> Path | None:
-    """Where `claude --resume` finds the earlier copy."""
-    if any(_key(loc.project_dir) == _key(plan.target_project_dir) for loc in prior.locations):
+def _prior_folder(plan: ImportPlan) -> Path | None:
+    """Where `claude --resume` finds the earlier copy (plan.prior, found by the planner)."""
+    loc = plan.prior.location_in(plan.target_project_dir)
+    if _key(loc.project_dir) == _key(plan.target_project_dir):
         return plan.dest
-    loc = prior.locations[0]
     try:
         cwd, _ = tr.launch_cwd(loc.transcript, loc.project_dir.name)
     except OSError:
@@ -1006,21 +946,15 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     """
     zip_path, dest = Path(zip_path), Path(dest)
     try:
-        identity, zip_sid = _zip_identity(zip_path)
-        prior = _prior_copy(env, identity, zip_sid)
-        plan = build_plan(env, zip_path, dest, session_mode=session_mode, label=label,
-                          new_sid=prior.sid if prior else None)
+        plan = build_plan(env, zip_path, dest, session_mode=session_mode, label=label)
     except Exception as e:
         raise _not_started("plan failed", e) from e
     live_details = {"import_id": None, "reason": "session-live", "sid": plan.sid, "status": plan.status}
     if plan.session_action == "replace" and plan.live:
         raise ImportFailed(f"session {plan.sid} is running; it cannot be replaced while it is live", live_details)
-    # R26: this zip was already installed here as a copy, and that copy is still here: it is the
-    # copy this import would make, so the session counts as identical to it (no second copy).
-    duplicate = prior is not None and plan.session_action == "copy" and plan.new_sid == prior.sid
-    if duplicate:
-        plan.status, plan.session_action = "identical", "skip"
-        plan.warnings.append(f"already-imported-as:{prior.sid}")
+    # R26: the planner found that this zip was already installed here as a copy (plan.prior) and
+    # resolved the session as identical to it (no second copy).
+    duplicate = plan.prior is not None
     moves = _move_plan(plan) if move_existing and not duplicate else None
     if moves is not None and plan.live:
         raise ImportFailed(f"session {plan.sid} is running; it cannot be moved while it is live", live_details)
@@ -1030,7 +964,7 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         raise _not_started("plan failed", e) from e
 
     def resume_at(moved: bool) -> Path | None:
-        return _prior_folder(plan, prior) if duplicate else _resume_folder(plan, moved)
+        return _prior_folder(plan) if duplicate else _resume_folder(plan, moved)
 
     if not _has_work(plan, moves, fetch):
         git = []
@@ -1050,7 +984,7 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     log: _Log | None = None
     try:
         log = _Log(env.claude_dir.joinpath(*_IMPORTS, plan.import_id), {
-            "import_id": plan.import_id, "zip_identity": identity, "source_sid": plan.sid,
+            "import_id": plan.import_id, "zip_identity": plan.zip_identity, "source_sid": plan.sid,
             "zip": str(plan.zip_path), "dest": str(plan.dest), "sid": plan.sid,
             "new_sid": plan.new_sid, "status": plan.status, "session_action": plan.session_action,
             "label": plan.label, "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),

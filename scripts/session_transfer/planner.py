@@ -31,6 +31,7 @@ from .archive import UnsafeZipError, check_entry_name, open_member, validate_zip
 from .env import Env, canonical_path, encode_folder_name, lp
 from .liveness import is_live
 from .pathmap import PathMap
+from .priorcopy import PriorCopy, find_prior_copy, zip_identity
 
 SESSION_MODES = ("auto", "replace", "copy", "skip")
 STATUSES = ("new", "identical", "incoming_extends", "existing_extends", "diverged")
@@ -94,7 +95,8 @@ class ImportPlan:
     staging: Path  # env.staging_root / import_id; only a path, nothing is created
     label: str  # for refs/remotes/import-<label>/*; defaults to the exporter's username
     status: str  # STATUSES
-    existing: list[tr.SessionLocation]  # every copy of the session on this machine
+    # Every copy of the session on this machine; when `prior` is set, the earlier copy of this zip instead.
+    existing: list[tr.SessionLocation]
     live: bool
     sid: str
     new_sid: str | None  # set when session_action is "copy"
@@ -123,6 +125,11 @@ class ImportPlan:
     # Ruling R22: rels the import writes or installs that can run code for the importer later
     # (Claude settings, .mcp.json, .claude hooks/commands/agents/skills, installed .git/config).
     executable_config: list[str] = field(default_factory=list)
+    # Ruling R26: sha256 of the zip's manifest.json bytes (run_import logs it), and the copy an earlier
+    # import of this same zip already made here. With a prior copy the session resolves to status
+    # "identical", action "skip", new_sid None, and the copy's own sid is prior.sid.
+    zip_identity: str = ""
+    prior: PriorCopy | None = None
 
 
 # --------------------------------------------------------------------------- manifest
@@ -727,8 +734,14 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
                label: str | None = None, new_sid: str | None = None) -> ImportPlan:
     """Validate the zip and decide every action of the import. Writes nothing (spec 6.4).
 
-    new_sid is the session id a copy gets (default: a fresh uuid4). run_import passes the id of an
-    earlier copy of the same zip (ruling R26), so its paths map exactly as they did then.
+    new_sid is the session id a copy gets (default: a fresh uuid4); giving one also leaves out the
+    earlier-copy check below.
+
+    Earlier copy (ruling R26): when the session would be installed as a copy, but an earlier import
+    of this same zip already made a copy that is still here (priorcopy.find_prior_copy), the plan
+    says so instead of making a second one: status "identical", session_action "skip", new_sid None,
+    ``existing`` the earlier copy, ``prior`` set, and the warning ``already-imported-as:<sid>``. Paths
+    in memory files map to the earlier copy's session folder.
     """
     if session_mode not in SESSION_MODES:
         raise ValueError(f"unknown session mode {session_mode!r} (expected one of {', '.join(SESSION_MODES)})")
@@ -778,7 +791,17 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         incoming_only, existing_only = len(incoming - mine), len(mine - incoming)
     live = is_live(env.claude_dir, sid)
     session_action = _session_action(status, session_mode)
-    new_sid = (new_sid or str(uuid.uuid4())) if session_action == "copy" else None
+    # Ruling R26: this zip was already installed here as a copy, and that copy is still here. It is the
+    # copy this import would make, so the session counts as identical to it: no second copy.
+    identity = zip_identity(zip_path)
+    prior = find_prior_copy(env, identity, sid) if session_action == "copy" and new_sid is None else None
+    if prior is not None:
+        status, session_action, new_sid = "identical", "skip", None
+        existing, compared, incoming_only, existing_only = list(prior.locations), None, 0, 0
+    elif session_action == "copy":
+        new_sid = new_sid or str(uuid.uuid4())
+    else:
+        new_sid = None
     if session_action == "replace" and live:
         warnings.append("replace-refused-live")  # run_import raises; the skill explains
 
@@ -790,7 +813,8 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         memory_root = _memory_root(dest)
     memory_dir = env.claude_dir / "projects" / encode_folder_name(str(memory_root)) / "memory"
 
-    pairs = _pairs(src, env, dest, target_project_dir, memory_dir, new_sid)
+    # The session folder of the copy this import makes, or of the earlier one it stands in for.
+    pairs = _pairs(src, env, dest, target_project_dir, memory_dir, prior.sid if prior is not None else new_sid)
     project_actions = _project_actions(src.files, dest, private, warnings, None if home_root else env.home)
     memory_actions = _memory_actions(zip_path, src.files, memory_dir, PathMap(pairs), warnings)
 
@@ -807,6 +831,8 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         warnings.append("venvs:" + ",".join(venvs))
     if mcp:
         warnings.append("mcp-servers:" + ",".join(mcp))
+    if prior is not None:
+        warnings.append(f"already-imported-as:{prior.sid}")
 
     import_id = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
     return ImportPlan(
@@ -817,7 +843,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         warnings=warnings, hooks=hooks, zip_path=zip_path, import_id=import_id,
         session_mode=session_mode, session_action=session_action, memory_root=memory_root,
         compared=compared, incoming_only=incoming_only, existing_only=existing_only,
-        venvs=venvs, mcp_servers_used=mcp, executable_config=executable,
+        venvs=venvs, mcp_servers_used=mcp, executable_config=executable, zip_identity=identity, prior=prior,
     )
 
 
@@ -876,7 +902,8 @@ def plan_to_dict(plan: ImportPlan) -> dict:
             "new_sid": plan.new_sid,
             "live": plan.live,
             "target_project_dir": str(plan.target_project_dir),
-            "transcript": str(plan.target_project_dir / f"{plan.new_sid or plan.sid}.jsonl"),
+            "transcript": str(plan.prior.location_in(plan.target_project_dir).transcript if plan.prior is not None
+                              else plan.target_project_dir / f"{plan.new_sid or plan.sid}.jsonl"),
             "existing": [{"transcript": str(x.transcript), "project_dir": str(x.project_dir),
                           "session_dir": str(x.session_dir)} for x in plan.existing],
             "compared": str(plan.compared) if plan.compared is not None else None,
