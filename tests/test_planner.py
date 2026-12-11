@@ -705,6 +705,52 @@ def test_plan_never_writes_into_claude_dir(machine, tmp_path):
     assert plan.hooks == []
 
 
+def test_plan_junction_to_home_inside_dest(machine, tmp_path):
+    """Re-review probe J3 (R23): dest\\h is a junction to the importer's home. A nested repo h must
+    not install .git there, and files under h/ must not be written into home."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(tmp_path / "a" / "work" / "myproj")
+    init_repo(launch / "h", content="h", message="h first")
+    write(launch / "h" / "a.txt", "hello")
+    write(launch / "h" / "sub" / "deep.txt", "deep")
+    write(launch / "top.txt", "top")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+
+    dest = tmp_path / "b" / "work" / "proj"
+    junction(dest / "h", b.home)
+    plan = build_plan(b, z, dest)
+    assert by_rel(plan.git_actions) == {".": "install", "h": "skip-home-root"}
+    assert "dest-is-home-or-drive-root:h" in plan.warnings
+    assert "dest-is-home-or-drive-root" not in plan.warnings  # dest itself is not home
+    acts = by_rel(plan.project_actions)
+    assert acts["h/a.txt"] == "blocked" and acts["h/f.txt"] == "blocked"
+    assert "blocked-home-root:h/a.txt" in plan.warnings
+    assert acts["top.txt"] == "write" and acts["f.txt"] == "write"
+    assert not any(x["action"] in ("write", "incoming") and x["target"].parent == b.home
+                   for x in plan.project_actions)
+    assert not any(p.startswith("h/") for p in plan.hooks)
+
+    # A junction to an ancestor of home is as bad for the repo; a junction elsewhere is fine.
+    other = tmp_path / "b" / "elsewhere"
+    other.mkdir(parents=True)
+    dest2 = tmp_path / "b" / "work" / "proj2"
+    junction(dest2 / "h", b.home.parent)
+    assert by_rel(build_plan(b, z, dest2).git_actions)["h"] == "skip-home-root"
+    dest3 = tmp_path / "b" / "work" / "proj3"
+    junction(dest3 / "h", other)
+    plan = build_plan(b, z, dest3)
+    assert by_rel(plan.git_actions)["h"] == "install"
+    assert by_rel(plan.project_actions)["h/a.txt"] == "write"
+    assert not any(w.startswith(("blocked-home-root", "dest-is-home-or-drive-root")) for w in plan.warnings)
+
+    # dest itself is home: files land in home by design (the Claude-dir guard still applies), so the
+    # new check stays out of the way.
+    plan = build_plan(b, z, b.home)
+    assert by_rel(plan.project_actions)["top.txt"] == "write"
+    assert not any(w.startswith("blocked-home-root") for w in plan.warnings)
+
+
 def test_home_or_drive_root_detection(tmp_path):
     from session_transfer.planner import _home_or_drive_root
     home = tmp_path / "Users" / "b"

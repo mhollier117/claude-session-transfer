@@ -421,7 +421,7 @@ def _session_action(status: str, mode: str) -> str:
 
 
 def _git_actions(src: _Source, dest: Path, label: str, private: _Private, home_root: bool,
-                 warnings: list[str]) -> tuple[list[dict], list[str]]:
+                 home: Path, warnings: list[str]) -> tuple[list[dict], list[str]]:
     actions: list[dict] = []
     hooks: list[str] = []
     for r in src.repos:
@@ -433,10 +433,13 @@ def _git_actions(src: _Source, dest: Path, label: str, private: _Private, home_r
             action = "not-included"
         elif r["kind"] == "link":
             action = "skip-link"  # a worktree/submodule link names a gitdir on the exporter's machine
-        elif rel == "." and home_root:
-            # R21: a .git at home (or above, or a drive root) would change the memory root of every
-            # project below it.
+        elif home_root if rel == "." else _home_or_drive_root(base, home):
+            # R21/R23: a .git at home (or above, or a drive root) would change the memory root of
+            # every project below it. A nested repo base counts too, resolved: dest\h may be a
+            # junction to home. (For "." the bare dest-is-home-or-drive-root warning is already set.)
             action = "skip-home-root"
+            if rel != ".":
+                warnings.append(f"dest-is-home-or-drive-root:{rel}")
         elif private.refused(base / ".git"):
             action = "blocked"
             warnings.append(f"blocked-claude-dir:{prefix[len(_PROJECT):].rstrip('/')}")
@@ -579,8 +582,15 @@ def _entry(rel: str, action: str, target: Path, f: dict) -> dict:
             "sha256": f["sha256"], "mtime_ns": f["mtime_ns"]}
 
 
-def _project_actions(files: list[dict], dest: Path, private: _Private, warnings: list[str]) -> list[dict]:
-    """Spec 6.4 "Project files": every project/ entry outside any .git."""
+def _project_actions(files: list[dict], dest: Path, private: _Private, warnings: list[str],
+                     home: Path | None = None) -> list[dict]:
+    """Spec 6.4 "Project files": every project/ entry outside any .git.
+
+    home is given when dest is not home itself: a target whose resolved parent folder is the
+    importer's home (a junction inside dest points there) is blocked (R23).
+    """
+    home_key = _norm(_real(home)) if home is not None else None
+    resolved_parents: dict[str, str] = {}
     entries = []
     for f in files:
         if f["kind"] != "project":
@@ -597,6 +607,15 @@ def _project_actions(files: list[dict], dest: Path, private: _Private, warnings:
             warnings.append(f"blocked-claude-dir:{rel}")
             out.append(_entry(rel, "blocked", target, f))
             continue
+        if home_key is not None:
+            pk = _key(target.parent)
+            real_parent = resolved_parents.get(pk)
+            if real_parent is None:
+                real_parent = resolved_parents[pk] = _norm(_real(target.parent))
+            if real_parent == home_key:
+                warnings.append(f"blocked-home-root:{rel}")
+                out.append(_entry(rel, "blocked", target, f))
+                continue
         if not parents.ok(target.parent):
             warnings.append(f"blocked-by-file:{rel}")
             out.append(_entry(rel, "blocked", target, f))
@@ -751,7 +770,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         warnings.append("replace-refused-live")  # run_import raises; the skill explains
 
     # Git first: whether a root .git is installed at dest decides the memory root.
-    git_actions, hooks = _git_actions(src, dest, label, private, home_root, warnings)
+    git_actions, hooks = _git_actions(src, dest, label, private, home_root, env.home, warnings)
     if any(g["rel"] == "." and g["action"] == "install" for g in git_actions):
         memory_root = dest
     else:
@@ -759,7 +778,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     memory_dir = env.claude_dir / "projects" / encode_folder_name(str(memory_root)) / "memory"
 
     pairs = _pairs(src, env, dest, target_project_dir, memory_dir, new_sid)
-    project_actions = _project_actions(src.files, dest, private, warnings)
+    project_actions = _project_actions(src.files, dest, private, warnings, None if home_root else env.home)
     memory_actions = _memory_actions(zip_path, src.files, memory_dir, PathMap(pairs), warnings)
 
     # Ruling R22: listed for the skill to show, not blocked (they are part of the project's state).
