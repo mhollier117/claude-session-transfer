@@ -41,7 +41,7 @@ from . import transcript as tr
 from .archive import UnsafeZipError, ZipBuilder, validate_zip
 from .env import Env, encode_folder_name, known_folder, lp, replace_with_retry
 from .exporter_collect import (Collector, Item, PrivateGuard, TreeStats, forms, plan_files, readable,
-                               scan_transcript)
+                               scan_transcript, within)
 
 WARN_BYTES = 4 * 1024**3
 """A zip larger than this gets warning "over-4gb" (the FAT32 file limit; transfer is by USB)."""
@@ -278,9 +278,12 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
     cand_root = env.claude_dir if ctx.project_reason == "home-or-drive-root" else ctx.launch
     candidates = tr.external_candidates(ctx.loc.transcript, cand_root, env.claude_dir, home=env.home)
     # external_candidates compares path strings; the guard also sees junctions, symlinks, share
-    # aliases and hard links, so nothing the export would refuse is offered.
+    # aliases and hard links, and a junction to the project or a folder holding it is caught resolved
+    # (R34), so nothing the export would refuse is offered.
     guard = PrivateGuard(env.home, env.claude_dir)
-    candidates = [c for c in candidates if not (guard.private(c.path) or guard.in_claude_dir(c.path))]
+    launch_keys = forms(ctx.launch)
+    candidates = [c for c in candidates if not (guard.private(c.path) or guard.in_claude_dir(c.path)
+                                                or within(launch_keys, forms(c.path)))]
     project = {"included": ctx.project_included, "reason": ctx.project_reason, **_stats(col.project)}
     return {
         "session": {

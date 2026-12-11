@@ -78,6 +78,11 @@ def forms(p: Path | str) -> set[str]:
     return {path_key(p), path_key(resolve(p))}
 
 
+def within(a: set[str], b: set[str]) -> bool:
+    """Some form of a (forms()) is some form of b or lies inside it."""
+    return any(is_under(x, y) for x in a for y in b)
+
+
 def identity(p: Path | str) -> tuple[int, int] | None:
     """(volume serial, file id) of what p names, through links and share aliases; None if unknown."""
     try:
@@ -446,8 +451,10 @@ class Collector:
         """Put each outside item under project/<session-files dir>/<name> (spec 6.3 step 5).
 
         Every check runs on the item as written and as resolved (through junctions and symlinks):
-        the private profile is refused, as are items inside the Claude dir, inside the zipped
-        project, or inside another outside item. A picked junction to an ordinary folder is walked.
+        the private profile is refused, as are items inside the Claude dir, the project root or a
+        folder holding it ("contains-project", ruling R34: the project would be packed twice; also
+        with session-only), items inside the zipped project, and items inside another outside item.
+        A picked junction to an ordinary folder is walked.
         """
         if not items:
             return
@@ -459,9 +466,8 @@ class Collector:
         paths = [os.path.abspath(str(p)) for p in items]
         keys = [forms(p) for p in paths]
         launch_keys = forms(launch)
-
-        def inside(a: set[str], b: set[str]) -> bool:
-            return any(is_under(x, y) for x in a for y in b)
+        # Refused, so they hold no other item: a pick beside the project inside a refused parent stays.
+        holds_project = [within(launch_keys, ks) for ks in keys]
 
         used: set[str] = set()
         done: set[str] = set()
@@ -476,11 +482,14 @@ class Collector:
             if self.guard.in_claude_dir(path):
                 self.exclude(path, "claude-dir")
                 continue
-            if project_included and inside(ks, launch_keys):
+            if holds_project[i]:
+                self.exclude(path, "contains-project")
+                continue
+            if project_included and within(ks, launch_keys):
                 self.exclude(path, "inside-project")
                 continue
             # Inside another item; of two that resolve to the same place, the first is kept.
-            if any(j != i and inside(ks, other) and (j < i or not inside(other, ks))
+            if any(j != i and not holds_project[j] and within(ks, other) and (j < i or not within(other, ks))
                    for j, other in enumerate(keys)):
                 self.exclude(path, "inside-other-external")
                 continue

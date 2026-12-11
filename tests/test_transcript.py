@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -55,6 +56,24 @@ def tool_use(name, tool_id="t1", **inp):
 
 def raw_lines(path: Path) -> list[bytes]:
     return path.read_bytes().splitlines(keepends=True)
+
+
+# A background-task completion notice, as Claude Code records it (copied from a real transcript).
+NOTICE = ("<task-notification>\n<task-id>a19ffd30662199308</task-id>\n<tool-use-id>toolu_015dy</tool-use-id>\n"
+          "<status>completed</status>\n<summary>Agent \"Builder check\" finished</summary>\n</task-notification>")
+EXPORT_COMMAND = ("<command-message>session-transfer:session-export</command-message>\n"
+                  "<command-name>/session-transfer:session-export</command-name>\n<command-args></command-args>")
+
+
+def notice(uuid, pid, parent=None, **extra):
+    """A task-notification user record: it starts a turn (its own promptId) like a typed prompt."""
+    return user(uuid, pid, NOTICE, parent, promptSource="system",
+                origin={"kind": "task-notification", "producer": "session-task"}, **extra)
+
+
+def skill_call(uuid, skill="session-transfer:session-export", parent=None):
+    return assistant(uuid, [{"type": "text", "text": "Using session-export."},
+                            tool_use("Skill", tool_id=f"toolu_{uuid}", skill=skill)], parent=parent)
 
 
 def sess(machine, tmp_path, records, sid="s1"):
@@ -114,10 +133,22 @@ def test_is_real_user_prompt():
     assert not is_real_user_prompt(tool_result("u", "p"))
     assert not is_real_user_prompt(user("u", "p", [{"type": "text", "text": "x"},
                                                    {"type": "tool_result", "tool_use_id": "t"}]))
-    for flag in ("isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"):
+    for flag in ("isMeta", "isCompactSummary", "isVisibleInTranscriptOnly", "isSidechain"):
         assert not is_real_user_prompt(user("u", "p", "hi", **{flag: True}))
     assert not is_real_user_prompt(assistant("a"))
     assert not is_real_user_prompt({"type": "user", "message": "nope"})
+    # R33: a background-task completion notice is not a human prompt, as a string or a first text block.
+    assert not is_real_user_prompt(notice("u", "p"))
+    assert not is_real_user_prompt(user("u", "p", NOTICE))
+    assert not is_real_user_prompt(user("u", "p", [{"type": "text", "text": NOTICE}]))
+    assert not is_real_user_prompt(user("u", "p", [{"type": "text", "text": NOTICE},
+                                                   {"type": "text", "text": "more"}]))
+    # Real notices also carry origin.kind "task-notification"; that alone is enough.
+    assert not is_real_user_prompt(user("u", "p", "done", origin={"kind": "task-notification"}))
+    assert is_real_user_prompt(user("u", "p", "hi", origin={"kind": "human"}, promptSource="typed"))
+    # A typed prompt that only mentions the tag is still one.
+    assert is_real_user_prompt(user("u", "p", "what does <task-notification> mean?"))
+    assert is_real_user_prompt(user("u", "p", [{"type": "text", "text": "hi"}, {"type": "text", "text": NOTICE}]))
 
 
 # ---------------------------------------------------------------- cut
@@ -221,6 +252,144 @@ def test_cut_unknown_mode(machine, tmp_path):
         find_cut(p, "bogus")
 
 
+# R33: the cut is anchored to the turn that invoked the export skill.
+B_TURN_START = CutPoint(keep_lines=2, cut_after_uuid="a1", export_prompt_uuid="p2", export_prompt_id="B")
+
+
+@pytest.mark.parametrize("skill", ["session-transfer:session-export", "session-export",
+                                   "Session-Transfer:SESSION-EXPORT"])
+def test_cut_anchored_to_export_skill_tool_use(machine, tmp_path, skill):
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A", "fix the bug"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "export this session for Bob", parent="a1"),
+        skill_call("a2", skill, parent="p2"),
+        user("m1", "B", "skill body", parent="a2", isMeta=True),
+        tool_result("r1", "B", tool_id="toolu_a2"),
+        assistant("a3", [tool_use("PowerShell", tool_id="t3", command="st.py export --dry-run")], parent="r1"),
+        tool_result("r2", "B", tool_id="t3"),
+        assistant("a4", parent="r2"),
+        notice("n1", "C", parent="a4"),  # a background task finishes: a new turn
+        assistant("a5", parent="n1"),
+        assistant("a6", [tool_use("PowerShell", tool_id="t6", command="st.py export")], parent="a5"),
+    ])
+    assert find_cut(p, "last-prompt") == B_TURN_START
+
+
+def test_cut_anchored_to_command_tag(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A", "fix the bug"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", EXPORT_COMMAND, parent="a1"),
+        user("m1", "B", "skill body", parent="p2", isMeta=True),
+        assistant("a2", [tool_use("PowerShell", tool_id="t2", command="st.py export --dry-run")], parent="m1"),
+        tool_result("r1", "B", tool_id="t2"),
+        assistant("a3", [{"type": "text", "text": "Which folder?"}], parent="r1"),
+        user("p3", "C", "the Desktop", parent="a3"),
+        assistant("a4", parent="p3"),
+    ])
+    assert find_cut(p, "last-prompt") == B_TURN_START
+    # The tag inside text blocks, without the slash, in another case.
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A", "fix the bug"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", [{"type": "text", "text": "<COMMAND-NAME>session-export</COMMAND-NAME>"}], parent="a1"),
+        assistant("a2", parent="p2"),
+        notice("n1", "C", parent="a2"),
+        assistant("a3", parent="n1"),
+    ], sid="s2")
+    assert find_cut(p, "last-prompt") == B_TURN_START
+
+
+def test_cut_survives_chat_reply_during_export(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A", "fix the bug"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "export this session", parent="a1"),
+        skill_call("a2", parent="p2"),
+        user("m1", "B", "skill body", parent="a2", isMeta=True),
+        assistant("a3", [{"type": "text", "text": "Leave out node_modules?"}], parent="m1"),
+        user("p3", "D", "yes, leave it out", parent="a3"),  # answered in the chat: a new turn
+        assistant("a4", [tool_use("PowerShell", tool_id="t4", command="st.py export --no-node-modules")],
+                  parent="p3"),
+        tool_result("r1", "D", tool_id="t4"),
+        assistant("a5", parent="r1"),
+    ])
+    assert find_cut(p, "last-prompt") == B_TURN_START
+
+
+def test_cut_fallback_ignores_task_notification(machine, tmp_path):
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A", "fix the bug"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "now export it", parent="a1"),
+        assistant("a2", [tool_use("PowerShell", tool_id="t2", command="st.py export")], parent="p2"),
+        tool_result("r1", "B", tool_id="t2"),
+        assistant("a3", parent="r1"),
+        notice("n1", "C", parent="a3"),
+        assistant("a4", parent="n1"),
+    ])
+    assert find_cut(p, "last-prompt") == B_TURN_START
+    # Without promptIds the notice is passed over the same way.
+    _, p = sess(machine, tmp_path, [
+        user("p1", None, "fix the bug"),
+        assistant("a1", parent="p1"),
+        user("p2", None, "now export it", parent="a1"),
+        assistant("a2", parent="p2"),
+        user("n1", None, NOTICE, parent="a2"),
+        assistant("a3", parent="n1"),
+    ], sid="s2")
+    assert find_cut(p, "last-prompt") == CutPoint(2, "a1", "p2", None)
+
+
+def test_cut_last_export_invocation_wins(machine, tmp_path):
+    """An earlier export, more work, then a second export: the cut is at the second one."""
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A", EXPORT_COMMAND),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "more work", parent="a1"),
+        assistant("a2", parent="p2"),
+        user("p3", "C", "export again", parent="a2"),
+        skill_call("a3", parent="p3"),
+        user("p4", "D", "yes", parent="a3"),
+        assistant("a4", parent="p4"),
+    ])
+    assert find_cut(p, "last-prompt") == CutPoint(4, "a2", "p3", "C")
+
+
+def test_cut_ignores_tag_quoted_by_notice_or_meta(machine, tmp_path):
+    """A notice or a skill body that quotes the command tag (a subagent's report, the skill text) is not
+    an export invocation; nor is another skill, or a sidechain record."""
+    _, p = sess(machine, tmp_path, [
+        user("p1", "A", "fix the bug"),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "review the export skill", parent="a1"),
+        assistant("a2", [tool_use("Skill", tool_id="t2", skill="session-export-helper")], parent="p2"),
+        user("m1", "B", f"skill body quoting {EXPORT_COMMAND}", parent="a2", isMeta=True),
+        assistant("a3", parent="m1"),
+        user("n1", "C", f"{NOTICE}\nThe report says: {EXPORT_COMMAND}", parent="a3"),
+        assistant("a4", parent="n1"),
+        user("s1", "C", EXPORT_COMMAND, parent="a4", isSidechain=True),
+        {**skill_call("s2", parent="s1"), "isSidechain": True},
+    ])
+    assert find_cut(p, "last-prompt") == B_TURN_START  # the fallback: the last human prompt
+
+
+def test_cut_skill_call_without_prompt_ids(machine, tmp_path):
+    """Older transcripts carry no promptId: the export turn starts at the last human prompt before the call."""
+    _, p = sess(machine, tmp_path, [
+        user("p1", None, "fix the bug"),
+        assistant("a1", parent="p1"),
+        user("p2", None, "export this", parent="a1"),
+        skill_call("a2", parent="p2"),
+        tool_result("r1", None, tool_id="toolu_a2"),
+        assistant("a3", [{"type": "text", "text": "Leave out node_modules?"}], parent="r1"),
+        user("p3", None, "yes", parent="a3"),
+        assistant("a4", parent="p3"),
+    ])
+    assert find_cut(p, "last-prompt") == CutPoint(2, "a1", "p2", None)
+
+
 def test_write_cut_copy_keeps_title(machine, tmp_path):
     records = [
         user("p1", "A"),
@@ -309,10 +478,13 @@ def test_export_tail(machine, tmp_path):
         user("p3", "C", parent="a3"),
         assistant("a4", parent="p3"),
     ])
-    assert export_tail_uuids(p, "p2", "B") == {"p2", "a2", "r1", "att1", "a3"}
-    assert export_tail_uuids(p, "nope", "B") == set()
+    # A note without exported_at (older): the tail is the export prompt's promptId turn.
+    assert export_tail_uuids(p, "p2", None, export_prompt_id="B") == {"p2", "a2", "r1", "att1", "a3"}
+    assert export_tail_uuids(p, "nope", None, export_prompt_id="B") == set()
     # last turn runs to the end
-    assert export_tail_uuids(p, "p3", "C") == {"p3", "a4"}
+    assert export_tail_uuids(p, "p3", None, export_prompt_id="C") == {"p3", "a4"}
+    # An exported_at that is not a timestamp counts as none.
+    assert export_tail_uuids(p, "p2", "yesterday", export_prompt_id="B") == {"p2", "a2", "r1", "att1", "a3"}
 
 
 def test_export_tail_without_promptid(machine, tmp_path):
@@ -324,6 +496,73 @@ def test_export_tail_without_promptid(machine, tmp_path):
         user("p3", None, parent="r1"),
     ])
     assert export_tail_uuids(p, "p2", None) == {"p2", "a2", "r1"}
+
+
+def at(minute: int, second: int = 0) -> str:
+    return f"2026-12-10T10:{minute:02d}:{second:02d}.000Z"
+
+
+EXPORTED_AT = "2026-12-10T10:08:00.000000Z"
+
+
+def dialogue_records() -> list[dict]:
+    """Turn A; the export turn B; a notice (C) and a chat reply (D) during the export dialogue; the
+    export's own completion notice (E, stamped after exported_at); then the next human prompt (F)."""
+    return [
+        user("p1", "A", "fix the bug", timestamp=at(0)),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "export this session", parent="a1", timestamp=at(5)),
+        skill_call("a2", parent="p2"),
+        user("m1", "B", "skill body", parent="a2", isMeta=True, timestamp=at(5)),
+        tool_result("r1", "B", tool_id="toolu_a2"),
+        notice("n1", "C", parent="r1", timestamp=at(6)),
+        assistant("a3", [{"type": "text", "text": "Leave out node_modules?"}], parent="n1"),
+        user("d1", "D", "yes, leave it out", parent="a3", timestamp=at(7)),
+        assistant("a4", [tool_use("PowerShell", tool_id="t4", command="st.py export")], parent="d1"),
+        tool_result("r2", "D", tool_id="t4"),
+        {"type": "queue-operation", "operation": "enqueue", "content": "x"},
+        assistant("a5", parent="r2"),
+        notice("n2", "E", parent="a5", timestamp=at(9)),
+        assistant("a6", parent="n2"),
+        user("p5", "F", "next: the docs", parent="a6", timestamp=at(10)),
+        assistant("a7", parent="p5"),
+    ]
+
+
+EXPORT_DIALOGUE = {"p2", "a2", "m1", "r1", "n1", "a3", "d1", "a4", "r2", "a5", "n2", "a6"}
+
+
+def test_tail_includes_dialogue_until_post_export_prompt(machine, tmp_path):
+    _, p = sess(machine, tmp_path, dialogue_records())
+    assert export_tail_uuids(p, "p2", EXPORTED_AT) == EXPORT_DIALOGUE
+    assert export_tail_uuids(p, "p2", EXPORTED_AT, export_prompt_id="B") == EXPORT_DIALOGUE
+    # Any ISO 8601 form of the same moment; a naive one is UTC.
+    for same in ("2026-12-10T10:08:00+00:00", "2026-12-10T05:08:00-05:00", "2026-12-10T10:08:00"):
+        assert export_tail_uuids(p, "p2", same) == EXPORT_DIALOGUE
+    # A prompt stamped exactly at exported_at is still part of the dialogue; one a moment later is not.
+    assert export_tail_uuids(p, "p2", "2026-12-10T10:07:00.000Z") == EXPORT_DIALOGUE
+    assert export_tail_uuids(p, "p2", "2026-12-10T10:06:59.999Z") == {"p2", "a2", "m1", "r1", "n1", "a3"}
+    # Time decides, not promptId: a prompt stamped before exported_at belongs to the tail.
+    assert export_tail_uuids(p, "p2", "2026-12-10T10:30:00Z") == EXPORT_DIALOGUE | {"p5", "a7"}
+    # Without exported_at, the old promptId rule.
+    assert export_tail_uuids(p, "p2", None, export_prompt_id="B") == {"p2", "a2", "m1", "r1"}
+    assert export_tail_uuids(p, "p2", None) == {"p2", "a2", "m1", "r1", "n1", "a3"}
+
+
+def test_tail_ends_at_undated_human_prompt(machine, tmp_path):
+    """A human prompt whose time is unknown might be later work: the tail stops there (a smaller tail
+    can only make the import copy rather than replace)."""
+    recs = dialogue_records()
+    for r in recs:
+        if r.get("uuid") == "d1":
+            del r["timestamp"]
+    _, p = sess(machine, tmp_path, recs)
+    assert export_tail_uuids(p, "p2", EXPORTED_AT) == {"p2", "a2", "m1", "r1", "n1", "a3"}
+    for r in recs:
+        if r.get("uuid") == "d1":
+            r["timestamp"] = "not a time"
+    _, p = sess(machine, tmp_path, recs, sid="s2")
+    assert export_tail_uuids(p, "p2", EXPORTED_AT) == {"p2", "a2", "m1", "r1", "n1", "a3"}
 
 
 def test_session_title(machine, tmp_path):
@@ -448,6 +687,28 @@ def test_candidates_quoted_path_with_spaces_and_trailing_punctuation(machine, tm
     assert paths == {"E:\\My Docs\\Plan 1.txt", "F:\\out\\x.txt", "G:\\y\\z.log"}
 
 
+def test_candidates_never_offer_the_project_or_its_ancestors(machine, tmp_path):
+    """R34: an ancestor of the project root (or the root) would pack the project twice."""
+    env = machine("alice")
+    root = tmp_path / "work" / "proj"
+    sibling = tmp_path / "work" / "notes.txt"
+    p = make_session(env, root, "s1", [
+        assistant("a1", [
+            tool_use("Glob", tool_id="t1", path=str(root.parent), pattern="*"),
+            tool_use("Glob", tool_id="t2", path=str(root.parent).upper() + "\\", pattern="*"),
+            tool_use("Glob", tool_id="t3", path=str(tmp_path), pattern="*"),
+            tool_use("Glob", tool_id="t4", path=str(root), pattern="*"),
+            tool_use("Glob", tool_id="t5", path=root.drive + "\\", pattern="*"),
+            tool_use("Glob", tool_id="t6", pattern="*",
+                     path="/" + root.drive[0].lower() + "/" + str(root.parent)[3:].replace("\\", "/")),
+            tool_use("Read", tool_id="t7", file_path=str(sibling)),
+            tool_use("Glob", tool_id="t8", path=str(tmp_path / "work" / "proj-old"), pattern="*"),
+        ]),
+    ])
+    paths = {c.path.lower() for c in external_candidates(p, root, env.claude_dir)}
+    assert paths == {str(sibling).lower(), str(tmp_path / "work" / "proj-old").lower()}
+
+
 def test_candidates_skip_home_ancestors_and_claude_json(machine, tmp_path):
     """Rulings R15-R17: with home given, never offer ~/.claude.json, ~/.claude.json.backup, home
     itself, an ancestor of home, or the AppData roots (their subfolders are fine)."""
@@ -560,7 +821,8 @@ def test_long_transcript_paths_go_through_lp(machine, tmp_path, legacy_long_path
     assert [s.transcript for s in find_sessions(env.claude_dir, "s1")] == [p]
     assert len(list(iter_records(p))) == 5
     assert message_uuids(p) == {"p1", "a1", "p2", "a2"}
-    assert export_tail_uuids(p, "p2", "B") == {"p2", "a2"}
+    assert export_tail_uuids(p, "p2", TS) == {"p2", "a2"}
+    assert export_tail_uuids(p, "p2", None, export_prompt_id="B") == {"p2", "a2"}
     assert launch_cwd(p, p.parent.name) == (L, True)
     assert session_title(p, p.parent / "s1") == "Long one"
     assert session_title(p2, sdir2) == "From json"
@@ -589,19 +851,63 @@ def test_cut_real_transcript(tmp_path):
     copy = tmp_path / "copy.jsonl"
     shutil.copyfile(real, copy)  # read-only on the real file; everything below uses the copy
     cut = find_cut(copy, "last-prompt")
-    first_idx: dict[str, int] = {}
-    last_pid = None
+
     records: dict[int, dict] = {}
     for n, raw, obj in iter_records(copy):
-        if obj and obj.get("type") == "user" and obj.get("promptId") and raw.endswith(b"\n"):
-            last_pid = obj["promptId"]
-            first_idx.setdefault(last_pid, n)
+        if not raw.endswith(b"\n"):
+            break
+        if obj is not None:
             records[n] = obj
-    assert last_pid is not None
-    assert cut.export_prompt_id == last_pid
-    assert cut.keep_lines == first_idx[last_pid]
-    assert records[cut.keep_lines]["uuid"] == cut.export_prompt_uuid
-    assert records[cut.keep_lines]["type"] == "user"
+
+    def text(o: dict) -> str:
+        c = o["message"].get("content") if isinstance(o.get("message"), dict) else None
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            return "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+        return ""
+
+    def is_notice(o: dict) -> bool:
+        return o.get("type") == "user" and text(o).lstrip().startswith("<task-notification>")
+
+    # The export turn, worked out here: the turn of the last session-export invocation (a Skill call,
+    # or the slash command typed by the user), else the turn of the last human prompt.
+    tag = re.compile(r"<command-name>/?[\w:.-]*session-export</command-name>", re.IGNORECASE)
+    first_of: dict[str, int] = {}
+    last_pid = turn = None
+    for n, o in records.items():
+        if o.get("isSidechain") is True:
+            continue
+        pid = o.get("promptId") if o.get("type") == "user" else None
+        if pid:
+            first_of.setdefault(pid, n)
+            last_pid = pid
+            if not o.get("isMeta") and not is_notice(o) and tag.search(text(o)):
+                turn = pid
+        if o.get("type") == "assistant":
+            content = o["message"].get("content") if isinstance(o.get("message"), dict) else None
+            for b in content if isinstance(content, list) else []:
+                if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("name") != "Skill":
+                    continue
+                skill = (b.get("input") or {}).get("skill")
+                if isinstance(skill, str) and skill.lower().endswith("session-export"):
+                    turn = last_pid
+    if turn is None:
+        human = [n for n, o in records.items() if is_real_user_prompt(o)]
+        assert human, "no human prompt in the transcript"
+        turn = records[human[-1]].get("promptId")
+    assert turn is not None, "the export turn has no promptId"
+
+    assert cut.export_prompt_id == turn
+    assert cut.keep_lines == first_of[turn]
+    first = records[cut.keep_lines]
+    assert first["type"] == "user" and first["uuid"] == cut.export_prompt_uuid
+    assert not is_notice(first)
+    # The turn is a human's: its first user record that is not meta (a caveat or system reminder may
+    # come first) is a human prompt, not a task notification.
+    own = [o for n, o in records.items() if n >= cut.keep_lines and o.get("type") == "user"
+           and o.get("promptId") == turn and not o.get("isMeta")]
+    assert own and is_real_user_prompt(own[0]) and not is_notice(own[0])
     dst = tmp_path / "cut.jsonl"
     n = write_cut_copy(copy, dst, cut)
     assert n >= cut.keep_lines - 1

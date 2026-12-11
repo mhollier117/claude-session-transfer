@@ -1197,6 +1197,60 @@ def test_outside_junction_to_normal_folder_is_walked(machine, tmp_path):
     assert r["relocations"] == [{"old_abs": str(link), "new_rel": "session-files\\data-link"}]
 
 
+def test_outside_pick_containing_project_refused(machine, tmp_path):
+    """R34: a pick that is the project root or one of its ancestors would pack the project twice."""
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    parent = launch.parent
+    notes = write(parent / "notes.md", "beside the project")
+    upper = Path(str(launch).upper())
+    picks = [parent, upper, notes]
+
+    d = export_dry_run(env, opts(include_external=picks))
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=picks))
+    # The refused parent does not take the sibling pick down with it.
+    expected = [{"old_abs": str(notes), "new_rel": "session-files\\notes.md"}]
+    assert d["relocations"] == expected and r["relocations"] == expected
+    assert {"path": str(parent), "reason": "contains-project"} in r["excluded"]
+    assert {"path": str(upper), "reason": "contains-project"} in r["excluded"]
+    got = names(Path(r["zip"]))
+    assert len(got) == len({n.casefold() for n in got})
+    assert got.count("project/a.py") == 1 and "project/sub/b.txt" in got
+    assert [n for n in got if n.startswith("project/session-files")] == ["project/session-files/notes.md"]
+
+    # Session only: still refused (it would bring the project in under session-files).
+    r = run_export(env, opts(out=out_zip(tmp_path, "s.zip"), include_external=[parent], session_only=True))
+    assert {"path": str(parent), "reason": "contains-project"} in r["excluded"]
+    assert r["relocations"] == []
+    assert not any(n.startswith("project/") for n in names(Path(r["zip"])))
+
+
+def test_outside_junction_to_project_or_parent_refused(machine, tmp_path):
+    env = machine("a")
+    launch = project(tmp_path)
+    to_parent = junction(tmp_path / "work-link", launch.parent)
+    to_project = junction(tmp_path / "proj-link", launch)
+    keep = write(tmp_path / "outside" / "keep.txt", "k")
+    recs = default_records(launch, SID) + [
+        tool_use("u-7", "Glob", "u-3", path=str(to_parent), pattern="*"),
+        tool_use("u-8", "Glob", "u-7", path=str(launch.parent), pattern="*"),
+        tool_use("u-9", "Glob", "u-8", path=str(to_project), pattern="*"),
+        tool_use("u-10", "Read", "u-9", file_path=str(keep)),
+    ]
+    make_session(env, launch, SID, recs)
+
+    # Not offered in the dry run, through the junctions either.
+    assert {c["path"] for c in export_dry_run(env, opts())["candidates"]} == {str(keep)}
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[to_parent, to_project]))
+    assert {"path": str(to_parent), "reason": "contains-project"} in r["excluded"]
+    assert {"path": str(to_project), "reason": "contains-project"} in r["excluded"]
+    assert r["relocations"] == []
+    got = names(Path(r["zip"]))
+    assert not any(n.startswith("project/session-files") for n in got)
+    assert len(got) == len({n.casefold() for n in got})
+
+
 def test_p6_outside_roots_walked_like_the_project(machine, tmp_path):
     env = machine("a")
     launch = project(tmp_path)

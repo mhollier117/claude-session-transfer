@@ -16,6 +16,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Iterator
 
@@ -60,6 +61,14 @@ _QUOTED_RES = (
 _GIT_PATH = re.compile(r"^/([A-Za-z])(?:/(.*))?$", re.DOTALL)
 _DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
 _TRIM = ".,;:)"
+
+# Ruling R33: how the export skill shows up in a transcript, and the background-task completion notice
+# that starts a turn of its own without a human sending anything.
+_NOTICE = "<task-notification>"
+_EXPORT_SKILL = "session-export"  # Skill input "session-transfer:session-export" or "session-export"
+_EXPORT_COMMAND = re.compile(r"<command-name>/?[\w:.-]*session-export</command-name>", re.IGNORECASE)
+
+_Line = tuple[int, str | None, str | None]  # (line number, its uuid, the last uuid before it)
 
 
 @dataclass
@@ -155,66 +164,138 @@ def launch_cwd(path: Path, folder_name: str) -> tuple[str | None, bool]:
     return first, False
 
 
+def _texts(obj: dict) -> list[str]:
+    """The message text: the string content, or the text of each text block."""
+    msg = obj.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, list):
+        return [b["text"] for b in content
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+    return []
+
+
+def is_task_notification(obj: dict) -> bool:
+    """A background task's completion notice (ruling R33): a user record Claude Code writes itself.
+
+    Its string content, or first text block, starts with <task-notification>; recent versions also
+    mark it origin.kind "task-notification".
+    """
+    if obj.get("type") != "user":
+        return False
+    origin = obj.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") == "task-notification":
+        return True
+    texts = _texts(obj)
+    return bool(texts) and texts[0].lstrip().startswith(_NOTICE)
+
+
 def is_real_user_prompt(obj: dict) -> bool:
+    """A prompt a human sent (typed, or a slash command), which starts a turn.
+
+    Not: meta records, compact summaries, sidechain (subagent) records, tool results, or background-task
+    completion notices (R33), even though a notice also starts a turn with its own promptId.
+    """
     if obj.get("type") != "user":
         return False
     if obj.get("isMeta") is True or obj.get("isCompactSummary") is True:
         return False
-    if obj.get("isVisibleInTranscriptOnly") is True:
+    if obj.get("isVisibleInTranscriptOnly") is True or obj.get("isSidechain") is True:
         return False
     msg = obj.get("message")
     if not isinstance(msg, dict):
         return False
     content = msg.get("content")
     if isinstance(content, str):
-        return content != ""
-    if isinstance(content, list):
+        if content == "":
+            return False
+    elif isinstance(content, list):
         types = [b.get("type") for b in content if isinstance(b, dict)]
-        return "text" in types and "tool_result" not in types
+        if "text" not in types or "tool_result" in types:
+            return False
+    else:
+        return False
+    return not is_task_notification(obj)
+
+
+def _calls_export_skill(obj: dict) -> bool:
+    """An assistant record whose Skill tool call loads the export skill."""
+    if obj.get("type") != "assistant" or obj.get("isSidechain") is True:
+        return False
+    for b in _blocks(obj):
+        if b.get("type") == "tool_use" and b.get("name") == "Skill":
+            inp = b.get("input")
+            skill = inp.get("skill") if isinstance(inp, dict) else None
+            if isinstance(skill, str) and skill.lower().endswith(_EXPORT_SKILL):
+                return True
     return False
+
+
+def _runs_export_command(obj: dict) -> bool:
+    """A human prompt that is the export slash command. A notice, meta record or summary that only
+    quotes the command tag (a subagent's report, the skill's own text) is not one."""
+    return is_real_user_prompt(obj) and any(_EXPORT_COMMAND.search(t) for t in _texts(obj))
 
 
 # --------------------------------------------------------------------------- cut
 
 
 def find_cut(path: Path, mode: str) -> CutPoint:
-    """Where to cut the transcript for export. See spec 6.3 step 2."""
+    """Where to cut the transcript for export (spec 6.3 step 2, ruling R33).
+
+    "end" keeps every complete line. "last-prompt" cuts before the turn that asked for the export, so
+    the zip holds the conversation up to that message and none of the export conversation:
+
+    - The export turn is the turn of the last record that invoked the export skill: an assistant Skill
+      call (the turn of the last user record with a promptId before it), or the user's export slash
+      command (that record's turn). Completion notices and replies typed into the chat during the
+      export start turns of their own, but they come after the invocation and do not move the cut.
+    - Without an invocation (tests, a hand-run CLI): the turn of the last human prompt, which is not a
+      completion notice.
+
+    The cut is the first line carrying the export turn's promptId; without promptIds (older
+    transcripts), the human prompt itself.
+    """
     if mode not in ("last-prompt", "end"):
         raise ValueError(f"unknown cut mode: {mode!r}")
     complete = 0
     last_uuid: str | None = None
-    first_of: dict[str, tuple[int, str | None, str | None]] = {}
-    last_pid: str | None = None
-    fallback: tuple[int, str | None, str | None] | None = None
+    first_of: dict[str, _Line] = {}
+    last_pid: str | None = None  # of the last user record carrying one
+    human: tuple[str | None, _Line] | None = None  # the turn of the last human prompt: (promptId, its start)
+    anchor: tuple[str | None, _Line] | None = None  # the turn of the last export invocation
     for n, raw, obj in iter_records(path):
         if not raw.endswith(b"\n"):
             break  # half-written tail
         complete = n + 1
         if obj is None:
             continue
-        if obj.get("type") == "user":
-            pid = obj.get("promptId")
-            if isinstance(pid, str) and pid:
-                if pid not in first_of:
-                    first_of[pid] = (n, _uuid(obj), last_uuid)
-                last_pid = pid
-            if is_real_user_prompt(obj):
-                fallback = (n, _uuid(obj), last_uuid)
         u = _uuid(obj)
+        if obj.get("isSidechain") is not True:
+            if obj.get("type") == "user":
+                pid = obj.get("promptId")
+                pid = pid if isinstance(pid, str) and pid else None
+                if pid is not None:
+                    first_of.setdefault(pid, (n, u, last_uuid))
+                    last_pid = pid
+                if is_real_user_prompt(obj):
+                    human = (pid, first_of[pid]) if pid is not None else (None, (n, u, last_uuid))
+                    if _runs_export_command(obj):
+                        anchor = human
+            elif _calls_export_skill(obj):
+                anchor = (last_pid, first_of[last_pid]) if last_pid is not None else human
         if u:
             last_uuid = u
 
     if mode == "end":
         cut = CutPoint(complete, last_uuid, None, None)
     else:
-        if last_pid is not None:
-            idx, uuid, before = first_of[last_pid]
-            cut = CutPoint(idx, before, uuid, last_pid)
-        elif fallback is not None:
-            idx, uuid, before = fallback
-            cut = CutPoint(idx, before, uuid, None)
-        else:
+        start = anchor or human
+        if start is None:
             raise ValueError("nothing to export")
+        pid, (idx, uuid, before) = start
+        cut = CutPoint(idx, before, uuid, pid)
     # Nothing kept, or nothing kept that is a conversation record: no session to resume.
     if cut.keep_lines == 0 or cut.cut_after_uuid is None:
         raise ValueError("nothing to export")
@@ -275,8 +356,32 @@ def message_uuids(path: Path) -> set[str]:
     return out
 
 
-def export_tail_uuids(path: Path, export_prompt_uuid: str, export_prompt_id: str | None) -> set[str]:
-    """Uuids of the export turn: from the export prompt up to the next turn."""
+def parse_timestamp(value: object) -> datetime | None:
+    """An ISO 8601 time as an aware datetime ("Z" and a time without an offset are UTC); else None."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | None, *,
+                      export_prompt_id: str | None = None) -> set[str]:
+    """Uuids of the export dialogue in the exporter's own transcript (ruling R33).
+
+    The tail starts at the export prompt and runs up to, not including, the first human prompt stamped
+    later than exported_at (the export note's time). Completion notices, tool results, meta records and
+    replies typed into the chat during the export all belong to it, and so does the export's own
+    completion notice, stamped after exported_at (it is not a human prompt). A human prompt whose time is
+    missing or unreadable ends the tail: it may be later work, and a smaller tail can only make the import
+    copy rather than replace.
+
+    Without a readable exported_at (an older note), the tail is the export prompt's turn: up to the
+    next user record with another promptId, or, without export_prompt_id, the next human prompt.
+    """
+    after = parse_timestamp(exported_at)
     needle = export_prompt_uuid.encode("utf-8")
     out: set[str] = set()
     started = False
@@ -291,7 +396,12 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, export_prompt_id: str
             continue
         if obj is None:
             continue
-        if obj.get("type") == "user":
+        if after is not None:
+            if is_real_user_prompt(obj):
+                at = parse_timestamp(obj.get("timestamp"))
+                if at is None or at > after:
+                    break
+        elif obj.get("type") == "user":
             if export_prompt_id is not None:
                 pid = obj.get("promptId")
                 if isinstance(pid, str) and pid and pid != export_prompt_id:
@@ -451,6 +561,9 @@ def external_candidates(path: Path, project_root: Path, claude_dir: Path, *,
                         home: Path | None = None) -> list[Candidate]:
     """Absolute paths outside the project root that the session used (spec 6.3 step 4).
 
+    The project root, anything inside it and any folder holding it (ruling R34: it would pack the
+    project twice) are never offered.
+
     With home given (rulings R15-R17), the user's private profile is never offered: home itself,
     any ancestor of home (a drive root included), ~/.claude.json, ~/.claude.json.backup, and the
     AppData, AppData\\Local, AppData\\Roaming and AppData\\LocalLow roots (not their subfolders).
@@ -472,7 +585,9 @@ def external_candidates(path: Path, project_root: Path, claude_dir: Path, *,
         if norm is None:
             return
         k = _key(norm)
-        if _is_under(k, root_key) or any(_is_under(k, e) for e in excluded) or private(k):
+        if _is_under(k, root_key) or _is_under(root_key, k):
+            return
+        if any(_is_under(k, e) for e in excluded) or private(k):
             return
         c = found.get(k)
         if c is None:

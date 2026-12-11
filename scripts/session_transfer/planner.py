@@ -407,14 +407,17 @@ def _newest_note(claude_dir: Path, sid: str) -> dict | None:
 
 
 def _export_tail(claude_dir: Path, sid: str, transcript: Path) -> set[str]:
+    """The existing copy's export dialogue, from the newest export note (ruling R33): from the export
+    prompt up to the first human prompt stamped after the note's exported_at."""
     note = _newest_note(claude_dir, sid)
     if note is None:
         return set()
     prompt_uuid, prompt_id = note.get("export_prompt_uuid"), note.get("export_prompt_id")
+    at = note.get("exported_at")
     if not isinstance(prompt_uuid, str) or not prompt_uuid:
         return set()
-    return tr.export_tail_uuids(transcript, prompt_uuid,
-                                prompt_id if isinstance(prompt_id, str) and prompt_id else None)
+    return tr.export_tail_uuids(transcript, prompt_uuid, at if isinstance(at, str) else None,
+                                export_prompt_id=prompt_id if isinstance(prompt_id, str) and prompt_id else None)
 
 
 def _session_action(status: str, mode: str) -> str:

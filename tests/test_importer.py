@@ -27,6 +27,8 @@ from conftest import default_records, make_session
 SID = "11111111-2222-3333-4444-555555555555"
 SID2 = "22222222-3333-4444-5555-666666666666"
 TS = "2026-12-10T10:00:00.000Z"
+# A prompt typed after an export: later than any export note's exported_at (R33 tail rule).
+LATER = "2099-01-01T00:00:00.000Z"
 # autocrlf off: Git for Windows' system config turns it on, and a clone would then differ in bytes.
 IDENT = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false"]
 OLD_MTIME = 1_600_000_000_123_456_700  # 2020-09-13, a multiple of NTFS's 100 ns
@@ -77,12 +79,12 @@ def tool_use(uuid: str, name: str, parent: str, sid: str = SID, **inp) -> dict:
 
 
 def turn(launch: Path, user_uuid: str, reply_uuid: str, parent: str, prompt_id: str, text: str,
-         sid: str = SID) -> list[dict]:
+         sid: str = SID, ts: str = TS) -> list[dict]:
     """A real user prompt and the assistant's reply."""
     L = str(launch)
     return [
         {"type": "user", "uuid": user_uuid, "parentUuid": parent, "sessionId": sid, "cwd": L,
-         "promptId": prompt_id, "timestamp": TS, "message": {"role": "user", "content": text}},
+         "promptId": prompt_id, "timestamp": ts, "message": {"role": "user", "content": text}},
         {"type": "assistant", "uuid": reply_uuid, "parentUuid": user_uuid, "sessionId": sid, "cwd": L,
          "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}},
     ]
@@ -521,6 +523,61 @@ def test_round_trip_incoming_extends(machine, tmp_path):
     assert (a_transcript.parent / SID / "subagents" / "agent-a1.jsonl").is_file()
 
 
+def export_dialogue_records(launch: Path, sid: str = SID) -> list[dict]:
+    """default_records and a finished reply (u-4); then the export turn (u-5, p-2) that invokes the export
+    skill, a background task's completion notice (u-8, its own turn p-3) and a reply typed into the chat
+    (u-10, p-4) during the export dialogue."""
+    base = {"sessionId": sid, "cwd": str(launch)}
+
+    def said(role: str, uuid: str, parent: str, content, **kw) -> dict:
+        return {**base, "type": role, "uuid": uuid, "parentUuid": parent, **kw,
+                "message": {"role": role, "content": content}}
+
+    return default_records(launch, sid) + [
+        said("assistant", "u-4", "u-3", [{"type": "text", "text": "Done."}]),
+        said("user", "u-5", "u-4", "export this session for Bob", promptId="p-2", timestamp=TS),
+        said("assistant", "u-6", "u-5", [{"type": "tool_use", "id": "toolu_u6", "name": "Skill",
+                                          "input": {"skill": "session-transfer:session-export"}}]),
+        said("user", "u-7", "u-6", "Base directory for this skill: ...", promptId="p-2", timestamp=TS, isMeta=True),
+        said("user", "u-8", "u-7", "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n"
+             "</task-notification>", promptId="p-3", timestamp=TS, promptSource="system",
+             origin={"kind": "task-notification"}),
+        said("assistant", "u-9", "u-8", [{"type": "text", "text": "Leave out node_modules?"}]),
+        said("user", "u-10", "u-9", "yes, leave it out", promptId="p-4", timestamp=TS),
+        said("assistant", "u-11", "u-10", [{"type": "text", "text": "Exporting."}]),
+    ]
+
+
+def test_round_trip_incoming_extends_after_export_dialogue(machine, tmp_path):
+    """R33: a completion notice and a chat reply during the export stay out of the zip, and the round trip
+    still finds that B's copy extends A's."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    a_transcript = full_session(a, launch, export_dialogue_records(launch))
+    z1 = export_zip(a, tmp_path, "a.zip", cut="last-prompt")
+    s = manifest_of(z1)["source"]
+    assert (s["export_prompt_uuid"], s["export_prompt_id"], s["cut_after_uuid"]) == ("u-5", "p-2", "u-4")
+    zipped = write(tmp_path / "z1.jsonl", "")
+    zipped.write_bytes(member(z1, f"claude/transcript/{SID}.jsonl"))
+    assert [x["uuid"] for x in records(zipped) if "uuid" in x] == ["u-1", "u-2", "u-3", "u-4"]
+    assert build_plan(a, z1, launch).status == "identical"  # A's export dialogue is its export tail
+
+    destb = tmp_path / "b" / "work" / "proj"
+    assert run_import(b, z1, destb)["status"] == "new"
+    DB = canonical_path(destb)
+    append_records(folder_of(b, DB) / f"{SID}.jsonl", turn(DB, "u-20", "u-21", "u-4", "p-9", "continue on b"))
+    z2 = export_zip(b, tmp_path, "b.zip", cut="end")
+
+    plan = build_plan(a, z2, launch)
+    assert (plan.status, plan.session_action) == ("incoming_extends", "replace")
+    assert (plan.incoming_only, plan.existing_only) == (2, 0)
+    r = run_import(a, z2, launch)
+    assert (r["status"], r["session_action"]) == ("incoming_extends", "replace")
+    assert r["verification"]["ok"] is True
+    uuids = [x["uuid"] for x in records(a_transcript) if "uuid" in x]
+    assert uuids == ["u-1", "u-2", "u-3", "u-4", "u-20", "u-21"]
+
+
 def diverged(machine, tmp_path) -> tuple:
     """A exports, then keeps working; B imports, continues and exports: (a, launch, z2, A's transcript)."""
     a, b = machine("a"), machine("b")
@@ -528,7 +585,7 @@ def diverged(machine, tmp_path) -> tuple:
     a_transcript = full_session(a, launch, two_turn_records(launch))
     z1 = export_zip(a, tmp_path, "a.zip", cut="last-prompt")
     # A keeps working after the export: a real prompt the zip never saw.
-    append_records(a_transcript, turn(launch, "u-9", "u-10", "u-6", "p-4", "more work on a"))
+    append_records(a_transcript, turn(launch, "u-9", "u-10", "u-6", "p-4", "more work on a", ts=LATER))
     destb = tmp_path / "b" / "work" / "proj"
     run_import(b, z1, destb)
     DB = canonical_path(destb)
