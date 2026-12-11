@@ -85,24 +85,46 @@ def _strip_long_prefix(p: str) -> str:
 
 
 def canonical_path(path: Path) -> Path:
-    """Absolute, resolved path with existing components in their on-disk casing.
+    """Absolute path with existing components in their on-disk casing (ruling R8).
 
-    If the tail does not exist yet, the existing prefix is canonicalised and the
-    rest is appended unchanged.
+    Casing is the only thing fixed: junctions, symlinks and subst drives are never resolved,
+    because Claude Code's cwd is the path as the user typed it. Each existing component is
+    replaced by its on-disk name, found by listing its parent (an exact-case match is preferred
+    when several entries differ only in case); the drive letter is upper-cased. The first
+    component that does not exist ends the walk and the rest is appended unchanged.
     """
-    p = Path(os.path.abspath(_strip_long_prefix(str(path))))
-    existing = p
-    tail: list[str] = []
-    while not os.path.lexists(existing):
-        parent = existing.parent
-        if parent == existing:
-            return p
-        tail.append(existing.name)
-        existing = parent
-    resolved = Path(_strip_long_prefix(os.path.realpath(existing)))
-    for name in reversed(tail):
-        resolved = resolved / name
-    return resolved
+    p = os.path.abspath(_strip_long_prefix(str(path)))
+    drive, rest = os.path.splitdrive(p)
+    if len(drive) == 2 and drive[1] == ":":
+        drive = drive.upper()
+    parts = [c for c in rest.split("\\") if c]
+    current = drive + "\\"
+    out: list[str] = []
+    for i, name in enumerate(parts):
+        found = _on_disk_name(current, name)
+        if found is None:
+            out.extend(parts[i:])
+            break
+        out.append(found)
+        current = os.path.join(current, found)
+    return Path(drive + "\\" + "\\".join(out)) if out else Path(drive + "\\")
+
+
+def _on_disk_name(parent: str, name: str) -> str | None:
+    """The entry of folder parent whose name equals name ignoring case; None if there is none
+    (or parent cannot be listed). Goes through lp(), so a path past 259 characters works."""
+    folded = name.casefold()
+    match: str | None = None
+    try:
+        with os.scandir(lp(parent)) as it:
+            for entry in it:
+                if entry.name == name:
+                    return entry.name
+                if match is None and entry.name.casefold() == folded:
+                    match = entry.name
+    except OSError:
+        return None
+    return match
 
 
 def lp(path) -> str:

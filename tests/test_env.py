@@ -113,6 +113,57 @@ def test_canonical_path_missing_tail(tmp_path):
     assert out.parts[-3:] == ("MixedCase", "NewDir", "sub")
 
 
+def _mklink_j(link: Path, target: Path) -> None:
+    import subprocess
+
+    link.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+
+
+def test_canonical_path_keeps_junction(tmp_path):
+    target = tmp_path / "RealTarget"
+    (target / "Sub").mkdir(parents=True)
+    _mklink_j(tmp_path / "LinkDir", target)
+    out = canonical_path(tmp_path / "linkdir" / "SUB")
+    assert out.parts[-2:] == ("LinkDir", "Sub")  # on-disk casing, junction not followed
+    assert "RealTarget" not in str(out)
+    assert str(out) == str(tmp_path / "LinkDir" / "Sub")  # str compare: Path equality ignores case
+
+
+def test_canonical_path_drive_letter_and_prefix(tmp_path):
+    (tmp_path / "MixedCase").mkdir()
+    s = str(tmp_path / "mixedcase")
+    out = canonical_path(Path("\\\\?\\" + s[0].lower() + s[1:]))
+    assert not str(out).startswith("\\\\?\\")
+    assert str(out)[0].isupper() and out.name == "MixedCase"
+
+
+def test_canonical_path_prefers_exact_case_match(tmp_path):
+    import os
+
+    (tmp_path / "Dup").mkdir()
+    try:
+        os.mkdir(lp(tmp_path / "dup"))  # only possible when case-sensitive dirs are enabled
+    except OSError:
+        return
+    assert canonical_path(tmp_path / "dup").name == "dup"
+    assert canonical_path(tmp_path / "Dup").name == "Dup"
+
+
+def test_canonical_path_long(tmp_path, legacy_long_paths):
+    import os
+
+    deep = tmp_path
+    for i in range(6):
+        deep = deep / ("LongFolderName" + str(i) + "x" * 40)
+    os.makedirs(lp(deep))
+    assert len(str(deep)) > 260
+    legacy_long_paths()
+    low = Path(str(deep).replace("LongFolderName3", "longfoldername3"))
+    out = canonical_path(low / "newtail")
+    assert str(out) == str(deep / "newtail")  # str compare: Path equality ignores case
+
+
 def test_default_env(monkeypatch, tmp_path):
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
