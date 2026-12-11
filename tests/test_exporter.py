@@ -1197,6 +1197,83 @@ def test_outside_junction_to_normal_folder_is_walked(machine, tmp_path):
     assert r["relocations"] == [{"old_abs": str(link), "new_rel": "session-files\\data-link"}]
 
 
+LATER = "2099-01-01T00:00:00.000Z"  # after any export note's exported_at
+
+
+def said(launch: Path, role: str, uuid: str, parent: str, content, ts: str = TS, **kw) -> dict:
+    return {"type": role, "uuid": uuid, "parentUuid": parent, "sessionId": SID, "cwd": str(launch),
+            "timestamp": ts, **kw, "message": {"role": role, "content": content}}
+
+
+def skill(launch: Path, uuid: str, parent: str, ts: str = TS) -> dict:
+    return said(launch, "assistant", uuid, parent, [{"type": "tool_use", "id": f"toolu_{uuid}", "name": "Skill",
+                                                      "input": {"skill": "session-transfer:session-export"}}], ts)
+
+
+def zipped_uuids(zip_path: Path) -> list[str]:
+    lines = member(zip_path, f"claude/transcript/{SID}.jsonl").splitlines()
+    return [r["uuid"] for r in map(json.loads, lines) if "uuid" in r]
+
+
+def test_export_asked_for_mid_turn_keeps_the_turns_work(machine, tmp_path):
+    """R38: "export this" typed while Claude works arrives as a queued_command attachment inside the running
+    turn. The cut is at that message, not before the turn's prompt, so the turn's work is kept."""
+    env = machine("a")
+    launch = project(tmp_path)
+    recs = default_records(launch, SID) + [
+        said(launch, "assistant", "u-4", "u-3", [{"type": "text", "text": "Done."}]),
+        said(launch, "user", "u-5", "u-4", "refactor the parser", promptId="p-2"),
+        said(launch, "assistant", "u-6", "u-5", [{"type": "tool_use", "id": "toolu_e", "name": "Edit",
+                                                  "input": {"file_path": str(launch / "a.py")}}]),
+        said(launch, "user", "u-7", "u-6", [{"type": "tool_result", "tool_use_id": "toolu_e", "content": "ok"}],
+             promptId="p-2"),
+        {"type": "attachment", "uuid": "q-1", "parentUuid": "u-7", "sessionId": SID, "timestamp": TS,
+         "attachment": {"type": "queued_command", "prompt": "export this for Bob", "commandMode": "prompt",
+                        "origin": {"kind": "human"}, "humanTurn": True, "timestamp": TS}},
+        skill(launch, "u-8", "q-1"),
+        said(launch, "user", "u-9", "u-8", "skill body", promptId="p-2", isMeta=True),
+    ]
+    make_session(env, launch, SID, recs)
+    r = run_export(env, opts(out=out_zip(tmp_path), cut="last-prompt"))
+    assert zipped_uuids(Path(r["zip"])) == ["u-1", "u-2", "u-3", "u-4", "u-5", "u-6", "u-7"]
+    note = json.loads(Path(r["export_note"]).read_text(encoding="utf-8"))
+    assert (note["export_prompt_uuid"], note["export_prompt_id"], note["cut_after_uuid"]) == ("q-1", "p-2", "u-7")
+
+
+def test_second_export_without_skill_call_keeps_later_work(machine, tmp_path):
+    """R39: the skill was invoked for a first export, which finished (its note). Later work and a second
+    export asked for in the chat, without a new Skill call: the cut is at that request, not back at the
+    first export, so the later work is in the zip."""
+    env = machine("a")
+    launch = project(tmp_path)
+    recs = default_records(launch, SID) + [
+        said(launch, "assistant", "u-4", "u-3", [{"type": "text", "text": "Done."}]),
+        said(launch, "user", "u-5", "u-4", "export this", promptId="p-2"),
+        skill(launch, "u-6", "u-5"),
+    ]
+    path = make_session(env, launch, SID, recs)
+    first = run_export(env, opts(out=out_zip(tmp_path, "one.zip"), cut="last-prompt"))
+    assert first["cut_after_uuid"] == "u-4"
+    later = [
+        said(launch, "user", "u-7", "u-6", "now fix the other bug", LATER, promptId="p-3"),
+        said(launch, "assistant", "u-8", "u-7", [{"type": "tool_use", "id": "toolu_e", "name": "Edit",
+                                                  "input": {"file_path": str(launch / "a.py")}}], LATER),
+        said(launch, "user", "u-9", "u-8", [{"type": "tool_result", "tool_use_id": "toolu_e", "content": "ok"}],
+             LATER, promptId="p-3"),
+        said(launch, "user", "u-10", "u-9", "export it again", LATER, promptId="p-4"),
+        said(launch, "assistant", "u-11", "u-10", [{"type": "text", "text": "Exporting."}], LATER),
+    ]
+    with open(path, "ab") as f:
+        for rec in later:
+            f.write(json.dumps(rec, separators=(",", ":")).encode("utf-8") + b"\n")
+
+    second = run_export(env, opts(out=out_zip(tmp_path, "two.zip"), cut="last-prompt"))
+    assert second["cut_after_uuid"] == "u-9"
+    assert zipped_uuids(Path(second["zip"]))[-3:] == ["u-7", "u-8", "u-9"]
+    # The dry run makes the same cut.
+    assert export_dry_run(env, opts(cut="last-prompt"))["cut_after_uuid"] == "u-9"
+
+
 def test_outside_pick_containing_project_refused(machine, tmp_path):
     """R34: a pick that is the project root or one of its ancestors would pack the project twice."""
     env = machine("a")

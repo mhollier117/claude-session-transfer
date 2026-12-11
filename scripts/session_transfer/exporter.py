@@ -175,8 +175,12 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
     exists = os.path.isdir(lp(launch))
 
     mode = _cut_mode(opts)
+    # R39: export invocations stamped by the time of this session's newest export note belong to an
+    # export that already finished (a second export without a new Skill call).
+    note = tr.newest_export_note(env.claude_dir, sid) if mode == "last-prompt" else None
+    finished = tr.parse_timestamp(note.get("exported_at")) if note is not None else None
     try:
-        cut = tr.find_cut(loc.transcript, mode)
+        cut = tr.find_cut(loc.transcript, mode, ignore_before=finished)
     except ValueError as e:
         raise ExportError(str(e), [sid]) from e
     title = tr.session_title(loc.transcript, loc.session_dir)
@@ -404,7 +408,7 @@ def _verify(out: Path, entries: list) -> None:
 
 def _write_note(env: Env, ctx: _Ctx, zip_name: str) -> Path:
     """The export note the round trip needs (spec 6.3 step 2, ruling R2). Never overwrites one."""
-    folder = env.claude_dir / "session-transfer" / "exports"
+    folder = env.claude_dir.joinpath(*tr.EXPORT_NOTES)
     os.makedirs(lp(folder), exist_ok=True)
     now = datetime.now(UTC)
     note = {

@@ -539,6 +539,96 @@ def test_plan_uses_newest_export_note(machine, tmp_path):
     assert build_plan(a, z, launch).status == "existing_extends"
 
 
+LATER = "2099-01-01T00:00:00.000Z"  # after any export note's exported_at
+
+
+def said(launch: Path, role: str, uuid: str, parent: str, content, ts: str = TS, **kw) -> dict:
+    return {"type": role, "uuid": uuid, "parentUuid": parent, "sessionId": SID, "cwd": str(launch),
+            "timestamp": ts, **kw, "message": {"role": role, "content": content}}
+
+
+def export_turn_records(launch: Path) -> list[dict]:
+    """default_records and a reply (u-4); then the export turn: the request (u-5), the Skill call (u-6) and
+    the export command run in the background (u-7, tool_use toolu_bg)."""
+    return default_records(launch, SID) + [
+        said(launch, "assistant", "u-4", "u-3", [{"type": "text", "text": "Done."}]),
+        said(launch, "user", "u-5", "u-4", "export this session", promptId="p-2"),
+        said(launch, "assistant", "u-6", "u-5", [{"type": "tool_use", "id": "toolu_skill", "name": "Skill",
+                                                  "input": {"skill": "session-transfer:session-export"}}]),
+        said(launch, "assistant", "u-7", "u-6", [{"type": "tool_use", "id": "toolu_bg", "name": "PowerShell",
+                                                  "input": {"command": "st.py export", "run_in_background": True}}]),
+    ]
+
+
+def notice_of(launch: Path, uuid: str, parent: str, pid: str, tool_use_id: str) -> dict:
+    text = (f"<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{tool_use_id}</tool-use-id>\n"
+            "<status>completed</status>\n</task-notification>")
+    return said(launch, "user", uuid, parent, text, ts=LATER, promptId=pid, promptSource="system",
+                origin={"kind": "task-notification"})
+
+
+def queued_message(uuid: str, parent: str, text: str) -> dict:
+    """A message the user typed while Claude was working: an attachment with no promptId."""
+    return {"type": "attachment", "uuid": uuid, "parentUuid": parent, "sessionId": SID, "timestamp": LATER,
+            "attachment": {"type": "queued_command", "prompt": text, "commandMode": "prompt",
+                           "origin": {"kind": "human"}, "humanTurn": True, "timestamp": LATER}}
+
+
+def round_trip_status(machine, tmp_path, after_export) -> tuple[str, int, int]:
+    """A exports from inside the session (the export turn is u-5..u-7), then after_export(launch) is
+    appended to A's transcript. B imported the zip, added a turn and exported everything. The status of
+    B's zip on A, with A's own export note."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    path = make_session(a, launch, SID, export_turn_records(launch))
+    z1 = export_zip(a, tmp_path, "a.zip", cut="last-prompt")
+    source = manifest_of(z1)["source"]
+    assert (source["export_prompt_uuid"], source["cut_after_uuid"]) == ("u-5", "u-4")
+    with open(path, "ab") as f:
+        for r in after_export(launch):
+            f.write(json.dumps(r, separators=(",", ":")).encode("utf-8") + b"\n")
+
+    destb = canonical_path(write(tmp_path / "b" / "work" / "proj" / "a.py").parent)
+    mine = export_turn_records(destb)[:-3] + [  # what the zip holds, then B's own turn
+        said(destb, "user", "b-1", "u-4", "continue on b", ts=LATER, promptId="p-b"),
+        said(destb, "assistant", "b-2", "b-1", [{"type": "text", "text": "ok"}], ts=LATER),
+    ]
+    make_session(b, destb, SID, mine)
+    plan = build_plan(a, export_zip(b, tmp_path, "b.zip", cut="end"), launch)
+    return plan.status, plan.incoming_only, plan.existing_only
+
+
+def test_tail_keeps_the_exports_own_late_notice(machine, tmp_path):
+    """R37: the background export command's own completion notice (and the reply to it) comes after
+    exported_at but is still the export dialogue: B's copy extends A's."""
+    def own(launch):
+        return [notice_of(launch, "n-1", "u-7", "p-3", "toolu_bg"),
+                said(launch, "assistant", "n-2", "n-1", [{"type": "text", "text": "The zip is ready."}], ts=LATER)]
+
+    assert round_trip_status(machine, tmp_path, own) == ("incoming_extends", 2, 0)
+
+
+def test_tail_ends_at_another_tasks_late_notice(machine, tmp_path):
+    """R37: a notice for a task the export did not start, after exported_at, is later work: diverged."""
+    def other(launch):
+        return [notice_of(launch, "n-1", "u-7", "p-3", "toolu_build"),
+                said(launch, "assistant", "w-1", "n-1", [{"type": "tool_use", "id": "toolu_w", "name": "Edit",
+                                                          "input": {"file_path": "x"}}], ts=LATER),
+                said(launch, "user", "w-2", "w-1", [{"type": "tool_result", "tool_use_id": "toolu_w",
+                                                     "content": "ok"}], ts=LATER, promptId="p-3")]
+
+    assert round_trip_status(machine, tmp_path, other) == ("diverged", 2, 3)
+
+
+def test_tail_ends_at_a_late_queued_message(machine, tmp_path):
+    """R37: a message the user typed mid-turn after exported_at is later work: diverged."""
+    def typed(launch):
+        return [queued_message("q-1", "u-7", "now update the docs"),
+                said(launch, "assistant", "w-1", "q-1", [{"type": "text", "text": "Updating."}], ts=LATER)]
+
+    assert round_trip_status(machine, tmp_path, typed) == ("diverged", 2, 2)
+
+
 # --------------------------------------------------------------------------- path map
 
 

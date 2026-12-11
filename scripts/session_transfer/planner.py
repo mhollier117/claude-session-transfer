@@ -53,7 +53,6 @@ _PROJECT = "project/"
 _MEMORY = "claude/memory/"
 _INDEX = "memory.md"
 _CHUNK = 1024 * 1024
-_MAX_NOTE_BYTES = 1024 * 1024
 _FOLDER_NAME_RE = re.compile(r"[A-Za-z0-9-]+")  # what encode_folder_name produces
 _DRIVE_ROOT_RE = re.compile(r"[a-z]:")  # a normcased drive root without its backslash
 # Ruling R22: project files that can make Claude Code run something for the importer later.
@@ -379,37 +378,10 @@ def _mapped(data: bytes, pm: PathMap) -> bytes:
 # --------------------------------------------------------------------------- session id
 
 
-def _newest_note(claude_dir: Path, sid: str) -> dict | None:
-    """This machine's newest export note for sid (largest exported_at, then file name)."""
-    folder = Path(claude_dir) / "session-transfer" / "exports"
-    try:
-        with os.scandir(lp(folder)) as it:
-            entries = [(e.name, e.path) for e in it
-                       if e.name.lower().endswith(".json") and e.is_file(follow_symlinks=False)]
-    except OSError:
-        return None
-    best: tuple[tuple[str, str], dict] | None = None
-    for name, path in entries:
-        try:
-            if os.stat(path).st_size > _MAX_NOTE_BYTES:
-                continue
-            with open(path, "rb") as f:
-                data = json.loads(f.read())
-        except (OSError, ValueError, RecursionError):
-            continue
-        if not isinstance(data, dict) or data.get("sid") != sid:
-            continue
-        at = data.get("exported_at")
-        key = (at if isinstance(at, str) else "", name)
-        if best is None or key > best[0]:
-            best = (key, data)
-    return best[1] if best else None
-
-
 def _export_tail(claude_dir: Path, sid: str, transcript: Path) -> set[str]:
-    """The existing copy's export dialogue, from the newest export note (ruling R33): from the export
-    prompt up to the first human prompt stamped after the note's exported_at."""
-    note = _newest_note(claude_dir, sid)
+    """The existing copy's export dialogue, from the newest export note (rulings R33, R37): from the
+    export prompt up to the first sign of later work after the note's exported_at."""
+    note = tr.newest_export_note(claude_dir, sid)
     if note is None:
         return set()
     prompt_uuid, prompt_id = note.get("export_prompt_uuid"), note.get("export_prompt_id")

@@ -67,6 +67,7 @@ _TRIM = ".,;:)"
 _NOTICE = "<task-notification>"
 _EXPORT_SKILL = "session-export"  # Skill input "session-transfer:session-export" or "session-export"
 _EXPORT_COMMAND = re.compile(r"<command-name>/?[\w:.-]*session-export</command-name>", re.IGNORECASE)
+_NOTICE_TOOL_USE = re.compile(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>")
 
 _Line = tuple[int, str | None, str | None]  # (line number, its uuid, the last uuid before it)
 
@@ -184,24 +185,51 @@ def is_task_notification(obj: dict) -> bool:
     """
     if obj.get("type") != "user":
         return False
-    origin = obj.get("origin")
-    if isinstance(origin, dict) and origin.get("kind") == "task-notification":
+    if _origin_kind(obj) == "task-notification":
         return True
     texts = _texts(obj)
     return bool(texts) and texts[0].lstrip().startswith(_NOTICE)
 
 
+def _origin_kind(d: dict) -> str | None:
+    origin = d.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    return kind if isinstance(kind, str) else None
+
+
+def is_human_queued_command(obj: dict) -> bool:
+    """A message the user typed while Claude was working (ruling R37/R38): an ``attachment`` record of
+    type ``queued_command`` delivered inside the running turn. It carries no promptId and is stamped when
+    it was typed. Human ones have origin.kind "human" or humanTurn true (inside ``attachment``); a hook's
+    queued task notification has neither.
+    """
+    if obj.get("type") != "attachment" or obj.get("isSidechain") is True:
+        return False
+    att = obj.get("attachment")
+    if not isinstance(att, dict) or att.get("type") != "queued_command" or att.get("isMeta") is True:
+        return False
+    kind = _origin_kind(att) or _origin_kind(obj)
+    if kind is not None:
+        return kind == "human"
+    return att.get("humanTurn") is True or obj.get("humanTurn") is True
+
+
 def is_real_user_prompt(obj: dict) -> bool:
     """A prompt a human sent (typed, or a slash command), which starts a turn.
 
-    Not: meta records, compact summaries, sidechain (subagent) records, tool results, or background-task
-    completion notices (R33), even though a notice also starts a turn with its own promptId.
+    Not: meta records, compact summaries, sidechain (subagent) records, tool results, background-task
+    completion notices (R33, even though a notice also starts a turn with its own promptId), or a record
+    whose origin.kind is anything but "human", such as a plugin running /reload-plugins (R40). A record
+    without an origin counts, as older versions write none.
     """
     if obj.get("type") != "user":
         return False
     if obj.get("isMeta") is True or obj.get("isCompactSummary") is True:
         return False
     if obj.get("isVisibleInTranscriptOnly") is True or obj.get("isSidechain") is True:
+        return False
+    kind = _origin_kind(obj)
+    if kind is not None and kind != "human":
         return False
     msg = obj.get("message")
     if not isinstance(msg, dict):
@@ -241,20 +269,26 @@ def _runs_export_command(obj: dict) -> bool:
 # --------------------------------------------------------------------------- cut
 
 
-def find_cut(path: Path, mode: str) -> CutPoint:
-    """Where to cut the transcript for export (spec 6.3 step 2, ruling R33).
+def find_cut(path: Path, mode: str, *, ignore_before: datetime | None = None) -> CutPoint:
+    """Where to cut the transcript for export (spec 6.3 step 2, rulings R33, R38, R39).
 
-    "end" keeps every complete line. "last-prompt" cuts before the turn that asked for the export, so
+    "end" keeps every complete line. "last-prompt" cuts before the message that asked for the export, so
     the zip holds the conversation up to that message and none of the export conversation:
 
     - The export turn is the turn of the last record that invoked the export skill: an assistant Skill
       call (the turn of the last user record with a promptId before it), or the user's export slash
       command (that record's turn). Completion notices and replies typed into the chat during the
       export start turns of their own, but they come after the invocation and do not move the cut.
-    - Without an invocation (tests, a hand-run CLI): the turn of the last human prompt, which is not a
-      completion notice.
+    - R38: when the user typed messages into the running turn before the Skill call (human
+      queued_command attachments), the export was asked for mid-turn: the cut is at the last of them,
+      so the turn's earlier work stays. export_prompt_uuid is then the attachment's uuid and
+      export_prompt_id the turn's promptId.
+    - R39: ignore_before is the newest export note's exported_at for this session. An invocation stamped
+      at or before it (or not stamped) belongs to an export that already finished and is passed over.
+    - Without an invocation (tests, a hand-run CLI, a second export without a new Skill call): the turn
+      of the last human prompt, which is not a completion notice.
 
-    The cut is the first line carrying the export turn's promptId; without promptIds (older
+    The cut is otherwise the first line carrying the export turn's promptId; without promptIds (older
     transcripts), the human prompt itself.
     """
     if mode not in ("last-prompt", "end"):
@@ -265,6 +299,18 @@ def find_cut(path: Path, mode: str) -> CutPoint:
     last_pid: str | None = None  # of the last user record carrying one
     human: tuple[str | None, _Line] | None = None  # the turn of the last human prompt: (promptId, its start)
     anchor: tuple[str | None, _Line] | None = None  # the turn of the last export invocation
+    queued: tuple[int, _Line] | None = None  # the last human queued message: (its turn's start line, itself)
+
+    def turn() -> tuple[str | None, _Line] | None:
+        """The running turn: of the last promptId, or (no promptIds) of the last human prompt."""
+        return (last_pid, first_of[last_pid]) if last_pid is not None else human
+
+    def finished(obj: dict) -> bool:
+        if ignore_before is None:
+            return False
+        at = parse_timestamp(obj.get("timestamp"))
+        return at is None or at <= ignore_before
+
     for n, raw, obj in iter_records(path):
         if not raw.endswith(b"\n"):
             break  # half-written tail
@@ -281,10 +327,18 @@ def find_cut(path: Path, mode: str) -> CutPoint:
                     last_pid = pid
                 if is_real_user_prompt(obj):
                     human = (pid, first_of[pid]) if pid is not None else (None, (n, u, last_uuid))
-                    if _runs_export_command(obj):
+                    if _runs_export_command(obj) and not finished(obj):
                         anchor = human
-            elif _calls_export_skill(obj):
-                anchor = (last_pid, first_of[last_pid]) if last_pid is not None else human
+            elif is_human_queued_command(obj):
+                current = turn()
+                if current is not None and u:
+                    queued = (current[1][0], (n, u, last_uuid))
+            elif _calls_export_skill(obj) and not finished(obj):
+                current = turn()
+                if current is not None and queued is not None and queued[0] == current[1][0]:
+                    anchor = (current[0], queued[1])
+                else:
+                    anchor = current
         if u:
             last_uuid = u
 
@@ -367,16 +421,37 @@ def parse_timestamp(value: object) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
+def _notice_tool_use_id(obj: dict) -> str | None:
+    """The <tool-use-id> a completion notice names: the tool call that started the background task."""
+    for text in _texts(obj):
+        m = _NOTICE_TOOL_USE.search(text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _ends_tail(obj: dict, tool_uses: set[str]) -> bool:
+    """After exported_at, the start of later work (ruling R37): a human prompt, a message the user typed
+    while Claude worked, or a completion notice for a task the tail itself did not start."""
+    if is_real_user_prompt(obj) or is_human_queued_command(obj):
+        return True
+    return is_task_notification(obj) and _notice_tool_use_id(obj) not in tool_uses
+
+
 def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | None, *,
                       export_prompt_id: str | None = None) -> set[str]:
-    """Uuids of the export dialogue in the exporter's own transcript (ruling R33).
+    """Uuids of the export dialogue in the exporter's own transcript (rulings R33, R37).
 
-    The tail starts at the export prompt and runs up to, not including, the first human prompt stamped
-    later than exported_at (the export note's time). Completion notices, tool results, meta records and
-    replies typed into the chat during the export all belong to it, and so does the export's own
-    completion notice, stamped after exported_at (it is not a human prompt). A human prompt whose time is
-    missing or unreadable ends the tail: it may be later work, and a smaller tail can only make the import
-    copy rather than replace.
+    The tail starts at the export prompt's record (a user record, or with R38 a queued message). Every
+    record stamped at or before exported_at (the export note's time) belongs to it: completion notices,
+    tool results, meta records, and messages typed into the chat or into the running turn during the
+    export. After exported_at it ends, not included, at the first record that starts later work:
+    - a human prompt;
+    - a message the user typed while Claude worked (a human queued_command attachment);
+    - a completion notice whose <tool-use-id> names no tool_use of the tail so far. The export's own
+      notice, from an export command the tail ran in the background, stays.
+    A record without a readable time counts as after exported_at: an unstamped human prompt may be later
+    work, and a smaller tail can only make the import copy rather than replace.
 
     Without a readable exported_at (an older note), the tail is the export prompt's turn: up to the
     next user record with another promptId, or, without export_prompt_id, the next human prompt.
@@ -384,23 +459,21 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | No
     after = parse_timestamp(exported_at)
     needle = export_prompt_uuid.encode("utf-8")
     out: set[str] = set()
+    tool_uses: set[str] = set()  # ids of the tail's tool calls
     started = False
     for _, raw, obj in iter_records(path):
         if not raw.endswith(b"\n"):
             break
-        if not started:
-            if needle not in raw or obj is None or _uuid(obj) != export_prompt_uuid:
-                continue
-            started = True
-            out.add(export_prompt_uuid)
-            continue
         if obj is None:
             continue
-        if after is not None:
-            if is_real_user_prompt(obj):
-                at = parse_timestamp(obj.get("timestamp"))
-                if at is None or at > after:
-                    break
+        if not started:
+            if needle not in raw or _uuid(obj) != export_prompt_uuid:
+                continue
+            started = True
+        elif after is not None:
+            at = parse_timestamp(obj.get("timestamp"))
+            if (at is None or at > after) and _ends_tail(obj, tool_uses):
+                break
         elif obj.get("type") == "user":
             if export_prompt_id is not None:
                 pid = obj.get("promptId")
@@ -411,7 +484,45 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | No
         u = _uuid(obj)
         if u:
             out.add(u)
+        for b in _blocks(obj):
+            if b.get("type") == "tool_use" and isinstance(b.get("id"), str):
+                tool_uses.add(b["id"])
     return out
+
+
+EXPORT_NOTES = ("session-transfer", "exports")  # under the Claude dir; written by exporter._write_note
+_MAX_NOTE_BYTES = 1024 * 1024
+
+
+def newest_export_note(claude_dir: Path, sid: str) -> dict | None:
+    """This machine's newest export note for sid (largest exported_at, then file name); None if none.
+
+    The planner reads it for the export tail (R33, R37); the exporter for the time before which export
+    invocations already ran (R39).
+    """
+    folder = Path(claude_dir).joinpath(*EXPORT_NOTES)
+    try:
+        with os.scandir(lp(folder)) as it:
+            entries = [(e.name, e.path) for e in it
+                       if e.name.lower().endswith(".json") and e.is_file(follow_symlinks=False)]
+    except OSError:
+        return None
+    best: tuple[tuple[str, str], dict] | None = None
+    for name, path in entries:
+        try:
+            if os.stat(path).st_size > _MAX_NOTE_BYTES:
+                continue
+            with open(path, "rb") as f:
+                data = json.loads(f.read())
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict) or data.get("sid") != sid:
+            continue
+        at = data.get("exported_at")
+        key = (at if isinstance(at, str) else "", name)
+        if best is None or key > best[0]:
+            best = (key, data)
+    return best[1] if best else None
 
 
 # --------------------------------------------------------------------------- title, MCP
