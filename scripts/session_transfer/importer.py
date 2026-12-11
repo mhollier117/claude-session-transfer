@@ -490,9 +490,9 @@ def _install_git(c: _Ctx, fetch: dict[str, bool]) -> None:
     for g in plan.git_actions:
         entry = _git_entry(g)
         if g["action"] == "install":
-            if private.refused(g["target"]):
+            if private.refused(g["target"]):  # a junction made since the plan (R21, defence in depth)
                 entry["action"] = "blocked"
-                c.warnings.append(f"blocked-claude-dir:{g['target']}")
+                c.warnings.append("blocked-claude-dir:" + (".git" if g["rel"] == "." else f"{g['rel']}/.git"))
             else:
                 pre = g["arc_prefix"].casefold()
                 jobs = []
@@ -818,8 +818,8 @@ def _verify(c: _Ctx) -> dict:
         except OSError as e:
             errors.append(f"{label}: cannot be read ({e})")
             continue
-        if got != sha:
-            errors.append(f"{label}: sha256 differs from the manifest")
+        if got != sha:  # the manifest's hash, or the path-mapped text's
+            errors.append(f"{label}: sha256 is {got[:12]}..., expected {sha[:12]}...")
     return {"ok": not errors, "errors": errors}
 
 
