@@ -1,0 +1,18 @@
+{
+  "name": "session-transfer",
+  "description": "Hand a Claude Code session to a coworker as one zip: export the conversation, its memory, the project folder and the outside files it needs, then import it on another Windows machine and resume it there.",
+  "version": "1.0.0",
+  "author": {
+    "name": "Mike Hollier"
+  },
+  "homepage": "https://github.com/mhollier117/claude-session-transfer",
+  "repository": "https://github.com/mhollier117/claude-session-transfer",
+  "keywords": [
+    "session",
+    "export",
+    "import",
+    "handoff",
+    "resume",
+    "windows"
+  ]
+}

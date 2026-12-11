@@ -1,0 +1,14 @@
+{
+  "name": "session-transfer",
+  "description": "Pass a Claude Code session to a coworker on a USB stick, and resume it on their Windows machine.",
+  "owner": {
+    "name": "Mike Hollier"
+  },
+  "plugins": [
+    {
+      "name": "session-transfer",
+      "source": "./",
+      "description": "Export a Claude Code session (conversation, memory, project folder and the outside files it needs) to one zip, and import it on another Windows machine so it resumes there."
+    }
+  ]
+}
