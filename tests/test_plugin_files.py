@@ -235,6 +235,35 @@ def test_import_skill_offers_the_resume_window():
     assert "claude --resume" in text
     assert "Start-Process powershell" in text
     assert "Set-Location -LiteralPath" in text
+    # R35: the new-window command quotes the session id and builds the folder from resume_folder.
+    assert "claude --resume ''' + $sid + ''''" in text
+    assert "claude --resume ' + $sid" not in text
+    assert "resume_folder" in text and "resume_sid" in text
+
+
+QUOTE_RULE_REPLACE = """-replace "(['‘-‛])", '$1$1'"""
+
+
+@pytest.mark.parametrize("name", sorted(SKILLS))
+def test_skill_states_the_full_quoting_rule(name):
+    """R35: inside single quotes PowerShell reads ' and U+2018-U+201B as quote marks; all five are doubled."""
+    text = SKILLS[name].read_text(encoding="utf-8")
+    for code in ("U+2018", "U+2019", "U+201A", "U+201B"):
+        assert code in text, code
+    for ch in ("‘", "’", "‚", "‛"):
+        assert ch in text, hex(ord(ch))
+    assert QUOTE_RULE_REPLACE in text
+    assert "[guid]::TryParse(" in text  # R35: a session id is checked before any command uses it
+
+
+@pytest.mark.parametrize("name", sorted(SKILLS))
+def test_skill_drops_the_raw_resume_command_and_the_old_cut_advice(name):
+    """R35/R43: the resume line is built from resume_folder and resume_sid, never shown or parsed from
+    resume_command. R33/R37-R42: the export cut no longer moves, so there is no "Start over" offer."""
+    text = SKILLS[name].read_text(encoding="utf-8")
+    assert "resume_command" not in text
+    assert "Start over" not in text
+    assert "Completion notices move the cut" not in text
 
 
 # --------------------------------------------------------------------------- preflight

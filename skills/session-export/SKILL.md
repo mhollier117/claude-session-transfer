@@ -20,15 +20,25 @@ secrets if the project folder holds them.
 
 ## Ground rules
 
-- **Every choice goes through AskUserQuestion**, with 2 to 4 options; the tool adds "Other" for a typed answer.
-- **In this skill, typed answers go through AskUserQuestion too.** Ask the user to type into its Other box,
-  never to reply in the chat. The export cuts the conversation just before the message that asked for it. A
-  reply typed into the chat is a new message, so the zip would then also hold the start of this export
-  conversation.
+- **Every choice goes through AskUserQuestion,** with 2 to 4 options; the tool adds "Other" for a typed answer.
+  When there's only one real option, add "None" or "Cancel" as the second. A reply typed in the chat is fine
+  too.
 - **Speak plainly.** Never paste raw JSON to the user. Translate every warning with the table at the end.
 - **Sizes** go in KB, MB or GB (1 KB = 1024 bytes) with one decimal. Times go in the user's local time.
-- **Quoting.** Put every path, and anything the user typed, in single quotes, and double any `'` inside it
-  (`'C:\Bob''s files'`). Never end a quoted path with `\`, except a bare drive root such as `E:\`.
+- **Quoting.** A path, a session id or any other text from a transcript, the disk or the user goes into a
+  command only inside single quotes. Inside single quotes, double every `'` and every curly single quote:
+  U+2018 `‘`, U+2019 `’`, U+201A `‚` and U+201B `‛`. PowerShell reads all five as quote marks. Write
+  `'C:\Bob''s files'` and `'C:\Bob’’s files'`. For a value already in a variable, use
+  `$v -replace "(['‘-‛])", '$1$1'`. Never end a quoted path with `\`, except a bare drive root such as `E:\`.
+  This applies to every value below: `--session`, `--project`, `--out`, `--include-external`, and every path
+  you look up.
+- **Session ids.** Before a session id goes into any command, check that it is one:
+
+  ```powershell
+  $g = [guid]::Empty; [guid]::TryParse('<sid>', [ref]$g) -and ('<sid>' -match '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+  ```
+
+  If that doesn't print `True`, stop and say the session id looks wrong.
 - **Stop on errors.** When a command answers `"ok": false`, say its `error` in plain words, then stop or offer
   the remedy that step names.
 
@@ -39,7 +49,7 @@ secrets if the project folder holds them.
 
 Run every command with the PowerShell tool. Shell variables don't survive from one call to the next, so start
 every engine call with the first two lines below. Replace `<python>` with the path from step 1, and
-`<SKILL_DIR>` with the real folder:
+`<SKILL_DIR>` with the real folder, both quoted as above:
 
 ```powershell
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -55,11 +65,6 @@ $py = '<python>'; $st = '<SKILL_DIR>\..\..\scripts\st.py'
 - **Moved to the background.** If the tool says a command was moved to the background, never start it again.
   Wait for its completion notice, then read the output file the tool names; for the export, the `Tee-Object`
   copy works too.
-- **Completion notices move the cut.** A background task's completion notice counts as a new message, just
-  like a chat reply. That includes a dry run moved to the background, or any other task of this session that
-  finishes now. If one arrives before the real export runs (step 6), tell the user: "The zip would also hold
-  this export conversation up to now." Ask "Go on anyway" or "Start over" (they send the export request again
-  as a new message, and the cut lands before it).
 - **Long output.** If a read-only command's output comes back cut short, run it again as
   `$r = & $py -I $st <command> ... | ConvertFrom-Json` and print only the parts you need, for example
   `$r.candidates | Select-Object path, kind, size, written | Format-Table -AutoSize | Out-String -Width 400`.
@@ -115,11 +120,16 @@ Ask with AskUserQuestion, "Which session should go in the zip?":
 For another session, offer up to 3 of the newest other sessions from the list (title, last activity, size), and
 let Other take a session id or a folder path. For a folder path, run `sessions --project` on it and ask again.
 If `$env:CLAUDE_CODE_SESSION_ID` is empty, there's no current session to offer; go straight to another session.
+Check the chosen id with the session-id check before going on.
 
 For **this session**, tell the user once:
 
 > Ask for the export in its own message. Anything else done in the same message reaches the zip as file
 > changes, but its conversation doesn't.
+
+The conversation is cut just before the message that started this export. Your questions and the user's replies
+during the export don't move that point. One case differs: if the export was asked for while you were still busy
+(a queued message), the cut is at that queued message, and the earlier work in that turn is kept.
 
 If the message that asked for the export also asked for other work, say that this work's files are in the zip
 but that part of the conversation isn't. Then ask "Continue the export" or "Stop, so I can ask again on its
@@ -133,12 +143,15 @@ own".
 
 The answer holds:
 
-- `session`: `sid`, `title`, `launch_folder` (the folder the session was started in), `memory_folder`;
-- `project`: `included`, and when it's false, `reason` (`home-or-drive-root`, `launch-folder-missing` or
-  `session-only`). Also `files`, `bytes`, `git_bytes`, `node_modules_bytes`, `venvs`, `reparse_points` and
-  `unreadable`;
+- `session`: `sid`, `title`, `launch_folder` (the folder the session was started in; null when it couldn't be
+  verified) and `memory_folder`;
+- `session_imported`: true when this session was installed on this machine by an import (step 4);
+- `project`: `included`, and when it's false, `reason` (`home-or-drive-root`, `launch-folder-missing`,
+  `launch-folder-unverified`, `launch-folder-unsafe` or `session-only`). Also `files`, `bytes`, `git_bytes`,
+  `node_modules_bytes`, `venvs`, `reparse_points` and `unreadable`;
 - `claude`: `files` and `bytes` of the conversation and its Claude data;
-- `repos`: the git repos inside the project (`rel`, `head_branch`, `origin`, `dirty`);
+- `repos`: the git repos inside the project (`rel`, `head_branch`, `origin`, `dirty`; `dirty` is null when it
+  couldn't be checked);
 - `enclosing_repo`: a larger repo around the folder (`root`, `origin`, `head_branch`, `unpushed`), or null;
 - `candidates`: outside files the session used (step 4);
 - `unreadable`, `warnings` and `suggested_name`.
@@ -148,7 +161,8 @@ the outside items picked in step 4. It is the size before compression.
 
 Show the user, plainly:
 
-- the session's title, and the folder it was started in;
+- the session's title, and the folder it was started in. If `launch_folder` is null, say the folder couldn't be
+  verified;
 - the project folder: file count and size, with the `.git` and `node_modules` sizes. If it isn't included, say
   why, using the warning table;
 - the conversation and Claude data: file count and size;
@@ -186,10 +200,13 @@ be read right now, usually because another program has them open (Excel, a datab
 file history and shell commands. Each candidate has:
 
 - `path`;
-- `kind`: `file`, `dir` or `missing`;
+- `kind`: `file`, `dir`, `missing` or `unsafe-path`;
 - `size` in bytes. For a folder this is its total; `capped` in `sources` means it is at least that much;
 - `written`: true if the session wrote or edited it;
 - `sources`: the tools that touched it.
+
+**An `unsafe-path` candidate** is a network path or an unusual form. Never touch it: no `Get-Item`, no
+`Test-Path`, and never propose it. Mention it only as "skipped: a network or unusual path."
 
 **You are the Claude running this skill, so judge the list against what you know of this conversation.**
 
@@ -212,27 +229,37 @@ Get-Item -LiteralPath '<path>' | Select-Object FullName, Length
 
 Never propose:
 
-- `missing` items, because they can't be exported;
+- `missing` or `unsafe-path` items;
 - installed software, tool folders or system locations;
 - another project's files that the session only glanced at;
 - a folder that contains the project folder;
 - very large folders (over 1 GB), unless the conversation truly needs them;
-- the user's home folder, anything under `~\.claude`, `~\.claude.json`, or an AppData root. The export refuses
+- the user's home folder, anything under `~\.claude`, `~\.claude.json`, an AppData root, or a credential folder or
+  file (`.ssh`, `.aws`, `.azure`, `.gnupg`, `.kube`, `.docker`, `.git-credentials`, `.netrc`). The export refuses
   these anyway, as `private-profile`.
 
+**A session that came from an import** (`session_imported` is true). Propose nothing. Say "This session came from
+an import, so I won't suggest outside files automatically; pick any you need." Then show the list the way
+"Nothing proposed" below describes.
+
 **Another session.** When exporting a session other than the current one, you have no context for it. Propose
-the candidates with `written: true` whose `kind` isn't `missing`.
+the candidates with `written: true` whose `kind` is `file` or `dir`.
 
 **Show the proposal.** List it with sizes and a short reason for each item, then let the user change it:
 
-- **4 items or fewer:** ask with AskUserQuestion and `multiSelect: true`, one option per item. The label is the
-  file or folder name, and the description gives the full path, size and reason. What the user ticks goes in.
-- **More than 4:** show a numbered list, then ask with AskUserQuestion: "Take this list", "Take none of
-  them", or Other to type changes (for example "drop 3 and 5, add C:\data\input.csv").
+- **1 item:** ask with AskUserQuestion: that item, or "None".
+- **2 to 4 items:** ask with AskUserQuestion and `multiSelect: true`, one option per item. The label is the file
+  or folder name, and the description gives the full path, size and reason. What the user ticks goes in; "none"
+  can come through Other.
+- **More than 4:** show a numbered list, then ask with AskUserQuestion: "Take this list" or "Take none of them".
+  Changes come through Other or a chat reply (for example "drop 3 and 5, add C:\data\input.csv").
+- **Nothing proposed, but there are candidates:** show the candidates as a numbered list (skip `unsafe-path`
+  ones), then ask "Add any of these?" with "None" and "Yes, I'll say which". Take the numbers or paths from the
+  reply.
 
-Check any path the user adds as above. Turn down a folder that contains the project folder, and explain why:
-the export doesn't stop it, and it would pack the project a second time, along with everything around it. If there
-are no candidates and nothing to add, say "No outside files are needed" and go on.
+Check any path the user adds as above. Turn down a folder that contains the project folder, and explain why: it
+would pack the project a second time, along with everything around it (the export also refuses it, as
+`contains-project`). If there are no candidates and nothing to add, say "No outside files are needed" and go on.
 
 ### 5. Where to save it
 
@@ -252,7 +279,7 @@ Other takes a folder, or a full path ending in `.zip`.
 
 The zip will be about the size of everything included, less what compression saves. Before going on:
 
-- on a FAT32 drive, if the preview's total is over 4 GB, say that FAT32 can't hold a file over 4 GB and suggest
+- on a FAT32 drive, if the total is over 4 GB, say that FAT32 can't hold a file over 4 GB and suggest
   "Leave out node_modules", another drive, or an exFAT or NTFS drive;
 - if the free space is less than the total, say so and ask again.
 
@@ -266,8 +293,8 @@ create it:
 ### 6. Export
 
 Build one command: the session and the zip path, the options from step 3, and one `--include-external` per
-outside item from step 4. Save the answer to a file as it prints, so a cut-off output never needs a second run.
-For example:
+outside item from step 4, each value quoted as the ground rules say. Save the answer to a file as it prints, so
+a cut-off output never needs a second run. For example:
 
 ```powershell
 & $py -I $st export --session '<sid>' --out '<zip path>' --no-node-modules --include-external '<outside item 1>' --include-external '<outside item 2>' | Tee-Object -FilePath "$env:TEMP\session-export-result.json"
@@ -324,16 +351,21 @@ Tell the user:
 | Code | Say |
 |---|---|
 | `home-or-drive-root` | "This session was started in your home folder or a drive root, so only the conversation and the files you pick next will be exported, not the folder." |
-| `enclosing-repo-unpushed:<n>` | "This folder is inside a repo with <n> commits that aren't pushed. Push first, or they won't come along." |
-| `launch-folder-guessed` | "Claude couldn't confirm which folder this session started in, so it used the first one recorded in the conversation. Check that the folder shown is right." |
+| `launch-folder-unverified` | "This session's folder couldn't be verified (its recorded path doesn't match), so only the conversation is exported." |
+| `launch-folder-unsafe` | "This session's folder is on a network path or has an unusual form, so only the conversation is exported." |
 | `launch-folder-missing` | "The folder this session started in no longer exists, so only the conversation and the outside files you pick are exported." |
 | `session-only` (reason) | "Conversation only, as you chose." |
+| `enclosing-repo-unpushed:<n>` | "This folder is inside a repo with <n> commits that aren't pushed. Push first, or they won't come along." |
+| `git-redirect-ignored:<rel>` | "Git pointed outside this folder for <rel>; that was ignored." |
+| `git-dirty-unknown:<rel>` | "Couldn't check the repo at <rel> for uncommitted changes." |
 | `session-in-several-folders:<n>` | "This conversation is saved under <n> project folders on this machine. The most recently changed one was used." |
 | `paste-cache-missing:<x>`, `paste-cache-unresolved:<x>` | "Some text pasted into earlier prompts wasn't found, so the prompt history may show placeholders. The conversation itself is complete." |
 | `unreadable-skipped:<n>` | "<n> files couldn't be read and were left out." |
 | `over-4gb` | "This zip is over 4 GB. A FAT32 USB stick can't hold it; use an exFAT or NTFS drive." |
-| `private-profile` (excluded) | "Left out: private profile data (Claude's own settings and credentials, or a whole profile or AppData folder)." |
+| `private-profile` (excluded) | "Left out: private profile data (Claude's own settings and credentials, a credential folder such as .ssh or .aws, or a whole profile or AppData folder)." |
 | `claude-dir` (excluded) | "Left out: it's inside Claude's own data folder; the parts this session needs are already in the zip." |
+| `contains-project` (excluded) | "Left out: that folder contains the project itself, which is already in the zip." |
+| `unsafe-path` (excluded, or a candidate's kind) | "Skipped: a network or unusual path." |
 | `venv` (excluded) | "Left out: Python virtual environment. The coworker recreates it." |
 | `reparse-point` (excluded) | "Left out: a link (junction or symbolic link); links aren't followed." |
 | `inside-project`, `inside-other-external` (excluded) | "Already included through the project folder or another item you picked." |
