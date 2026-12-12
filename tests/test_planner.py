@@ -521,7 +521,10 @@ def test_plan_uses_newest_export_note(machine, tmp_path):
     assert len(list(folder.glob("*.json"))) == 1
 
     # A re-imports its own zip: the export turn (u-5, u-6) is left out, so nothing is new.
-    assert build_plan(a, z, launch).status == "identical"
+    plan = build_plan(a, z, launch)
+    assert plan.status == "identical"
+    # R52: the plan says how many of the copy's records the export tail left out of the comparison.
+    assert plan.tail_records == 2 and plan_to_dict(plan)["session"]["tail_records"] == 2
 
     # Older notes, other sessions' notes and broken files do not change that.
     note(a, SID, "u-1", "p-1", "2000-01-01T00:00:00.000000Z", f"{SID}-20000101000000.json")
@@ -536,11 +539,19 @@ def test_plan_uses_newest_export_note(machine, tmp_path):
     plan = build_plan(a, z, launch)
     assert plan.status == "existing_extends" and plan.session_action == "skip"
     assert (plan.incoming_only, plan.existing_only) == (0, 2)
+    assert plan.tail_records is None  # no note used
 
     # A newest note with no export prompt gives an empty tail.
     note(a, SID, None, None, "2999-01-01T00:00:00.000000Z", f"{SID}-29990101000000.json")
     note(a, SID, "u-5", "p-2", "2026-01-01T00:00:00.000000Z", f"{SID}-20260101000000.json")
-    assert build_plan(a, z, launch).status == "existing_extends"
+    plan = build_plan(a, z, launch)
+    assert plan.status == "existing_extends" and plan.tail_records is None
+    # A note whose export prompt this copy does not hold: used, but it leaves nothing out.
+    note(a, SID, "u-gone", "p-9", "2999-01-02T00:00:00.000000Z", f"{SID}-29990102000000.json")
+    plan = build_plan(a, z, launch)
+    assert plan.status == "existing_extends" and plan.tail_records == 0
+    # A new session here: no copy to compare, so nothing to report.
+    assert build_plan(machine("c"), z, tmp_path / "c" / "work" / "proj").tail_records is None
 
 
 LATER = "2099-01-01T00:00:00.000Z"  # after any export note's exported_at
@@ -788,6 +799,89 @@ def test_tail_ends_at_a_late_queued_message(machine, tmp_path):
                 said(launch, "assistant", "w-1", "q-1", [{"type": "text", "text": "Updating."}], ts=LATER)]
 
     assert round_trip_status(machine, tmp_path, typed) == ("diverged", 2, 2)
+
+
+# Ruling R52: a background session (sessionKind "bg"; real shapes, read from temp copies) writes one promptId for
+# all its prompts; 2.1.332 also gives each prompt a turnPromptId of its own.
+BG_PID = "3aab1600-87a0-4238-8f71-7d767c330fe8"
+
+
+def bg_export_turn_records(launch: Path, marked: bool) -> list[dict]:
+    """Two finished turns, then the export turn: the request (u-5), the Skill call (u-6) and the export command
+    run in the background (u-7). Every prompt carries BG_PID."""
+    def prompt(uuid: str, parent: str | None, text: str, k: int) -> dict:
+        extra = {"turnPromptId": f"tp-{k}"} if marked else {}
+        return said(launch, "user", uuid, parent, text, promptId=BG_PID, origin={"kind": "human"},
+                    promptSource="typed", turnOrigin="human", sessionKind="bg", isSidechain=False, **extra)
+
+    def reply(uuid: str, parent: str, content) -> dict:
+        return said(launch, "assistant", uuid, parent, content, sessionKind="bg", isSidechain=False)
+
+    return [
+        prompt("u-1", None, "please read a.py", 1),
+        reply("u-2", "u-1", [{"type": "text", "text": "Read it."}]),
+        prompt("u-3", "u-2", "now fix it", 2),
+        reply("u-4", "u-3", [{"type": "text", "text": "Done."}]),
+        prompt("u-5", "u-4", "export this session", 3),
+        reply("u-6", "u-5", [{"type": "tool_use", "id": "toolu_skill", "name": "Skill",
+                              "input": {"skill": "session-transfer:session-export"}}]),
+        reply("u-7", "u-6", [{"type": "tool_use", "id": "toolu_bg", "name": "PowerShell",
+                              "input": {"command": "st.py export", "run_in_background": True}}]),
+    ]
+
+
+def bg_round_trip_status(machine, tmp_path, marked: bool, after_export) -> tuple[str, int, int]:
+    """round_trip_status for a background session: A exports from inside it, after_export(launch) is appended
+    to A's transcript, B continues and exports everything; the status of B's zip on A."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    path = make_session(a, launch, SID, bg_export_turn_records(launch, marked))
+    z1 = export_zip(a, tmp_path, "a.zip", cut="last-prompt")
+    source = manifest_of(z1)["source"]
+    # The cut keeps both earlier prompts: it is at the request, not at the first record with BG_PID.
+    assert (source["export_prompt_uuid"], source["cut_after_uuid"]) == ("u-5", "u-4")
+    assert source["export_prompt_id"] == ("tp-3" if marked else BG_PID)
+    with open(path, "ab") as f:
+        for r in after_export(launch):
+            f.write(json.dumps(r, separators=(",", ":")).encode("utf-8") + b"\n")
+
+    destb = canonical_path(write(tmp_path / "b" / "work" / "proj" / "a.py").parent)
+    mine = bg_export_turn_records(destb, marked)[:-3] + [
+        said(destb, "user", "b-1", "u-4", "continue on b", ts=LATER, promptId="p-b"),
+        said(destb, "assistant", "b-2", "b-1", [{"type": "text", "text": "ok"}], ts=LATER),
+    ]
+    make_session(b, destb, SID, mine)
+    plan = build_plan(a, export_zip(b, tmp_path, "b.zip", cut="end"), launch)
+    return plan.status, plan.incoming_only, plan.existing_only
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["2.1.311", "2.1.332"])
+def test_bg_round_trip_extends(machine, tmp_path, marked):
+    """R52: A exports a background session and stops; B's longer copy extends A's (the export turn is the tail)."""
+    assert bg_round_trip_status(machine, tmp_path, marked, lambda launch: []) == ("incoming_extends", 2, 0)
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["2.1.311", "2.1.332"])
+def test_bg_round_trip_prompt_sharing_the_export_prompt_id_diverges(machine, tmp_path, marked):
+    """R52: after the export A types another prompt, under the export turn's promptId as background sessions
+    do. It ends the tail, so B's zip reads diverged (a copy), never replace."""
+    def more(launch):
+        extra = {"turnPromptId": "tp-9"} if marked else {}
+        prompt = said(launch, "user", "x-9", "u-7", "now update the docs", ts=LATER, promptId=BG_PID,
+                      origin={"kind": "human"}, promptSource="typed", sessionKind="bg", **extra)
+        return [prompt] + edit_work(launch, "x-9", BG_PID)
+
+    assert bg_round_trip_status(machine, tmp_path, marked, more) == ("diverged", 2, 3)
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["2.1.311", "2.1.332"])
+def test_bg_round_trip_keeps_exit_after_the_export(machine, tmp_path, marked):
+    """R42 with R52: /exit after the export, its records under the shared promptId (real 2.1.332 shape):
+    still tail, so B's copy extends A's."""
+    def exit_(launch):
+        return local_command_turn(launch, "x", "u-7", BG_PID, "exit", "Catch you later!", caveat=NEW_CAVEAT)
+
+    assert bg_round_trip_status(machine, tmp_path, marked, exit_) == ("incoming_extends", 2, 0)
 
 
 # --------------------------------------------------------------------------- path map

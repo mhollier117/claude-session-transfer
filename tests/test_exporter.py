@@ -682,6 +682,19 @@ def test_cut_mode_auto_uses_env(machine, tmp_path, monkeypatch):
     assert r["export_note"] is None
 
 
+def test_dry_run_and_result_report_the_cut(machine, tmp_path):
+    """R52: the dry run and the export result say what the zip's transcript holds: lines kept of the total,
+    the newest kept prompt's time, and the human prompts after the export request."""
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID, two_turn_records(launch))  # 12 lines; the request u-5 is line 10
+    want = {"kept_lines": 10, "total_lines": 12, "last_kept_prompt_time": TS, "human_prompts_after_cut": 0}
+    assert export_dry_run(env, opts(cut="last-prompt"))["cut"] == want
+    assert run_export(env, opts(out=out_zip(tmp_path), cut="last-prompt"))["cut"] == want
+    assert run_export(env, opts(out=out_zip(tmp_path, "end.zip"), cut="end"))["cut"] == \
+        {"kept_lines": 12, "total_lines": 12, "last_kept_prompt_time": TS, "human_prompts_after_cut": 0}
+
+
 def test_export_note_written(machine, tmp_path):
     env = machine("a")
     launch = project(tmp_path)

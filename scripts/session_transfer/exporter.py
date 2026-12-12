@@ -337,6 +337,9 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
 
     session_imported (R47): the session was installed here by an import (session_imported()), so its
     transcript, and the outside-file candidates read from it, came from a zip.
+
+    cut (R52, transcript.CutPoint.summary): {kept_lines, total_lines, last_kept_prompt_time,
+    human_prompts_after_cut}. The run_export result carries it too.
     """
     ctx = _prepare(env, opts)
     col = _collect(env, opts, ctx, None, measure=True)
@@ -377,6 +380,7 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
         "out": str(ctx.out),
         "cut_mode": ctx.cut_mode,
         "cut_after_uuid": ctx.cut.cut_after_uuid,
+        "cut": ctx.cut.summary(),  # R52: what the zip's transcript holds, for the skill to show
     }
 
 
@@ -551,5 +555,6 @@ def run_export(env: Env, opts: ExportOptions) -> dict:
         "excluded": col.excluded,
         "cut_after_uuid": ctx.cut.cut_after_uuid,
         "cut_mode": ctx.cut_mode,
+        "cut": ctx.cut.summary(),  # R52
         "export_note": str(note) if note is not None else None,
     }

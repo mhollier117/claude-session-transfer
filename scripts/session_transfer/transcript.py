@@ -80,6 +80,10 @@ _COMMAND_OUTPUT = ("<local-command-stdout>", "<local-command-stderr>")
 _EXPORT_SKILL = "session-export"  # Skill input "session-transfer:session-export" or "session-export"
 _EXPORT_COMMAND = re.compile(r"<command-name>/?[\w:.-]*session-export</command-name>", re.IGNORECASE)
 _NOTICE_TOOL_USE = re.compile(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>")
+# Ruling R52: user records nobody typed. Claude Code writes the interrupt marker when the user presses Esc
+# ("[Request interrupted by user]", "... for tool use"), and the output of a local command or of bash mode.
+_NOT_TYPED = ("[request interrupted by user", "<local-command-stdout>", "<local-command-stderr>",
+              "<bash-stdout>", "<bash-stderr>")
 
 _Line = tuple[int, str | None, str | None]  # (line number, its uuid, the last uuid before it)
 
@@ -97,7 +101,20 @@ class CutPoint:
     keep_lines: int
     cut_after_uuid: str | None
     export_prompt_uuid: str | None
-    export_prompt_id: str | None
+    export_prompt_id: str | None  # the export turn's id: its turnPromptId when it has one, else its promptId
+    # Ruling R52, what the cut keeps (not compared: two cuts at the same place are equal). total_lines counts
+    # complete lines; the last kept prompt is the newest human prompt above the cut; the prompts after the
+    # cut are the human prompts below the export prompt's own record (that one, the request, is never
+    # counted). Human prompts are typed prompts, slash commands and messages typed into a running turn.
+    total_lines: int = field(default=0, compare=False)
+    last_kept_prompt_time: str | None = field(default=None, compare=False)
+    human_prompts_after_cut: int = field(default=0, compare=False)
+
+    def summary(self) -> dict:
+        """The export dry run's and result's ``cut`` (R52)."""
+        return {"kept_lines": self.keep_lines, "total_lines": self.total_lines,
+                "last_kept_prompt_time": self.last_kept_prompt_time,
+                "human_prompts_after_cut": self.human_prompts_after_cut}
 
 
 @dataclass
@@ -238,7 +255,10 @@ def is_real_user_prompt(obj: dict) -> bool:
     Not: meta records, compact summaries, sidechain (subagent) records, tool results, background-task
     completion notices (R33, even though a notice also starts a turn with its own promptId), or a record
     whose origin.kind is anything but "human", such as a plugin running /reload-plugins (R40). A record
-    without an origin counts, as older versions write none.
+    without an origin counts, as older versions write none. Nor (R52) the records Claude Code writes
+    itself in the user's name: the interrupt marker ("[Request interrupted by user]", "... for tool use")
+    and the output of a local command (<local-command-stdout>, <local-command-stderr>) or of bash mode
+    (<bash-stdout>, <bash-stderr>). The command's own record (<command-name>, <bash-input>) is typed.
     """
     if obj.get("type") != "user":
         return False
@@ -262,7 +282,53 @@ def is_real_user_prompt(obj: dict) -> bool:
             return False
     else:
         return False
+    texts = _texts(obj)
+    if texts and texts[0].lstrip().lower().startswith(_NOT_TYPED):
+        return False
     return not is_task_notification(obj)
+
+
+def _turn_ids(obj: dict) -> tuple[str | None, str | None]:
+    """(turnPromptId, promptId) of a user record, each a non-empty string or None."""
+    tp, pid = obj.get("turnPromptId"), obj.get("promptId")
+    return (tp if isinstance(tp, str) and tp else None), (pid if isinstance(pid, str) and pid else None)
+
+
+class _Turns:
+    """Where the running turn started (ruling R52), fed every non-sidechain user record in file order.
+
+    Background sessions (sessionKind "bg") share one promptId across many typed prompts. Claude Code 2.1.332
+    marks a turn's opening record (a prompt, a notice, a peer message, a compact summary) with its own
+    turnPromptId, while the turn's tool results, meta records and interrupt markers carry only the shared
+    promptId; older versions write no turnPromptId at all. So:
+
+    - a record with a turnPromptId other than the running turn's id opens a new turn with that id;
+    - a record without one opens a new turn only when its promptId is neither the running turn's id nor
+      the promptId of the record that opened it;
+    - anything else (no ids, or the running ones) continues the running turn.
+
+    The start is the opening record itself, never the first record that ever carried that id: an id can
+    come back (a compact summary and a later prompt share a turnPromptId), and a shared promptId first
+    appears at the top of the session.
+    """
+
+    def __init__(self) -> None:
+        self.tid: str | None = None
+        self.start: _Line | None = None
+        self._pid: str | None = None  # the promptId of the record that opened the turn
+
+    def see(self, obj: dict, line: _Line) -> bool:
+        """Feed one user record; True when it opens a new turn."""
+        tp, pid = _turn_ids(obj)
+        if tp is not None:
+            if tp == self.tid:
+                return False
+            self.tid, self._pid, self.start = tp, pid, line
+            return True
+        if pid is None or pid in (self.tid, self._pid):
+            return False
+        self.tid, self._pid, self.start = pid, pid, line
+        return True
 
 
 def _calls_export_skill(obj: dict) -> bool:
@@ -288,46 +354,55 @@ def _runs_export_command(obj: dict) -> bool:
 
 
 def find_cut(path: Path, mode: str, *, ignore_before: datetime | None = None) -> CutPoint:
-    """Where to cut the transcript for export (spec 6.3 step 2, rulings R33, R38, R39).
+    """Where to cut the transcript for export (spec 6.3 step 2, rulings R33, R38, R39, R52).
 
     "end" keeps every complete line. "last-prompt" cuts before the message that asked for the export, so
-    the zip holds the conversation up to that message and none of the export conversation:
+    the zip holds the conversation up to that message and none of the export conversation.
 
-    - The export turn is the turn of the last record that invoked the export skill: an assistant Skill
-      call (the turn of the last user record with a promptId before it), or the user's export slash
-      command (that record's turn). Completion notices and replies typed into the chat during the
-      export start turns of their own, but they come after the invocation and do not move the cut.
-    - R38: when the user typed messages into the running turn before the Skill call (human
-      queued_command attachments), the export was asked for mid-turn: the cut is at the last of them,
-      so the turn's earlier work stays. export_prompt_uuid is then the attachment's uuid and
-      export_prompt_id the turn's promptId.
-    - R39: ignore_before is the newest export note's exported_at for this session. An invocation stamped
-      at or before it (or not stamped) belongs to an export that already finished and is passed over.
-    - Without an invocation (tests, a hand-run CLI, a second export without a new Skill call): the turn
-      of the last human prompt, which is not a completion notice.
+    The export invocation is the last record that invoked the export skill: an assistant Skill call, or
+    the user's export slash command. Completion notices and replies typed into the chat during the export
+    come after it and do not move the cut. R39: ignore_before is the newest export note's exported_at for
+    this session; an invocation stamped at or before it (or not stamped) belongs to an export that already
+    finished and is passed over.
 
-    The cut is otherwise the first line carrying the export turn's promptId; without promptIds (older
-    transcripts), the human prompt itself.
+    R52: the export prompt (where the cut is) is the later of
+    - the last human prompt at or before the invocation: a typed prompt, a slash command, or a message
+      the user typed into the running turn (a human queued_command attachment; R38: so a mid-turn export
+      request keeps the turn's earlier work). Interrupt markers, notices and other non-human records
+      are not human prompts (R40, R52);
+    - the record that opened the invocation's turn (_Turns: its turnPromptId when it has one, else its
+      promptId). This is later when a notice or another non-human record opened the turn after the last
+      human prompt.
+    In a background session, where many prompts share one promptId, the first bound is the one that holds.
+
+    Without an invocation (tests, a hand-run CLI, a second export without a new Skill call), the last
+    human prompt. export_prompt_id is the export turn's id; without any ids (older transcripts), None.
+
+    The returned CutPoint also says what the cut keeps (total_lines, last_kept_prompt_time,
+    human_prompts_after_cut): CutPoint.summary().
     """
     if mode not in ("last-prompt", "end"):
         raise ValueError(f"unknown cut mode: {mode!r}")
     complete = 0
     last_uuid: str | None = None
-    first_of: dict[str, _Line] = {}
-    last_pid: str | None = None  # of the last user record carrying one
-    human: tuple[str | None, _Line] | None = None  # the turn of the last human prompt: (promptId, its start)
-    anchor: tuple[str | None, _Line] | None = None  # the turn of the last export invocation
-    queued: tuple[int, _Line] | None = None  # the last human queued message: (its turn's start line, itself)
-
-    def turn() -> tuple[str | None, _Line] | None:
-        """The running turn: of the last promptId, or (no promptIds) of the last human prompt."""
-        return (last_pid, first_of[last_pid]) if last_pid is not None else human
+    turns = _Turns()
+    human: tuple[str | None, _Line] | None = None  # the last human prompt: (its turn's id, itself)
+    anchor: tuple[str | None, _Line] | None = None  # the export prompt of the last export invocation
+    prompts: list[tuple[int, str | None]] = []  # every human prompt: (line, timestamp)
 
     def finished(obj: dict) -> bool:
         if ignore_before is None:
             return False
         at = parse_timestamp(obj.get("timestamp"))
         return at is None or at <= ignore_before
+
+    def export_prompt() -> tuple[str | None, _Line] | None:
+        """The later of the last human prompt and the running turn's opening record (R52)."""
+        if turns.start is None:
+            return human
+        if human is None or human[1][0] < turns.start[0]:
+            return turns.tid, turns.start
+        return turns.tid, human[1]
 
     for n, raw, obj in iter_records(path):
         if not raw.endswith(b"\n"):
@@ -336,42 +411,47 @@ def find_cut(path: Path, mode: str, *, ignore_before: datetime | None = None) ->
         if obj is None:
             continue
         u = _uuid(obj)
+        line = (n, u, last_uuid)
         if obj.get("isSidechain") is not True:
             if obj.get("type") == "user":
-                pid = obj.get("promptId")
-                pid = pid if isinstance(pid, str) and pid else None
-                if pid is not None:
-                    first_of.setdefault(pid, (n, u, last_uuid))
-                    last_pid = pid
+                turns.see(obj, line)
                 if is_real_user_prompt(obj):
-                    human = (pid, first_of[pid]) if pid is not None else (None, (n, u, last_uuid))
+                    human = (turns.tid, line)
+                    prompts.append((n, _stamp(obj)))
                     if _runs_export_command(obj) and not finished(obj):
-                        anchor = human
+                        anchor = export_prompt()
             elif is_human_queued_command(obj):
-                current = turn()
-                if current is not None and u:
-                    queued = (current[1][0], (n, u, last_uuid))
+                prompts.append((n, _stamp(obj) or _stamp(obj.get("attachment"))))
+                if u:  # without a uuid it could not be found again as the export prompt
+                    human = (turns.tid, line)
             elif _calls_export_skill(obj) and not finished(obj):
-                current = turn()
-                if current is not None and queued is not None and queued[0] == current[1][0]:
-                    anchor = (current[0], queued[1])
-                else:
-                    anchor = current
+                anchor = export_prompt()
         if u:
             last_uuid = u
 
     if mode == "end":
         cut = CutPoint(complete, last_uuid, None, None)
+        start_line = complete
     else:
         start = anchor or human
         if start is None:
             raise ValueError("nothing to export")
-        pid, (idx, uuid, before) = start
-        cut = CutPoint(idx, before, uuid, pid)
+        tid, (idx, uuid, before) = start
+        cut = CutPoint(idx, before, uuid, tid)
+        start_line = idx
     # Nothing kept, or nothing kept that is a conversation record: no session to resume.
     if cut.keep_lines == 0 or cut.cut_after_uuid is None:
         raise ValueError("nothing to export")
+    cut.total_lines = complete
+    kept = [ts for line_no, ts in prompts if line_no < cut.keep_lines]
+    cut.last_kept_prompt_time = kept[-1] if kept else None
+    cut.human_prompts_after_cut = sum(1 for line_no, _ in prompts if line_no > start_line)
     return cut
+
+
+def _stamp(obj) -> str | None:
+    ts = obj.get("timestamp") if isinstance(obj, dict) else None
+    return ts if isinstance(ts, str) and ts else None
 
 
 def write_cut_copy(src: Path, dst: Path, cut: CutPoint) -> int:
@@ -494,19 +574,20 @@ def _own_notice(obj: dict, tool_uses: set[str]) -> bool:
     return False
 
 
-def _ends_tail(obj: dict, tool_uses: set[str]) -> bool:
-    """After exported_at, the start of later work (rulings R37, R41), whatever its origin: a user record
-    that starts a turn (a typed prompt, a Plannotator Inbox reply, a plugin's or another task's turn) or
-    any queued_command (a message or notice delivered mid-turn). Except a notice for the export's own
-    background command."""
-    if not (_starts_turn(obj) or _queued_command(obj) is not None):
+def _ends_tail(obj: dict, tool_uses: set[str], opens_marked_turn: bool = False) -> bool:
+    """After exported_at, the start of later work (rulings R37, R41, R52), whatever its origin: a user record
+    that starts a turn (a typed prompt, a Plannotator Inbox reply, a plugin's or another task's turn), a
+    record that opens a new turn with a turnPromptId of its own (opens_marked_turn: a peer session's
+    message is a meta record), or any queued_command (a message or notice delivered mid-turn). Except a
+    notice for the export's own background command."""
+    if not (_starts_turn(obj) or opens_marked_turn or _queued_command(obj) is not None):
         return False
     return not _own_notice(obj, tool_uses)
 
 
 def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | None, *,
                       export_prompt_id: str | None = None) -> set[str]:
-    """Uuids of the export dialogue in the exporter's own transcript (rulings R33, R37, R41).
+    """Uuids of the export dialogue in the exporter's own transcript (rulings R33, R37, R41, R42, R52).
 
     The tail starts at the export prompt's record (a user record, or with R38 a queued message). Every
     record stamped at or before exported_at (the export note's time) belongs to it: completion notices,
@@ -514,7 +595,10 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | No
     export. After exported_at it ends, not included, at the first record that starts later work, whatever
     its origin (R41):
     - a user record that starts a turn: not meta, not sidechain, not a tool result, with a promptId (a
-      typed prompt, a Plannotator Inbox reply, a plugin's command, another task's notice);
+      typed prompt, a Plannotator Inbox reply, a plugin's command, another task's notice). In a background
+      session such a prompt shares the export turn's promptId, and it still ends the tail (R52);
+    - a record that opens a new turn under a turnPromptId of its own (R52, _Turns), meta or not: a peer
+      session's message is a meta record with one;
     - any queued_command attachment (a message typed, or a notice delivered, while Claude worked).
     Except a completion notice, of either kind, whose <tool-use-id> names a tool_use of the tail so far:
     the export's own notice, from an export command the tail ran in the background, stays.
@@ -522,54 +606,54 @@ def export_tail_uuids(path: Path, export_prompt_uuid: str, exported_at: str | No
     and a smaller tail can only make the import copy rather than replace.
 
     A local command after the export (R42: /exit, /copy, /rename, a plugin's /reload-plugins) is not later
-    work. In a local-command turn, one whose first record is the isMeta <local-command-caveat> record, the
-    command's own records are tail and never end it: the caveat, the <command-name> record that directly
-    follows a caveat of that turn, and <local-command-stdout> / <local-command-stderr> records. Nothing else
-    is exempt, even with the turn's promptId, because Claude Code reuses that promptId for what comes next:
-    the user's next message (typed or queued), another task's completion notice, and the work that
-    follows. Those are judged as above, and so are a bash-mode command (<bash-input>, <bash-stdout>, an
-    interrupt marker), a /compact summary and a skill command queued behind the local command.
+    work. Its isMeta <local-command-caveat> record opens it; from there until the next turn opens (_Turns),
+    the command's own records are tail and never end it: the caveat, the <command-name> record directly
+    after a caveat, and <local-command-stdout> / <local-command-stderr> records. In a background session the
+    caveat continues the running turn under the shared promptId (R52), and the command's records are still
+    exempt. Nothing else is, even with the turn's promptId, because Claude Code reuses that promptId for
+    what comes next: the user's next message (typed or queued), another task's completion notice, and the
+    work that follows. Those are judged as above, and so are a bash-mode command (<bash-input>,
+    <bash-stdout>, an interrupt marker), a /compact summary and a skill command queued behind the local
+    command.
 
-    Without a readable exported_at (an older note), the tail is the export prompt's turn: up to the
-    next user record with another promptId, or, without export_prompt_id, the next human prompt.
+    Without a readable exported_at (an older note), the tail is the export prompt's turn: up to the next
+    record that opens a turn with another id (with export_prompt_id) or the next human prompt.
     """
     after = parse_timestamp(exported_at)
     needle = export_prompt_uuid.encode("utf-8")
     out: set[str] = set()
     tool_uses: set[str] = set()  # ids of the tail's tool calls
-    turns: set[str] = set()  # every promptId seen so far
-    local_turns: set[str] = set()  # those whose first record is a local-command caveat (R42)
-    announced: str | None = None  # the promptId of the caveat, when the last user record was one
+    turns = _Turns()
+    local = False  # R42: a local-command caveat came since the running turn opened
+    announced = False  # R42: the last user record was a caveat
     started = False
-    for _, raw, obj in iter_records(path):
+    for n, raw, obj in iter_records(path):
         if not raw.endswith(b"\n"):
             break
         if obj is None:
             continue
-        pid = obj.get("promptId") if obj.get("type") == "user" else None
-        pid = pid if isinstance(pid, str) and pid else None
+        user_record = obj.get("type") == "user" and obj.get("isSidechain") is not True
         part = _local_command_part(obj)
-        if pid is not None and pid not in turns:
-            turns.add(pid)
-            if part == "caveat":
-                local_turns.add(pid)
+        opened = user_record and turns.see(obj, (n, None, None))
+        if opened:
+            local = False
         # R42: a local command's own record. The caveat is a meta record, which never ends the tail.
-        own = pid in local_turns and (part == "output" or (part == "command" and announced == pid))
-        if obj.get("type") == "user" and obj.get("isSidechain") is not True:
-            announced = pid if part == "caveat" else None
+        own = local and (part == "output" or (part == "command" and announced))
+        if part == "caveat":
+            local = True
+        if user_record:
+            announced = part == "caveat"
         if not started:
             if needle not in raw or _uuid(obj) != export_prompt_uuid:
                 continue
             started = True
         elif after is not None:
             at = parse_timestamp(obj.get("timestamp"))
-            if (at is None or at > after) and not own and _ends_tail(obj, tool_uses):
+            marked = opened and _turn_ids(obj)[0] is not None
+            if (at is None or at > after) and not own and _ends_tail(obj, tool_uses, marked):
                 break
-        elif obj.get("type") == "user":
-            if export_prompt_id is not None:
-                if pid is not None and pid != export_prompt_id:
-                    break
-            elif is_real_user_prompt(obj):
+        elif user_record:
+            if is_real_user_prompt(obj) or (opened and export_prompt_id is not None and turns.tid != export_prompt_id):
                 break
         u = _uuid(obj)
         if u:

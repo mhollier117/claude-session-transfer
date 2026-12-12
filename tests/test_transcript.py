@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -211,6 +209,17 @@ def test_is_real_user_prompt():
     # A typed prompt that only mentions the tag is still one.
     assert is_real_user_prompt(user("u", "p", "what does <task-notification> mean?"))
     assert is_real_user_prompt(user("u", "p", [{"type": "text", "text": "hi"}, {"type": "text", "text": NOTICE}]))
+    # R52: the interrupt marker (both forms, real shapes) and a local command's or bash mode's output are
+    # written by Claude Code, not typed; the command's own record is typed.
+    for text in ("[Request interrupted by user]", "[Request interrupted by user for tool use]"):
+        assert not is_real_user_prompt(user("u", "p", [{"type": "text", "text": text}], interruptedMessageId="m"))
+        assert not is_real_user_prompt(user("u", "p", text))
+    for text in ("<local-command-stdout>Set model to Opus</local-command-stdout>",
+                 "<local-command-stderr>Error</local-command-stderr>", "<bash-stdout>ok</bash-stdout><bash-stderr></bash-stderr>"):
+        assert not is_real_user_prompt(user("u", "p", text))
+    assert is_real_user_prompt(user("u", "p", "<command-name>/model</command-name>\n<command-message>model</command-message>"))
+    assert is_real_user_prompt(user("u", "p", "<bash-input> git status</bash-input>"))
+    assert is_real_user_prompt(user("u", "p", "why was the [Request interrupted by user] marker written?"))
 
 
 # ---------------------------------------------------------------- cut
@@ -566,6 +575,178 @@ def test_cut_ignores_finished_export_invocations(machine, tmp_path):
     assert find_cut(p, "last-prompt") == CutPoint(2, "a1", "p2", "B")
 
 
+# ---------------------------------------------------------------- background sessions (R52)
+# Record shapes copied from real background sessions (sessionKind "bg"), read only from temp copies. Every
+# prompt of the session carries one shared promptId. Claude Code 2.1.311 writes no turnPromptId; 2.1.332
+# gives each turn's opening record (a prompt, a notice, a peer message, a compact summary) its own
+# turnPromptId, while tool results, meta records and interrupt markers carry only the shared promptId.
+
+SHARED = "3aab1600-87a0-4238-8f71-7d767c330fe8"
+
+
+def bg(rec: dict, tp: str | None = None) -> dict:
+    rec = {**rec, "isSidechain": False, "sessionKind": "bg"}
+    if tp is not None:
+        rec["turnPromptId"] = tp
+    return rec
+
+
+def bg_prompt(uuid, text, tp=None, minute=0, source="typed", parent=None):
+    return bg(user(uuid, SHARED, text, parent, origin={"kind": "human"}, promptSource=source, turnOrigin="human",
+                   permissionMode="bypassPermissions", timestamp=at(minute)), tp)
+
+
+def bg_result(uuid, tool_id, minute=0, parent=None):
+    rec = user(uuid, SHARED, [{"tool_use_id": tool_id, "type": "tool_result", "content": "ok", "is_error": False}],
+               parent, timestamp=at(minute), sourceToolAssistantUUID=parent or "x")
+    return bg(rec)
+
+
+def bg_interrupt(uuid, minute=0, for_tool=False, parent=None):
+    text = "[Request interrupted by user for tool use]" if for_tool else "[Request interrupted by user]"
+    return bg(user(uuid, SHARED, [{"type": "text", "text": text}], parent, timestamp=at(minute),
+                   interruptedMessageId="msg_011ChpjS8Zk91fgPiARabgCH", rowSource="harness"))
+
+
+def bg_notice(uuid, tp, tool_use_id, minute, parent=None):
+    return bg(user(uuid, SHARED, notice_text(tool_use_id), parent, promptSource="system", turnOrigin="task_notification",
+                   origin={"kind": "task-notification", "runId": "0mxezit6r-b3124b51", "producer": "session-task"},
+                   timestamp=at(minute)), tp)
+
+
+def bg_peer(uuid, pid, minute, parent=None):
+    """A message from another Claude session (2.1.332): a meta record with a promptId and turnPromptId of its own."""
+    return bg(user(uuid, pid, "Another Claude session sent a message:\n<cross-session-message from=\"uds:x\">"
+                   "hi</cross-session-message>", parent, isMeta=True, promptSource="system", turnOrigin="peer",
+                   origin={"kind": "peer", "from": "uds:x", "name": "apc battery alerts"}, timestamp=at(minute)), pid)
+
+
+def at_(rec: dict, minute: int) -> dict:
+    return {**rec, "timestamp": at(minute)}
+
+
+def bg_records(marked: bool) -> list[dict]:
+    """A background session: four typed or queued prompts under one promptId (marked: each with its own
+    turnPromptId), tool work, an interrupt marker, then the export request and the Skill call."""
+    t = (lambda k: f"tp-{k}") if marked else (lambda k: None)
+    return [
+        at_(assistant("a0", [{"type": "text", "text": "Resumed."}]), 0),
+        bg_prompt("p1", "first task", t(1), 1),
+        at_(assistant("a1", [tool_use("Edit", tool_id="e1", file_path="x")], parent="p1"), 1),
+        bg_result("r1", "e1", 1, parent="a1"),
+        at_(assistant("a2", parent="r1"), 1),
+        bg_prompt("p2", "second task", t(2), 2, parent="a2"),
+        at_(assistant("a3", [tool_use("Bash", tool_id="b1", command="x")], parent="p2"), 2),
+        bg_interrupt("i1", 3, for_tool=True, parent="a3"),
+        bg_prompt("p3", "no, do it this way", t(3), 3, source="queued", parent="i1"),
+        at_(assistant("a4", parent="p3"), 3),
+        bg_prompt("p4", "export this session for Bob", t(4), 5, parent="a4"),
+        at_(skill_call("a5", parent="p4"), 5),
+        bg(user("m1", SHARED, "skill body", "a5", isMeta=True, timestamp=at(5))),
+        at_(assistant("a6", parent="m1"), 5),
+    ]
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["2.1.311", "2.1.332"])
+def test_cut_bg_session_keeps_every_earlier_prompt(machine, tmp_path, marked):
+    """R52: many prompts share a promptId. The cut is at the export request, so every earlier prompt and its
+    work stay; before R52 it was at the first record carrying the shared promptId."""
+    recs = bg_records(marked)
+    want = CutPoint(10, "a4", "p4", "tp-4" if marked else SHARED)
+    _, p = sess(machine, tmp_path, recs, sid=f"s-{marked}")
+    assert find_cut(p, "last-prompt") == want
+    # Without the Skill call (a hand-run export): the last human prompt, the same place.
+    _, p = sess(machine, tmp_path, recs[:11], sid=f"f-{marked}")
+    assert find_cut(p, "last-prompt") == want
+    # The export slash command, typed under the shared promptId.
+    cmd = recs[:10] + [bg_prompt("p4", EXPORT_COMMAND, "tp-4" if marked else None, 5, parent="a4"), recs[12]]
+    _, p = sess(machine, tmp_path, cmd, sid=f"c-{marked}")
+    assert find_cut(p, "last-prompt") == want
+    # Asked for mid-turn (a queued message in the running turn): cut there, the turn's work stays (R38).
+    mid = recs[:10] + [at_(queued("q1", "export this for Bob", parent="a4", ts=at(4)), 4), recs[11]]
+    _, p = sess(machine, tmp_path, mid, sid=f"q-{marked}")
+    assert find_cut(p, "last-prompt") == CutPoint(10, "a4", "q1", "tp-3" if marked else SHARED)
+
+
+def test_cut_bg_turn_prompt_id_that_comes_back(machine, tmp_path):
+    """2.1.332: a turnPromptId can come back (real: a compact summary, then a queued prompt with the same one).
+    The turn starts where it opened last, not at the first record that carried the id."""
+    recs = [
+        at_(assistant("a0"), 0),
+        bg(user("cs", SHARED, "This session is being continued from a previous conversation that ran out of context.",
+                isCompactSummary=True, isVisibleInTranscriptOnly=True, turnOrigin="human", timestamp=at(0)), "tp-x"),
+        bg_prompt("p1", "first task", "tp-1", 1, parent="cs"),
+        at_(assistant("a1", parent="p1"), 1),
+        bg_prompt("p2", "but lets disable that one", "tp-x", 2, source="queued", parent="a1"),
+        at_(assistant("a2", parent="p2"), 2),
+        bg_notice("n1", "tp-n", "toolu_bg", 3, parent="a2"),  # a background task finishes: a turn of its own
+        at_(skill_call("a3", parent="n1"), 3),
+    ]
+    _, p = sess(machine, tmp_path, recs)
+    # The Skill call ran in the notice's turn, which opened after the last human prompt: the later bound.
+    assert find_cut(p, "last-prompt") == CutPoint(6, "a2", "n1", "tp-n")
+    _, p = sess(machine, tmp_path, recs[:6] + [at_(skill_call("a3", parent="a2"), 3)], sid="s2")
+    assert find_cut(p, "last-prompt") == CutPoint(4, "a1", "p2", "tp-x")
+
+
+def test_cut_fallback_passes_over_interrupt_markers(machine, tmp_path):
+    """R52: an interrupt marker after the last prompt is not a human prompt, with or without promptIds."""
+    for sid, pid in (("s1", None), ("s2", "A")):
+        _, p = sess(machine, tmp_path, [
+            user("p1", pid, "fix the bug"),
+            assistant("a1", parent="p1"),
+            user("p2", pid, "now export it", parent="a1"),
+            assistant("a2", [tool_use("Bash", tool_id="t2", command="st.py export")], parent="p2"),
+            user("i1", pid, [{"type": "text", "text": "[Request interrupted by user for tool use]"}], parent="a2"),
+            user("o1", pid, "<local-command-stdout>Set model to Opus</local-command-stdout>", parent="i1"),
+        ], sid=sid)
+        assert find_cut(p, "last-prompt") == CutPoint(2, "a1", "p2", pid)
+
+
+def test_cut_reports_what_it_keeps(machine, tmp_path):
+    """R52 visibility: lines kept of the total, the newest kept prompt's time, and the human prompts after
+    the export request (replies typed during the export count; the request itself does not)."""
+    recs = dialogue_records()
+    _, p = sess(machine, tmp_path, recs)
+    with open(p, "ab") as f:
+        f.write(b'{"type":"user","uuid":"half","mess')  # a half-written last line is not counted
+    cut = find_cut(p, "last-prompt")
+    assert (cut.keep_lines, cut.total_lines, cut.last_kept_prompt_time, cut.human_prompts_after_cut) == \
+        (2, len(recs), at(0), 2)  # d1 and p5
+    assert cut.summary() == {"kept_lines": 2, "total_lines": len(recs), "last_kept_prompt_time": at(0),
+                             "human_prompts_after_cut": 2}
+    end = find_cut(p, "end")
+    assert (end.keep_lines, end.total_lines, end.last_kept_prompt_time, end.human_prompts_after_cut) == \
+        (len(recs), len(recs), at(10), 0)
+    # A queued message counts as a prompt, stamped when it was typed.
+    _, p = sess(machine, tmp_path, mid_turn_records(), sid="s2")
+    cut = find_cut(p, "last-prompt")
+    assert (cut.export_prompt_uuid, cut.last_kept_prompt_time, cut.human_prompts_after_cut) == ("q2", TS, 0)
+
+
+def test_cut_after_a_cancelled_export_is_visible(machine, tmp_path):
+    """I1: an export cancelled after its Skill call, other work, then "export it again" with no new Skill call.
+    The old invocation still anchors (no export note: it never finished), and the summary shows the prompts the
+    zip would miss, so the skill stops and asks."""
+    recs = [
+        user("p1", "A", "fix the bug", timestamp=at(0)),
+        assistant("a1", parent="p1"),
+        user("p2", "B", "export this", parent="a1", timestamp=at(5)),
+        {**skill_call("a2", parent="p2"), "timestamp": at(5)},
+        user("p3", "C", "never mind, fix the docs first", parent="a2", timestamp=at(6)),
+        assistant("a3", parent="p3"),
+        user("p4", "D", "now export it again", parent="a3", timestamp=at(20)),
+        assistant("a4", [tool_use("PowerShell", tool_id="t4", command="st.py export --dry-run")], parent="p4"),
+    ]
+    _, p = sess(machine, tmp_path, recs)
+    cut = find_cut(p, "last-prompt")
+    assert cut == CutPoint(2, "a1", "p2", "B") and cut.human_prompts_after_cut == 2
+    # Invoked again (what the skill now does), the cut moves to the new request and nothing is missed.
+    _, p = sess(machine, tmp_path, recs + [{**skill_call("a5", parent="a4"), "timestamp": at(21)}], sid="s2")
+    cut = find_cut(p, "last-prompt")
+    assert cut == CutPoint(6, "a3", "p4", "D") and cut.human_prompts_after_cut == 0
+
+
 def test_write_cut_copy_keeps_title(machine, tmp_path):
     records = [
         user("p1", "A"),
@@ -907,6 +1088,64 @@ def test_tail_ends_at_turn_start_without_prompt_ids(machine, tmp_path):
     ]
     _, p = sess(machine, tmp_path, recs)
     assert export_tail_uuids(p, "p2", EXPORTED_AT) == {"p2", "a2", "r1"}
+
+
+BG_DIALOGUE = {"p4", "a5", "m1", "a6"}
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["2.1.311", "2.1.332"])
+def test_tail_bg_ends_at_a_prompt_sharing_the_export_prompt_id(machine, tmp_path, marked):
+    """R52: in a background session the next typed prompt carries the export turn's promptId. After
+    exported_at it still ends the tail (the round trip then reads diverged, never replace)."""
+    head = bg_records(marked)
+    nxt = bg_prompt("p5", "now the docs", "tp-5" if marked else None, 12, parent="a6")
+    work = [at_(assistant("w1", [tool_use("Edit", tool_id="tw", file_path="x")], parent="p5"), 12),
+            bg_result("w2", "tw", 12, parent="w1")]
+    _, p = sess(machine, tmp_path, head + [nxt] + work, sid=f"s-{marked}")
+    assert export_tail_uuids(p, "p4", EXPORTED_AT) == BG_DIALOGUE
+    # Queued behind the running turn (2.1.311 writes it with the shared promptId, promptSource "queued").
+    queued_p = bg_prompt("p5", "and the tests", "tp-5" if marked else None, 12, source="queued", parent="a6")
+    _, p = sess(machine, tmp_path, head + [queued_p] + work, sid=f"q-{marked}")
+    assert export_tail_uuids(p, "p4", EXPORTED_AT) == BG_DIALOGUE
+    # An older note without exported_at: the next human prompt ends it too, whatever its promptId.
+    want_id = "tp-4" if marked else SHARED
+    assert export_tail_uuids(p, "p4", None, export_prompt_id=want_id) == BG_DIALOGUE
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["2.1.311", "2.1.332"])
+def test_tail_bg_keeps_a_local_command_after_the_export(machine, tmp_path, marked):
+    """R42 with R52: in a background session /exit (or /model) continues the running turn under the shared
+    promptId, without a turnPromptId (real shape, 2.1.332). Its own records are still tail."""
+    head = bg_records(marked)
+    exit_turn = [bg(r) for r in local_command("x", SHARED, "exit", "Catch you later!", minute=11, caveat=PLUGIN_CAVEAT)]
+    _, p = sess(machine, tmp_path, head + exit_turn, sid=f"s-{marked}")
+    assert export_tail_uuids(p, "p4", EXPORTED_AT) == BG_DIALOGUE | {"x-c", "x-n", "x-o"}
+    # Then the session resumes and a prompt (same promptId) starts work: the tail ends there.
+    later = [bg_prompt("p9", "now the docs", "tp-9" if marked else None, 20), at_(assistant("a9", parent="p9"), 20)]
+    _, p = sess(machine, tmp_path, head + exit_turn + later, sid=f"w-{marked}")
+    assert export_tail_uuids(p, "p4", EXPORTED_AT) == BG_DIALOGUE | {"x-c", "x-n", "x-o"}
+    # A command record that no caveat introduces (a plugin's /reload-plugins typed as a prompt) is not exempt.
+    bare = bg(user("pl", SHARED, "<command-name>/reload-plugins</command-name>", timestamp=at(11)))
+    _, p = sess(machine, tmp_path, head + [bare], sid=f"b-{marked}")
+    assert export_tail_uuids(p, "p4", EXPORTED_AT) == BG_DIALOGUE
+
+
+def test_tail_ends_at_a_peer_message_opening_a_turn(machine, tmp_path):
+    """R52: a message from another Claude session after the export is a meta record, but it opens a turn
+    under a turnPromptId of its own and Claude works on it: later work."""
+    head = bg_records(True)
+    peer = bg_peer("pe", "81b9d04c-32e0-4fad-9499-898be517ae93", 12, parent="a6")
+    work = [at_(assistant("w1", [tool_use("SendMessage", tool_id="tw", to="x")], parent="pe"), 12),
+            bg_result("w2", "tw", 12, parent="w1")]
+    _, p = sess(machine, tmp_path, head + [peer] + work)
+    assert export_tail_uuids(p, "p4", EXPORTED_AT) == BG_DIALOGUE
+    # Before exported_at it is export dialogue, like any other record.
+    _, p = sess(machine, tmp_path, head + [peer] + work, sid="s2")
+    assert export_tail_uuids(p, "p4", "2026-12-10T10:30:00Z") == BG_DIALOGUE | {"pe", "w1", "w2"}
+    # A meta record without a turnPromptId of its own (a system reminder) still never ends it.
+    reminder = bg(user("rm", SHARED, "<system-reminder>x</system-reminder>", isMeta=True, timestamp=at(12)))
+    _, p = sess(machine, tmp_path, head + [reminder] + work, sid="s3")
+    assert export_tail_uuids(p, "p4", EXPORTED_AT) == BG_DIALOGUE | {"rm", "w1", "w2"}
 
 
 def test_cut_fallback_passes_over_inbox_replies(machine, tmp_path):
@@ -1281,92 +1520,3 @@ def test_long_transcript_paths_go_through_lp(machine, tmp_path, legacy_long_path
     assert cands[str(outside)].kind == "file" and cands[str(outside)].size == len(b"reference")
     listed = list_sessions(env.claude_dir, launch)
     assert {s["sid"]: s["title"] for s in listed} == {"s1": "Long one", "s2": "From json"}
-
-
-# ---------------------------------------------------------------- real data (opt-in)
-
-
-@pytest.mark.realdata
-@pytest.mark.skipif(os.environ.get("ST_REAL_SESSIONS") != "1", reason="set ST_REAL_SESSIONS=1 to run")
-def test_cut_real_transcript(tmp_path):
-    home = Path(os.environ["USERPROFILE"])
-    real = (home / ".claude" / "projects" / "C--claude-code-cc-claude-improvements-importexport"
-            / "0ec0c3b5-cc1f-4c77-8e23-7255942848ce.jsonl")
-    if not real.is_file():
-        pytest.skip("real transcript not on this machine")
-    copy = tmp_path / "copy.jsonl"
-    shutil.copyfile(real, copy)  # read-only on the real file; everything below uses the copy
-    cut = find_cut(copy, "last-prompt")
-
-    records: dict[int, dict] = {}
-    for n, raw, obj in iter_records(copy):
-        if not raw.endswith(b"\n"):
-            break
-        if obj is not None:
-            records[n] = obj
-
-    def text(o: dict) -> str:
-        c = o["message"].get("content") if isinstance(o.get("message"), dict) else None
-        if isinstance(c, str):
-            return c
-        if isinstance(c, list):
-            return "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
-        return ""
-
-    def is_notice(o: dict) -> bool:
-        return o.get("type") == "user" and text(o).lstrip().startswith("<task-notification>")
-
-    # The export turn, worked out here: the turn of the last session-export invocation (a Skill call,
-    # or the slash command typed by the user), else the turn of the last human prompt. A Skill call's
-    # turn starts at the last message the user typed into it mid-turn, if any (R38).
-    tag = re.compile(r"<command-name>/?[\w:.-]*session-export</command-name>", re.IGNORECASE)
-    first_of: dict[str, int] = {}
-    last_pid = None
-    start: tuple[str | None, int | None] | None = None  # (promptId, line)
-    queued_at: tuple[int, int] | None = None  # (first line of its turn, its line)
-    for n, o in records.items():
-        if o.get("isSidechain") is True:
-            continue
-        if is_human_queued_command(o) and last_pid is not None:
-            queued_at = (first_of[last_pid], n)
-        pid = o.get("promptId") if o.get("type") == "user" else None
-        if pid:
-            first_of.setdefault(pid, n)
-            last_pid = pid
-            if is_real_user_prompt(o) and tag.search(text(o)):
-                start = (pid, first_of[pid])
-        if o.get("type") == "assistant" and last_pid is not None:
-            content = o["message"].get("content") if isinstance(o.get("message"), dict) else None
-            for b in content if isinstance(content, list) else []:
-                if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("name") != "Skill":
-                    continue
-                skill = (b.get("input") or {}).get("skill")
-                if isinstance(skill, str) and skill.lower().endswith("session-export"):
-                    mid = queued_at is not None and queued_at[0] == first_of[last_pid]
-                    start = (last_pid, queued_at[1] if mid else first_of[last_pid])
-    if start is None:
-        human = [n for n, o in records.items() if is_real_user_prompt(o)]
-        assert human, "no human prompt in the transcript"
-        pid = records[human[-1]].get("promptId")
-        start = (pid, first_of.get(pid))
-    turn, line = start
-    assert turn is not None, "the export turn has no promptId"
-
-    assert cut.export_prompt_id == turn
-    assert cut.keep_lines == line
-    first = records[cut.keep_lines]
-    assert first["uuid"] == cut.export_prompt_uuid
-    assert not is_notice(first)
-    if first.get("type") == "attachment":
-        assert is_human_queued_command(first)  # the export was asked for mid-turn
-    else:
-        # The turn is a human's: its first user record that is not meta (a caveat or system reminder may
-        # come first) is a human prompt, not a task notification.
-        assert first["type"] == "user"
-        own = [o for n, o in records.items() if n >= cut.keep_lines and o.get("type") == "user"
-               and o.get("promptId") == turn and not o.get("isMeta")]
-        assert own and is_real_user_prompt(own[0]) and not is_notice(own[0])
-    dst = tmp_path / "cut.jsonl"
-    n = write_cut_copy(copy, dst, cut)
-    assert n >= cut.keep_lines - 1
-    assert cut.export_prompt_uuid not in message_uuids(dst)

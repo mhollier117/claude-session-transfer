@@ -687,6 +687,264 @@ def test_real_session_round_trip(pick: Pick, machine, tmp_path, monkeypatch):
     assert not problems, "\n".join(shown + ([f"... and {hidden} more"] if hidden else []))
 
 
+# --------------------------------------------------------------------------- the export cut on real transcripts (R52)
+# What a human prompt and an export invocation are, written again here (not the engine's code), so the engine's
+# cut is checked against an independent reading of the same records.
+
+_NOT_TYPED = ("<task-notification>", "[request interrupted by user", "<local-command-stdout>",
+              "<local-command-stderr>", "<bash-stdout>", "<bash-stderr>")
+_EXPORT_TAG = re.compile(r"<command-name>/?[\w:.-]*session-export</command-name>", re.IGNORECASE)
+_BG = b'"sessionKind":"bg"'
+_EXPORT_MARK = b"session-export"
+
+
+def _first_text(o: dict) -> tuple[str, bool]:
+    """(the string content or first text block, whether the content is a prompt's: text and no tool result)."""
+    m = o.get("message")
+    c = m.get("content") if isinstance(m, dict) else None
+    if isinstance(c, str):
+        return c, True
+    if isinstance(c, list):
+        types = [b.get("type") for b in c if isinstance(b, dict)]
+        if "tool_result" in types or "text" not in types:
+            return "", False
+        return next(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"), True
+    return "", False
+
+
+def human_prompt(o: dict) -> bool:
+    """A typed prompt, a slash command, or a message typed into the running turn (a human queued_command)."""
+    if o.get("isSidechain") is True:
+        return False
+    if o.get("type") == "attachment":
+        a = o.get("attachment")
+        if not isinstance(a, dict) or a.get("type") != "queued_command" or a.get("isMeta") is True:
+            return False
+        origin = a.get("origin") if isinstance(a.get("origin"), dict) else o.get("origin")
+        if isinstance(origin, dict) and isinstance(origin.get("kind"), str):
+            return origin["kind"] == "human"
+        return a.get("humanTurn") is True or o.get("humanTurn") is True
+    if o.get("type") != "user" or any(o.get(k) is True for k in ("isMeta", "isCompactSummary", "isVisibleInTranscriptOnly")):
+        return False
+    origin = o.get("origin")
+    if isinstance(origin, dict) and isinstance(origin.get("kind"), str) and origin["kind"] != "human":
+        return False
+    text, ok = _first_text(o)
+    return ok and bool(text) and not text.lstrip().lower().startswith(_NOT_TYPED)
+
+
+def export_invocation(o: dict) -> bool:
+    """An assistant Skill call of the export skill, or the export slash command typed by a human."""
+    if o.get("isSidechain") is True:
+        return False
+    content = o["message"].get("content") if isinstance(o.get("message"), dict) else None
+    if o.get("type") == "user":
+        texts = [content] if isinstance(content, str) else [
+            b.get("text") for b in content or [] if isinstance(b, dict) and isinstance(b.get("text"), str)]
+        return human_prompt(o) and any(_EXPORT_TAG.search(t) for t in texts)
+    if o.get("type") != "assistant":
+        return False
+    for b in content if isinstance(content, list) else []:
+        if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Skill":
+            skill = (b.get("input") or {}).get("skill")
+            if isinstance(skill, str) and skill.lower().endswith("session-export"):
+                return True
+    return False
+
+
+@dataclasses.dataclass
+class _Reading:
+    ends: list[int]  # byte offset after each complete line
+    prompts: list[int]  # lines of human prompts
+    anchors: list[int]  # those with a uuid (one can be the export prompt)
+    invocation: int | None  # the last export invocation's line
+
+
+def read_transcript(path: Path) -> _Reading:
+    ends: list[int] = []
+    prompts: list[int] = []
+    anchors: list[int] = []
+    invocation = None
+    off = 0
+    with open(lp(path), "rb") as f:
+        for n, raw in enumerate(f):
+            if not raw.endswith(b"\n"):
+                break
+            off += len(raw)
+            ends.append(off)
+            ok, o = _parse(raw)
+            if not ok or not isinstance(o, dict):
+                continue
+            if human_prompt(o):
+                prompts.append(n)
+                if isinstance(o.get("uuid"), str) and o["uuid"]:
+                    anchors.append(n)
+            if export_invocation(o):
+                invocation = n
+    return _Reading(ends, prompts, anchors, invocation)
+
+
+def cut_problems(path: Path, reading: _Reading, label: str) -> list[str]:
+    """The engine's last-prompt cut against the reading: every human prompt before the export prompt is kept;
+    the export prompt is the last human prompt at or before the invocation (or, without one, the last human
+    prompt), unless the invocation's turn opened later; the invocation itself is never kept; and the summary
+    counts the prompts after the export prompt."""
+    try:
+        cut = tr.find_cut(path, "last-prompt")
+    except ValueError as e:
+        return [f"{label}: find_cut failed: {e}"]
+    inv = reading.invocation
+    before = [p for p in reading.anchors if inv is None or p <= inv]
+    last = before[-1] if before else None
+    out: list[str] = []
+    if last is not None:
+        if cut.keep_lines < last:
+            dropped = sum(1 for p in reading.prompts if last > p >= cut.keep_lines)
+            out.append(f"{label}: cut at line {cut.keep_lines}, before the export prompt at line {last} "
+                       f"({dropped} earlier prompts left out)")
+        elif inv is None and cut.keep_lines != last:
+            out.append(f"{label}: no invocation, cut at line {cut.keep_lines}, not at the last prompt (line {last})")
+    if inv is not None and cut.keep_lines > inv:
+        out.append(f"{label}: cut at line {cut.keep_lines}, after the invocation at line {inv}")
+    total = getattr(cut, "total_lines", None)  # getattr: the same checks also run against an older engine
+    if total != len(reading.ends):
+        out.append(f"{label}: total_lines {total}, expected {len(reading.ends)}")
+    after = sum(1 for p in reading.prompts if p > cut.keep_lines)
+    if getattr(cut, "human_prompts_after_cut", None) != after:
+        out.append(f"{label}: human_prompts_after_cut {getattr(cut, 'human_prompts_after_cut', None)}, expected {after}")
+    return out
+
+
+def _synthetic_skill_call() -> bytes:
+    """An export Skill call, shaped like a real one, appended to a prefix: the anchor path on real records."""
+    rec = {"parentUuid": None, "isSidechain": False, "type": "assistant", "uuid": "st-synthetic-skill-call",
+           "timestamp": "2099-01-01T00:00:00.000Z",
+           "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_st_synthetic",
+                                                        "name": "Skill",
+                                                        "input": {"skill": "session-transfer:session-export"}}]}}
+    return json.dumps(rec, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+def prefix_problems(copy: Path, reading: _Reading, scratch: Path, samples: int, label: str) -> tuple[int, list[str]]:
+    """As if the export had been asked for at an earlier prompt: the copy cut right after a sampled human prompt
+    (hand-run: no invocation), and again with an export Skill call after it. Either way the cut must be at that
+    prompt, keeping every earlier one. Returns (prefixes checked, problems)."""
+    if not reading.anchors:
+        return 0, []
+    k = len(reading.anchors)
+    picks = sorted({reading.anchors[round(i * (k - 1) / max(1, samples - 1))] for i in range(samples)})
+    checked = 0
+    problems: list[str] = []
+    prefix = scratch / "prefix.jsonl"
+    with open(lp(copy), "rb") as src:
+        for p in picks:
+            src.seek(0)
+            body = src.read(reading.ends[p])
+            for synthetic in (False, True):
+                with open(lp(prefix), "wb") as out:
+                    out.write(body)
+                    if synthetic:
+                        out.write(_synthetic_skill_call())
+                checked += 1
+                try:
+                    cut = tr.find_cut(prefix, "last-prompt")
+                except ValueError as e:
+                    problems.append(f"{label}@{p}{'+skill' if synthetic else ''}: find_cut failed: {e}")
+                    continue
+                if cut.keep_lines != p:
+                    dropped = sum(1 for q in reading.prompts if p > q >= cut.keep_lines)
+                    problems.append(f"{label}@{p}{'+skill' if synthetic else ''}: cut at line {cut.keep_lines}, "
+                                    f"not at the prompt (line {p}); {dropped} earlier prompts left out")
+    return checked, problems
+
+
+_index: dict[bytes, list[_Info]] | None = None
+
+
+def transcripts_with(marker: bytes) -> list[_Info]:
+    """Real transcripts whose bytes hold marker (one scan for both markers, cached). Read only; a recent one only
+    through a snapshot copy (_readable)."""
+    global _index
+    if _index is None:
+        _index = {_BG: [], _EXPORT_MARK: []}
+        keep = max(len(m) for m in _index) - 1
+        for info in _transcripts(REAL_PROJECTS):
+            found: set[bytes] = set()
+            tail = b""
+            try:
+                with open(lp(_readable(info)), "rb") as f:
+                    while len(found) < len(_index):
+                        chunk = f.read(_CHUNK)
+                        if not chunk:
+                            break
+                        data = tail + chunk
+                        found.update(m for m in _index if m in data)
+                        tail = data[-keep:]
+            except OSError:
+                continue
+            for m in found:
+                _index[m].append(info)
+    return list(_index[marker])
+
+
+def _copy_out(info: _Info, folder: Path) -> Path:
+    """The transcript copied into folder; everything after this reads the copy only."""
+    copy = folder / info.folder / f"{info.sid}.jsonl"
+    os.makedirs(lp(copy.parent), exist_ok=True)
+    shutil.copyfile(lp(_readable(info)), lp(copy))
+    return copy
+
+
+@pytest.mark.realdata
+@needs_real_sessions
+def test_cut_keeps_every_prompt_in_background_sessions(tmp_path):
+    """R52 on every local background session (sessionKind "bg"), copied to tmp first: the cut keeps every human
+    prompt before the export prompt. No real one holds an export invocation, so each is checked whole (the last
+    prompt) and at sampled earlier prompts, by hand and with an export Skill call after the prompt."""
+    infos = transcripts_with(_BG)
+    if not infos:
+        pytest.skip("no background session on this machine")
+    problems: list[str] = []
+    rows: list[str] = []
+    for info in infos:
+        copy = _copy_out(info, tmp_path / "copies")
+        reading = read_transcript(copy)
+        label = f"{info.folder}/{info.sid[:8]}"
+        problems += cut_problems(copy, reading, label)
+        samples = 3 if info.size > 100 * 1024**2 else 12
+        checked, found = prefix_problems(copy, reading, tmp_path, samples, label)
+        problems += found
+        rows.append(f"{label}: {len(reading.ends)} lines, {len(reading.prompts)} prompts, {checked} prefixes")
+        copy.unlink()
+    print("\n".join(rows))
+    assert not problems, "\n".join(problems[:_MAX_PROBLEMS])
+
+
+@pytest.mark.realdata
+@needs_real_sessions
+def test_cut_real_transcripts_that_name_the_export_skill(tmp_path):
+    """The general check (it replaces one hard-coded transcript): every local transcript that names the export
+    skill, copied to tmp first. The cut is at the export prompt of its last invocation, or without one at the
+    last human prompt, and keeps every prompt before it; the cut copy holds no export prompt."""
+    infos = transcripts_with(_EXPORT_MARK)
+    if not infos:
+        pytest.skip("no transcript names the export skill on this machine")
+    problems: list[str] = []
+    for info in infos:
+        copy = _copy_out(info, tmp_path / "copies")
+        label = f"{info.folder}/{info.sid[:8]}"
+        problems += cut_problems(copy, read_transcript(copy), label)
+        try:
+            cut = tr.find_cut(copy, "last-prompt")
+        except ValueError:
+            continue
+        dst = tmp_path / "cut.jsonl"
+        tr.write_cut_copy(copy, dst, cut)
+        if cut.export_prompt_uuid in tr.message_uuids(dst):
+            problems.append(f"{label}: the cut copy holds the export prompt {cut.export_prompt_uuid}")
+    assert not problems, "\n".join(problems[:_MAX_PROBLEMS])
+
+
 # --------------------------------------------------------------------------- the harness's own checks
 # These run in every suite (no real data): a check that cannot fail would make the real-data run meaningless.
 
@@ -768,6 +1026,39 @@ def test_a_recent_transcript_is_read_from_a_snapshot(tmp_path, monkeypatch):
     assert snap.read_bytes() == live.path.read_bytes() and _readable(live) == snap  # copied once
     live.path.write_bytes(b"appended later\n")
     assert _cwd(live) == "C:\\w" and "cwd" in _markers(live)  # both read the snapshot
+
+
+def _shared_prompt_id_transcript(path: Path) -> None:
+    """Four prompts under one promptId (a background session's shape), each answered."""
+    recs = [{"type": "assistant", "uuid": "a0", "message": {"role": "assistant", "content": [{"type": "text", "text": "x"}]}}]
+    for k in range(1, 5):
+        recs.append({"type": "user", "uuid": f"p{k}", "promptId": "shared", "origin": {"kind": "human"},
+                     "isSidechain": False, "message": {"role": "user", "content": f"prompt {k}"}})
+        recs.append({"type": "assistant", "uuid": f"a{k}", "message": {"role": "assistant",
+                                                                        "content": [{"type": "text", "text": "ok"}]}})
+    path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in recs))
+
+
+def test_cut_checks_catch_a_cut_at_the_first_shared_prompt_id(tmp_path, monkeypatch):
+    """The R52 real-data checks must fail on the old behaviour (a cut at the first record carrying the export
+    turn's promptId) and pass on the engine's."""
+    path = tmp_path / "t.jsonl"
+    _shared_prompt_id_transcript(path)
+    reading = read_transcript(path)
+    assert (reading.prompts, reading.anchors, reading.invocation) == ([1, 3, 5, 7], [1, 3, 5, 7], None)
+    assert cut_problems(path, reading, "t") == []
+    assert prefix_problems(path, reading, tmp_path, 4, "t") == (8, [])
+
+    real = tr.find_cut
+
+    def old_cut(p, mode, **kw):
+        cut = real(p, mode, **kw)
+        return tr.CutPoint(1, "a0", "p1", "shared", cut.total_lines, None, cut.human_prompts_after_cut)
+
+    monkeypatch.setattr(tr, "find_cut", old_cut)
+    assert cut_problems(path, reading, "t")  # cut at line 1, before the export prompt at line 7
+    checked, problems = prefix_problems(path, reading, tmp_path, 4, "t")
+    assert checked == 8 and len(problems) == 6  # every prefix but the two at the first prompt
 
 
 def test_check_jsonl_flags_a_reformatted_unchanged_line_and_skips_dropped(tmp_path):

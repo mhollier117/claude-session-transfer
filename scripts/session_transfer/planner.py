@@ -134,6 +134,10 @@ class ImportPlan:
     # "identical", action "skip", new_sid None, and the copy's own sid is prior.sid.
     zip_identity: str = ""
     prior: PriorCopy | None = None
+    # Ruling R52: when this machine's export note for the session was used, how many records of the compared
+    # copy its export tail left out of the comparison (0 if the note's export prompt is not in that copy).
+    # None when no note was used (no existing copy, no note, or an earlier copy of this zip stands in).
+    tail_records: int | None = None
 
 
 # --------------------------------------------------------------------------- manifest
@@ -381,16 +385,17 @@ def _mapped(data: bytes, pm: PathMap) -> bytes:
 # --------------------------------------------------------------------------- session id
 
 
-def _export_tail(claude_dir: Path, sid: str, transcript: Path) -> set[str]:
+def _export_tail(claude_dir: Path, sid: str, transcript: Path) -> set[str] | None:
     """The existing copy's export dialogue, from the newest export note (rulings R33, R37): from the
-    export prompt up to the first sign of later work after the note's exported_at."""
+    export prompt up to the first sign of later work after the note's exported_at. None when no note
+    with an export prompt was used."""
     note = tr.newest_export_note(claude_dir, sid)
     if note is None:
-        return set()
+        return None
     prompt_uuid, prompt_id = note.get("export_prompt_uuid"), note.get("export_prompt_id")
     at = note.get("exported_at")
     if not isinstance(prompt_uuid, str) or not prompt_uuid:
-        return set()
+        return None
     return tr.export_tail_uuids(transcript, prompt_uuid, at if isinstance(at, str) else None,
                                 export_prompt_id=prompt_id if isinstance(prompt_id, str) and prompt_id else None)
 
@@ -788,13 +793,17 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         existing.append(tr.SessionLocation(sid, direct, target_project_dir, target_project_dir / sid))
     existing_set: set[str] | None = None
     tail: set[str] = set()
+    tail_records: int | None = None
     compared: Path | None = None
     if existing:
         if len(existing) > 1:
             warnings.append(f"session-in-several-folders:{len(existing)}")
         compared = max(existing, key=lambda loc: _size(loc.transcript)).transcript
         existing_set = tr.message_uuids(compared)
-        tail = _export_tail(env.claude_dir, sid, compared)
+        noted = _export_tail(env.claude_dir, sid, compared)
+        if noted is not None:  # R52: how many of the existing copy's records the comparison leaves out
+            tail = noted
+            tail_records = len(noted & existing_set)
         for loc in existing:
             if _key(loc.project_dir) != _key(target_project_dir):
                 warnings.append(f"existing-other-folder:{loc.project_dir}")
@@ -812,6 +821,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     if prior is not None:
         status, session_action, new_sid = "identical", "skip", None
         existing, compared, incoming_only, existing_only = list(prior.locations), None, 0, 0
+        tail_records = None
     elif session_action == "copy":
         new_sid = new_sid or str(uuid.uuid4())
     else:
@@ -860,6 +870,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         session_mode=session_mode, session_action=session_action, memory_root=memory_root,
         compared=compared, incoming_only=incoming_only, existing_only=existing_only,
         venvs=venvs, mcp_servers_used=mcp, executable_config=executable, zip_identity=identity, prior=prior,
+        tail_records=tail_records,
     )
 
 
@@ -925,6 +936,7 @@ def plan_to_dict(plan: ImportPlan) -> dict:
             "compared": str(plan.compared) if plan.compared is not None else None,
             "incoming_only": plan.incoming_only,
             "existing_only": plan.existing_only,
+            "tail_records": plan.tail_records,
         },
         "project": {
             "write": _count(pa, "write"),
