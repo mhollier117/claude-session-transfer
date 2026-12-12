@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import random
+import time
+
 from session_transfer.pathmap import PathMap
 
 PAIR = (r"C:\a\proj", r"D:\w\proj2")
@@ -172,3 +175,58 @@ def test_needles_unicode_and_drive():
     assert PathMap([(r"C:\a\ÜÜ", r"D:\x")]).needles() == [b""]
     assert PathMap([("C:\\", "D:\\")]).needles() == [b""]
     assert PathMap([]).needles() == []
+
+
+# Task 14 (real data): a real import has about ten pairs, and real tool results are long strings. The regex
+# was tried at every character (about 1 microsecond each), so a 100 KB string took 0.1 s and a real 61 MB
+# session took minutes to import.
+_REAL_LIKE = [
+    (r"C:\Users\me\.claude\projects\C--work-proj\memory", r"D:\Users\you\.claude\projects\D--w-proj\memory"),
+    (r"C:\Users\me\.claude\projects\C--work-proj", r"D:\Users\you\.claude\projects\D--w-proj"),
+    (r"C:\Users\me\.claude", r"D:\Users\you\.claude"),
+    (r"C:\work\proj", r"D:\w\proj"),
+    (r"C:\Users\me", r"D:\Users\you"),
+]
+
+
+def test_long_text_is_mapped_fast():
+    m = PathMap(_REAL_LIKE)
+    # Prose with a path now and then, as in a long tool result (one ":" or "/" per hundred-odd characters).
+    chunk = ("The quick brown fox reads the whole file again and reports back with forty two lines and no "
+             "errors at all, then opens C:\\work\\proj\\src\\main.py and says the notes in /c/Users/me/notes "
+             "changed since yesterday, which nobody expected because the build had been green all week long.\n")
+    text = chunk * (4_000_000 // len(chunk))  # 4 MB
+    assert m.map_text(text) == text.replace("C:\\work\\proj", "D:\\w\\proj").replace("/c/Users/me", "/d/Users/you")
+
+    def timed(f) -> float:
+        t = time.perf_counter()
+        f(text)
+        return time.perf_counter() - t
+
+    # Against the regex tried at every position, in the same process, so a busy machine slows both: about
+    # 0.07 s against 0.9 s here. Best of three for the fast one.
+    fast = min(timed(m.map_text) for _ in range(3))
+    every_position = timed(lambda s: m._regex.sub(m._repl, s))
+    assert fast * 4 < every_position, f"map_text {fast:.2f} s, regex at every position {every_position:.2f} s"
+
+
+_TOKENS = ["C:", "c:", "D:", "\\", "\\\\", "/", "/c/", "/C/", "work", "WORK", "proj", "Proj2", "proj.", ".zip",
+           "Users", "me", "mE", ".claude", "projects", "C--work-proj", "memory", " ", "x", "_", "-", ".", ":",
+           "\\n", "\n", '"', "file:///", "\u212a", "\u0130", "ı", "é"]
+
+
+def test_map_text_equals_regex_sub():
+    """The candidate scan finds exactly what the regex finds when it is tried at every position."""
+    m = PathMap(_REAL_LIKE + [(r"E:\x\y", r"E:\x\y"), (r"E:\x", r"F:\z"), ("G:\\", "H:\\")])
+    rng = random.Random(1414)
+    for _ in range(20_000):
+        s = "".join(rng.choice(_TOKENS) for _ in range(rng.randint(0, 24)))
+        assert m.map_text(s) == m._regex.sub(m._repl, s), s
+
+
+def test_unc_old_prefix_still_maps():
+    """A pair whose old path does not start with a drive (e.g. a CLAUDE_CONFIG_DIR on a share) is mapped too."""
+    m = PathMap([(r"\\srv\share\claude", r"D:\c"), (r"C:\a", r"D:\b")])
+    text = r"see \\srv\share\claude\x and C:\a\y"
+    assert m.map_text(text) == m._regex.sub(m._repl, text)
+    assert r"D:\c\x" in m.map_text(text) and r"D:\b\y" in m.map_text(text)

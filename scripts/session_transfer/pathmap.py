@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 
 _DRIVE = re.compile(r"^([A-Za-z]):$")
+# Where a drive path's match can start: one character before a ":", or at a "/" (map_text).
+_CANDIDATE = re.compile(r"[:/]")
 _SEP_CHARS = "\\/"
 # Right boundary: end of text, a character that cannot continue a file name, or a '.' that
 # does not start an extension / name part ("see C:\a\proj." ends the path, "proj.zip" does not).
@@ -50,6 +52,10 @@ class PathMap:
         self._pairs = [p for p, same in zip(kept, self._identity) if not same]
         self._new_parts = [_components(new) for _, new in kept]
         self._regex = self._build() if self._pairs else None
+        # Every match of a drive path's alternatives starts at "<letter>:" or at "/" (Git Bash form), so
+        # map_text need only try the regex there. An old path that does not start with a drive (a share)
+        # can match elsewhere: then the regex is tried at every position.
+        self._drive_only = all(_DRIVE.match(_components(old)[0]) for old, _ in kept)
 
     @property
     def pairs(self) -> list[tuple[str, str]]:
@@ -126,16 +132,46 @@ class PathMap:
         letter = letter.upper() if drive_text.isupper() else letter.lower()
         return "/" + "/".join([letter, *parts[1:]])
 
+    def _repl(self, m: re.Match[str]) -> str:
+        name = m.lastgroup or ""
+        # lastgroup is the outermost group that closed last: p<i> or g<i>.
+        i = int(name[1:])
+        if self._identity[i]:
+            return m.group(0)  # an identity pair: keep the matched text exactly as written
+        return self._render(i, m)
+
     def map_text(self, text: str) -> str:
+        """The same result as self._regex.sub(self._repl, text), found faster.
+
+        The regex starts with lookbehinds and is case-insensitive, so re cannot skip ahead: tried at every
+        character it costs about a quarter of a microsecond each, which on real transcripts (long tool
+        results, about ten pairs) made the rewrite the bottleneck of an import (Task 14). With drive paths
+        only, a match can start only at the letter before a ":" or at a "/"; those are found with a fast
+        scan and the regex is tried there alone (match at a position sees the text before it, so the
+        lookbehinds work as in sub). Matches never overlap, as with sub: a candidate inside the last match
+        is skipped.
+        """
         if self._regex is None or not text:
             return text
-
-        def repl(m: re.Match[str]) -> str:
-            name = m.lastgroup or ""
-            # lastgroup is the outermost group that closed last: p<i> or g<i>.
-            i = int(name[1:])
-            if self._identity[i]:
-                return m.group(0)  # an identity pair: keep the matched text exactly as written
-            return self._render(i, m)
-
-        return self._regex.sub(repl, text)
+        if not self._drive_only:
+            return self._regex.sub(self._repl, text)
+        if ":" not in text and "/" not in text:  # most keys and plain text: no candidate at all
+            return text
+        match = self._regex.match
+        out: list[str] = []
+        last = 0
+        for c in _CANDIDATE.finditer(text):
+            i = c.start()
+            pos = i - 1 if text[i] == ":" else i
+            if pos < last:
+                continue
+            m = match(text, pos)
+            if m is None:
+                continue
+            out.append(text[last:pos])
+            out.append(self._repl(m))
+            last = m.end()
+        if not out:
+            return text
+        out.append(text[last:])
+        return "".join(out)
