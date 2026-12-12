@@ -108,6 +108,44 @@ def test_a_ref_named_like_a_pointer_at_top_level_is_kept(tmp_path):
                for n in ("commondir", "gitdir", "config", "config.worktree"))
 
 
+R50_REMOVED = [
+    ".git/HEAD", ".git/commondir", ".git/refs/heads/.keep",  # a repo folder inside the .git
+    "modules/sub/.git",  # a gitdir: file: git-upload-pack's lookup tries <path>/.git first
+    "remotes/origin", "branches/old",  # legacy remote definitions
+    "rebase-merge/git-rebase-todo", "rebase-apply/patch", "sequencer/todo",  # in-progress ops: exec lines
+    "modules/sub/rebase-merge/git-rebase-todo", "worktrees/w/sequencer/todo",
+]
+R50_KEPT = ["refs/remotes/origin/main", "logs/refs/remotes/origin/main", "refs/heads/branches",
+            "refs/heads/sequencer", "modules/sub/refs/remotes/origin/main"]
+
+
+def test_git_entries_legacy_remotes_and_in_progress_operations_are_removed(tmp_path):
+    """Ruling R50d, at any depth: anything named .git inside a git dir, remotes/ and branches/, and
+    rebase-merge/, rebase-apply/ and sequencer/. A ref that merely has one of those names stays."""
+    g = fake_git_dir(tmp_path)
+    write(g / "modules" / "sub" / "HEAD", "ref: refs/heads/main\n")
+    before = files_under(g)
+    for rel in R50_REMOVED:
+        write(g / rel, "x\n")
+    for rel in R50_KEPT:
+        write(g / rel, "1" * 40 + "\n")
+
+    report = gitsafe.sanitize_git_dir(g)
+
+    assert report["removed_files"] == sorted(R50_REMOVED, key=str.casefold)
+    assert files_under(g) == before | set(R50_KEPT)
+    # The folders go too: nothing named .git is left for git-upload-pack to find.
+    assert not os.path.lexists(g / ".git") and not os.path.lexists(g / "remotes")
+    assert not os.path.lexists(g / "modules" / "sub" / "rebase-merge")
+
+
+def test_a_git_file_inside_the_git_is_removed(tmp_path):
+    g = fake_git_dir(tmp_path)
+    write(g / ".GIT", "gitdir: C:/elsewhere/.git\n")
+    assert gitsafe.sanitize_git_dir(g)["removed_files"] == [".GIT"]
+    assert not os.path.lexists(g / ".GIT")
+
+
 def test_config_worktree_files_are_removed(tmp_path):
     """extensions.worktreeConfig is not kept, so config.worktree files go: `git sparse-checkout init` would
     switch the extension back on and git would read them again."""

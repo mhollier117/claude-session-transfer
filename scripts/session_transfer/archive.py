@@ -102,6 +102,9 @@ def check_entry_name(name: str) -> None:
             raise bad(f"component {comp!r} has a character Windows does not allow")
         if is_reserved_name(comp):
             raise bad(f"reserved device name {comp!r}")
+        if comp.casefold() == ".git.git":
+            # Ruling R50: where git-upload-pack's lookup goes when <repo>/.git is not a repository.
+            raise bad(f"component {comp!r} (.git.git)")
         stem, _, ext = comp.partition(".")
         if len(stem) <= 8 and len(ext) <= 3 and re.search(r"~[0-9]+$", stem):
             # 8.3 aliases (GIT~1) can resolve to an existing folder or file such as .git

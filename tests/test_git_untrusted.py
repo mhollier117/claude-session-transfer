@@ -11,19 +11,21 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import zipfile
 from pathlib import Path
 
 import pytest
 
 from session_transfer import gitops
+from session_transfer.archive import UnsafeZipError
 from session_transfer.env import canonical_path, encode_folder_name, lp
 from session_transfer.exporter import ExportOptions, export_dry_run, run_export
-from session_transfer.importer import run_import
-from session_transfer.planner import build_plan, plan_to_dict
+from session_transfer.importer import ImportFailed, run_import
+from session_transfer.planner import GIT_ACTIONS, build_plan, plan_to_dict
 
 from conftest import make_session
-from test_importer import SID, clone, creates, export_zip, git, init_repo, load_log, project, write
+from test_importer import SID, clone, creates, export_zip, git, init_repo, load_log, manifest_of, project, write
 
 ATTACKS = ["commondir", "worktree", "unc", "filter"]
 
@@ -270,3 +272,133 @@ def test_export_of_a_repo_whose_config_names_a_filter_runs_nothing(machine, tmp_
     assert (row["dirty"], row["root_commits"], row["head_branch"]) == (None, [own_root], "main")
     # The plan passes "unknown" on: it never turns into "clean".
     assert build_plan(c, Path(out["zip"]), tmp_path / "c" / "work" / "one").git_actions[0]["dirty"] is None
+
+
+# --------------------------------------------------------------------------- R50: the fetch source (probe_j*)
+
+
+def fetch_case(machine, tmp_path: Path):
+    """probe_j's set-up: b imports a's repo session (install), a commits again and exports z2; z2 would
+    fetch into b's copy. Also a victim repo on b with a branch of its own. (b, z2, d1, launch, secret, its head)"""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    make_session(a, launch, SID)
+    d1 = tmp_path / "b" / "work" / "one"
+    assert run_import(b, export_zip(a, tmp_path, "z1.zip"), d1)["git"][0]["action"] == "install"
+    write(launch / "b.py", "print('b')\n")
+    git(launch, "add", "-A")
+    git(launch, "commit", "-q", "-m", "two")
+    z2 = export_zip(a, tmp_path, "z2.zip")
+    secret = canonical_path(init_repo(tmp_path / "b" / "Users" / "b" / "work" / "secret", content="TOPSECRET"))
+    git(secret, "branch", "-m", "topsecret")
+    return b, z2, canonical_path(d1), launch, secret, git(secret, "rev-parse", "HEAD")
+
+
+def drop(src: Path, dst: Path, gone) -> Path:
+    """Copy the zip without the entries gone(path) picks (manifest too)."""
+    with zipfile.ZipFile(src) as zin:
+        manifest = json.loads(zin.read("manifest.json"))
+        manifest["files"] = [f for f in manifest["files"] if not gone(f["path"])]
+        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for zi in zin.infolist():
+                if zi.filename != "manifest.json" and not gone(zi.filename):
+                    zout.writestr(zi, zin.read(zi))
+            zout.writestr("manifest.json", json.dumps(manifest))
+    return dst
+
+
+def assert_no_victim(d1: Path, secret_head: str, tmp_path: Path, b) -> None:
+    refs = git(d1, "for-each-ref", "--format=%(refname)", "refs/remotes/")
+    assert "topsecret" not in refs
+    assert subprocess.run(["git", "cat-file", "-e", secret_head], cwd=d1, capture_output=True).returncode != 0
+    out = run_export(b, ExportOptions(session_id=SID, out=tmp_path / "zips" / "back.zip"))
+    with zipfile.ZipFile(out["zip"]) as zf:
+        assert not any("topsecret" in n for n in zf.namelist())
+        packed = "project/.git/packed-refs"
+        assert packed not in zf.namelist() or b"topsecret" not in zf.read(packed)
+
+
+INNER = {
+    "file": lambda s: {"project/.git/.git": f"gitdir: {s}\n".encode()},
+    "dir": lambda s: {"project/.git/.git/HEAD": b"ref: refs/heads/topsecret\n",
+                      "project/.git/.git/commondir": f"{s}\n".encode(),
+                      "project/.git/.git/config": b"[core]\n\trepositoryformatversion = 0\n",
+                      "project/.git/.git/refs/heads/.keep": b"", "project/.git/.git/objects/.keep": b""},
+}
+
+
+@pytest.mark.parametrize("unc_path", [False, True], ids=["local", "unc"])
+@pytest.mark.parametrize("inner", ["file", "dir"])
+def test_a_git_inside_the_zips_git_never_redirects_the_fetch(machine, tmp_path, no_touch, inner, unc_path):
+    """probe_j / probe_j2: project/.git/.git (a gitdir: file, or a repo folder with a commondir)."""
+    b, z2, d1, launch, secret, secret_head = fetch_case(machine, tmp_path)
+    target = (unc(secret / ".git") if unc_path else str(secret / ".git")).replace("\\", "/")
+    evil = craft(z2, tmp_path / "zips" / "evil.zip", INNER[inner](target))
+    plan = build_plan(b, evil, d1)
+    g = plan.git_actions[0]
+    assert g["action"] == "fetch"
+    assert g["sanitized"]["removed_files"] == sorted((k[len("project/.git/"):] for k in INNER[inner](target)),
+                                                     key=str.casefold)
+    seen = no_touch(str(secret))
+
+    r = run_import(b, evil, d1, label="a")
+
+    assert seen.attempts == []
+    assert r["git"][0]["action"] == "fetch" and r["git"][0]["refs"] == ["refs/remotes/import-a/main"]
+    assert git(d1, "rev-parse", "refs/remotes/import-a/main") == git(launch, "rev-parse", "main")
+    assert not os.path.lexists(d1 / ".git" / ".git")
+    assert_no_victim(d1, secret_head, tmp_path, b)
+
+
+def test_a_zip_git_without_head_is_never_fetched_from(machine, tmp_path):
+    """probe_j_sib without its .git.git: the zip's .git has no HEAD, so it is not a repository at all."""
+    b, z2, d1, _launch, _secret, secret_head = fetch_case(machine, tmp_path)
+    evil = drop(z2, tmp_path / "zips" / "evil.zip", lambda p: p.casefold() == "project/.git/head")
+    plan = build_plan(b, evil, d1)
+    assert plan.git_actions[0]["action"] == "skip-unsafe-git" in GIT_ACTIONS and "git-unsafe-source:." in plan.warnings
+    r = run_import(b, evil, d1, label="a")
+    assert r["git"][0]["action"] == "skip-unsafe-git" and "git-unsafe-source:." in r["warnings"]
+    assert git(d1, "for-each-ref", "refs/remotes/") == ""
+    assert (d1 / "b.py").read_text(encoding="utf-8") == "print('b')\n"  # the project files still come in
+
+
+def test_a_git_git_sibling_refuses_the_zip(machine, tmp_path):
+    """probe_j_sib: project/.git.git/.git is where a non-strict lookup goes once project/.git is no repo."""
+    b, z2, d1, _launch, secret, _head = fetch_case(machine, tmp_path)
+    nohead = drop(z2, tmp_path / "zips" / "nohead.zip", lambda p: p.casefold() == "project/.git/head")
+    evil = craft(nohead, tmp_path / "zips" / "evil.zip",
+                 {"project/.git.git/.git": f"gitdir: {secret / '.git'}\n".encode()})
+    with pytest.raises(UnsafeZipError, match=r"\.git\.git"):
+        build_plan(b, evil, d1)
+    with pytest.raises(ImportFailed):
+        run_import(b, evil, d1, label="a")
+    assert git(d1, "for-each-ref", "refs/remotes/") == ""
+
+
+def test_a_git_file_where_the_manifest_says_folder_is_a_link(machine, tmp_path):
+    """probe_j_rootfile: project/.git is a gitdir: file, the manifest still lists a "dir" repo."""
+    b, z2, d1, _launch, secret, secret_head = fetch_case(machine, tmp_path)
+    nogit = drop(z2, tmp_path / "zips" / "nogit.zip", lambda p: p.casefold().startswith("project/.git/"))
+    evil = craft(nogit, tmp_path / "zips" / "evil.zip", {"project/.git": f"gitdir: {secret / '.git'}\n".encode()})
+    assert manifest_of(evil)["git"]["repos"][0]["kind"] == "dir"
+    assert build_plan(b, evil, d1).git_actions[0]["action"] == "skip-link"
+    r = run_import(b, evil, d1, label="a")
+    assert r["git"][0]["action"] == "skip-link"
+    assert git(d1, "for-each-ref", "refs/remotes/") == ""
+    assert_no_victim(d1, secret_head, tmp_path, b)
+
+
+def test_a_staged_git_that_is_not_a_plain_repo_is_skipped(machine, tmp_path):
+    """R50b at import time. Here the zip's .git has HEAD (so the plan says fetch) but no refs/ at all: all
+    of its branches were packed, and a zip holds no empty folders. git would not take it as a repository."""
+    b, z2, d1, launch, _secret, _head = fetch_case(machine, tmp_path)
+    evil = drop(z2, tmp_path / "zips" / "evil.zip", lambda p: p.casefold().startswith("project/.git/refs/"))
+    heads = {"refs/heads/main": git(launch, "rev-parse", "main")}
+    evil = craft(evil, tmp_path / "zips" / "evil2.zip",
+                 {"project/.git/packed-refs": "".join(f"{s} {r}\n" for r, s in heads.items()).encode()})
+    assert build_plan(b, evil, d1).git_actions[0]["action"] == "fetch"
+    r = run_import(b, evil, d1, label="a")
+    assert r["git"][0]["action"] == "skip-unsafe-git" and "git-unsafe-source:." in r["warnings"]
+    assert r["verification"]["ok"] is True
+    assert git(d1, "for-each-ref", "refs/remotes/") == ""
+    assert not any(e["op"] == "git-refs" for e in load_log(r)["entries"])

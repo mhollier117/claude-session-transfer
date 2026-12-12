@@ -180,7 +180,7 @@ def test_fetch_into_creates_import_refs(tmp_path):
     run(src, "tag", "v1")
     run(src, "branch", "feature/x")
     dest = init_repo(tmp_path / "dest")
-    prefix, refs = gitops.fetch_into(dest, src, "abc")
+    prefix, refs = gitops.fetch_into(dest, src / ".git", "abc")
     assert prefix == "refs/remotes/import-abc/"
     assert sorted(refs) == ["refs/remotes/import-abc/feature/x", "refs/remotes/import-abc/main"]
     assert run(dest, "rev-parse", "refs/remotes/import-abc/main") == run(src, "rev-parse", "main")
@@ -202,7 +202,7 @@ def test_fetch_into_sanitises_label(tmp_path, label, slug):
     assert gitops.ref_label(label) == slug
     src = init_repo(tmp_path / "src")
     dest = init_repo(tmp_path / "dest")
-    prefix, refs = gitops.fetch_into(dest, src, label)
+    prefix, refs = gitops.fetch_into(dest, src / ".git", label)
     assert prefix == f"refs/remotes/import-{slug}/"
     assert refs == [f"{prefix}main"]
     assert gitops.delete_refs(dest, prefix) == 1
@@ -258,7 +258,7 @@ def test_long_repo_found_without_git(tmp_path):
     with pytest.raises(subprocess.CalledProcessError):
         gitops.git("status", cwd=deep)
     with pytest.raises(subprocess.CalledProcessError):
-        gitops.fetch_into(deep, repo, "x")
+        gitops.fetch_into(deep, repo / ".git", "x")
     assert gitops.list_refs(deep, "refs/heads") is None
     assert gitops.list_refs(repo, "refs/heads") == {"refs/heads/main": run(repo, "rev-parse", "main")}
     assert gitops.list_refs(repo, "refs/remotes/import-x") == {}
@@ -422,11 +422,76 @@ def test_fetch_allows_local_paths_and_never_recurses(tmp_path, monkeypatch):
 
     src, dest = init_repo(tmp_path / "src"), init_repo(tmp_path / "dest")
     monkeypatch.setattr(gitops, "git", spy)
-    gitops.fetch_into(dest, src, "x")
+    gitops.fetch_into(dest, src / ".git", "x")
     fetch = next(a for a in calls if "fetch" in a)
     i = fetch.index("fetch")
     assert fetch[:i] == ("-c", "protocol.file.allow=always")
     assert "--no-recurse-submodules" in fetch[i:] and "--no-tags" in fetch[i:]
+    # R50a: upload-pack looks up exactly the path it is given (no <path>/.git, <path>.git or gitdir: files).
+    assert "--upload-pack=git-upload-pack --strict" in fetch[i:]
+    assert fetch[-2] == os.path.abspath(str(src / ".git"))
+
+
+# --------------------------------------------------------------------------- R50: the fetch source
+
+
+def junction(link: Path, target: Path) -> Path:
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("cannot create junction")
+    return link
+
+
+@pytest.mark.parametrize("damage", ["none", "no-head", "head-is-a-folder", "no-objects", "no-refs", "git-file",
+                                    "git-folder", "junction", "relative", "work-tree", "missing"])
+def test_fetch_source_ok_takes_only_a_plain_git_dir(tmp_path, monkeypatch, damage):
+    src = init_repo(tmp_path / "src")
+    g = src / ".git"
+    path = str(g)
+    if damage == "no-head":
+        (g / "HEAD").unlink()
+    elif damage == "head-is-a-folder":
+        (g / "HEAD").unlink()
+        (g / "HEAD").mkdir()
+    elif damage == "no-objects":
+        shutil.rmtree(g / "objects", onexc=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+    elif damage == "no-refs":
+        shutil.rmtree(g / "refs")
+    elif damage == "git-file":
+        (g / ".git").write_text("gitdir: C:/elsewhere/.git\n", encoding="utf-8")
+    elif damage == "git-folder":
+        (g / ".Git").mkdir()
+    elif damage == "junction":
+        path = str(junction(tmp_path / "link", g))
+    elif damage == "relative":
+        monkeypatch.chdir(src)
+        path = ".git"
+    elif damage == "work-tree":
+        path = str(src)
+    elif damage == "missing":
+        path = str(tmp_path / "nowhere")
+    assert gitops.fetch_source_ok(path) is (damage == "none")
+
+
+def test_fetch_into_refuses_a_source_that_is_not_a_plain_git_dir(tmp_path):
+    src, dest = init_repo(tmp_path / "src"), init_repo(tmp_path / "dest")
+    other = init_repo(tmp_path / "other")
+    run(other, "branch", "secret")
+    (src / ".git" / ".git").write_text(f"gitdir: {other / '.git'}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a plain git folder"):
+        gitops.fetch_into(dest, src / ".git", "x")
+    assert run(dest, "for-each-ref", "refs/remotes/") == ""
+
+
+def test_strict_upload_pack_never_follows_a_gitdir_file_given_as_the_source(tmp_path, monkeypatch):
+    """Even past fetch_source_ok (patched away here), strict upload-pack takes the source path literally."""
+    src, dest = init_repo(tmp_path / "src"), init_repo(tmp_path / "dest")
+    other = init_repo(tmp_path / "other")
+    run(other, "branch", "secret")
+    (src / ".git" / ".git").write_text(f"gitdir: {other / '.git'}\n", encoding="utf-8")
+    monkeypatch.setattr(gitops, "fetch_source_ok", lambda path: True)
+    prefix, refs = gitops.fetch_into(dest, src / ".git", "x")
+    assert refs == [f"{prefix}main"] and run(dest, "rev-parse", f"{prefix}main") == run(src, "rev-parse", "main")
 
 
 # --------------------------------------------------------------------------- R48c: git's answers are checked

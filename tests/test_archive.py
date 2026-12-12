@@ -639,6 +639,17 @@ def test_accept_names_that_only_resemble_short_names(tmp_path, name):
     assert validate_zip(zp)["files"][0]["path"] == f"project/{name}"
 
 
+@pytest.mark.parametrize("name", ["project/.git.git/.git", "project/.GIT.Git/HEAD", "project/sub/.git.git",
+                                  "project/a/.git.GIT/b/c.txt"])
+def test_reject_a_git_git_component(tmp_path, name):
+    """Ruling R50: <repo>/.git.git is where git-upload-pack's lookup goes when <repo>/.git is not a repo."""
+    with pytest.raises(UnsafeZipError, match=r"\.git\.git"):
+        validate_zip(_only_entry(tmp_path, name))
+    with ZipBuilder(tmp_path / "o.zip") as zb:
+        with pytest.raises(UnsafeZipError, match=r"\.git\.git"):
+            zb.add_bytes(b"x", name, "project")
+
+
 def test_reject_dir_alias_into_git_hooks(tmp_path):
     with pytest.raises(UnsafeZipError, match="8.3"):
         validate_zip(_only_entry(tmp_path, "project/GIT~1/hooks/post-checkout"))

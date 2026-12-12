@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -537,8 +538,47 @@ def ref_label(label: str) -> str:
     return s or "user"
 
 
+_REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: a junction, symlink or other reparse point
+
+
+def _plain(path: str, folder: bool) -> bool:
+    """path is a real folder (folder=True) or regular file, itself no reparse point (lstat, never followed)."""
+    try:
+        st = os.lstat(lp(path))
+    except (OSError, ValueError):
+        return False
+    if getattr(st, "st_file_attributes", 0) & _REPARSE_POINT or stat.S_ISLNK(st.st_mode):
+        return False
+    return stat.S_ISDIR(st.st_mode) if folder else stat.S_ISREG(st.st_mode)
+
+
+def fetch_source_ok(path: str) -> bool:
+    """Ruling R50b: path may be fetched from. It is an absolute, safe local path (is_safe_local_path) to a
+    real folder, not a reparse point, holding a regular file HEAD and real folders objects/ and refs/,
+    and nothing named .git (a file or folder) directly inside it.
+
+    git-upload-pack's lookup otherwise tries <path>/.git before the path, then <path>.git, and follows a
+    gitdir: file wherever it finds one; strict mode (fetch_into) stops the first two, and this stops a
+    path that is itself not a plain repository, a gitdir: file included.
+    """
+    if not (isinstance(path, str) and os.path.isabs(path) and is_safe_local_path(path) and _plain(path, True)):
+        return False
+    if not (_plain(os.path.join(path, "HEAD"), False) and _plain(os.path.join(path, "objects"), True)
+            and _plain(os.path.join(path, "refs"), True)):
+        return False
+    try:
+        with os.scandir(lp(path)) as it:
+            return not any(e.name.casefold() == ".git" for e in it)
+    except OSError:
+        return False
+
+
 def fetch_into(repo_dir: Path, source_repo_dir: Path, label: str) -> tuple[str, list[str]]:
     """Fetch every branch of source into refs/remotes/import-<ref_label(label)>/*.
+
+    source_repo_dir is a git dir itself (a .git folder), never a work tree: R50 fetches with
+    `git-upload-pack --strict`, which takes the path literally. One fetch_source_ok refuses raises
+    ValueError before git runs.
 
     Returns (prefix, refs): the sanitised ref prefix used (with trailing "/", for undo) and every ref
     currently under it. That includes stale refs from an earlier import with the same label, because
@@ -548,10 +588,14 @@ def fetch_into(repo_dir: Path, source_repo_dir: Path, label: str) -> tuple[str, 
     # check-ref-format needs no repo: a short cwd keeps a long repo_dir from reading as a bad label.
     if git("check-ref-format", f"{prefix}x", cwd=Path(tempfile.gettempdir()), check=False).returncode != 0:
         raise ValueError(f"label {label!r} does not give a valid ref name ({prefix!r})")
+    source = os.path.abspath(str(source_repo_dir))
+    if not fetch_source_ok(source):
+        raise ValueError(f"the fetch source is not a plain git folder (R50): {source}")
     # R48b: a staged source is a local path (protocol.file.allow, which newer git needs for one), and its
-    # submodules are never fetched. Hooks and fsmonitor are off for every call (_CONFIG).
-    git("-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-recurse-submodules", str(source_repo_dir),
-        f"+refs/heads/*:{prefix}*", cwd=repo_dir)
+    # submodules are never fetched. Hooks and fsmonitor are off for every call (_CONFIG). R50a: strict
+    # upload-pack looks up exactly the path checked above, nothing beside or inside it.
+    git("-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-recurse-submodules",
+        "--upload-pack=git-upload-pack --strict", source, f"+refs/heads/*:{prefix}*", cwd=repo_dir)
     return prefix, _refs(repo_dir, prefix)
 
 

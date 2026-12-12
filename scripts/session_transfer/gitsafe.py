@@ -8,6 +8,11 @@ installs it or fetches from it:
   names under ``modules/`` (submodule git dirs, at any depth) and ``worktrees/`` (worktree admin
   folders, which name the exporter's folders). Each one can send git to another repository, a network
   share included.
+- **Ruling R50d**, at any depth: anything named ``.git`` inside the .git (a ``gitdir:`` file or a whole
+  repository folder: git-upload-pack's lookup tries ``<path>/.git`` before the path itself), and each git
+  dir's ``remotes/`` and ``branches/`` (legacy remote definitions) and ``rebase-merge/``,
+  ``rebase-apply/`` and ``sequencer/`` (in-progress operations, whose todo files hold ``exec`` lines).
+  Under ``refs/``, ``logs/`` and ``objects/`` those names are refs' own and stay (``refs/remotes/``).
 - **config.worktree** files are removed (the .git's own, and any under ``modules/`` or ``worktrees/``),
   whether or not ``extensions.worktreeConfig`` is set: that key is not kept, and ``git sparse-checkout
   init`` would switch it back on and make git read them.
@@ -27,6 +32,7 @@ read in place) and the importer (staged files, ``sanitize_git_dir``) get the sam
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import unicodedata
 from dataclasses import dataclass, field
@@ -315,6 +321,27 @@ def _is_pointer(folded: str) -> bool:
     return folded.rsplit("/", 1)[-1] in _POINTER_NAMES or folded.endswith(_POINTER_TAILS)
 
 
+_LEGACY_DIRS = frozenset({"remotes", "branches", "rebase-merge", "rebase-apply", "sequencer"})
+_NAME_TREES = frozenset({"refs", "logs", "objects"})  # below these, a folder name is a ref or object name
+
+
+def _removed_folder(parts: list[str]) -> int | None:
+    """Ruling R50d: the index of the component that takes this file (folded parts) out of the .git, at any
+    depth: anything named .git (a gitdir: file or a repository folder, which git-upload-pack's lookup would
+    enter), or the remotes/, branches/ (legacy remote definitions), rebase-merge/, rebase-apply/ and
+    sequencer/ (in-progress operations, whose todo files hold exec lines) folders of a git dir. Under
+    refs/, logs/ or objects/ such a name is only a ref's, so it stays (refs/remotes/ is where remotes live).
+    None when the file stays."""
+    for i, p in enumerate(parts):
+        if p == ".git":
+            return i
+        if p in _NAME_TREES:
+            return next((j for j in range(i + 1, len(parts)) if parts[j] == ".git"), None)
+        if p in _LEGACY_DIRS and i < len(parts) - 1:
+            return i
+    return None
+
+
 def _is_config(folded: str) -> bool:
     return folded == "config" or (folded.startswith("modules/") and folded.endswith("/config"))
 
@@ -329,6 +356,7 @@ def _is_worktree_config(folded: str) -> bool:
 @dataclass
 class SanitizePlan:
     remove: list[str] = field(default_factory=list)  # names (as given) to delete
+    remove_dirs: list[str] = field(default_factory=list)  # folders (R50d) to delete once emptied of them
     rewrite: dict[str, bytes] = field(default_factory=dict)  # name -> the config to write instead
     report: dict = field(default_factory=dict)  # {removed_files, dropped_config_keys}
 
@@ -344,7 +372,13 @@ def plan_sanitize(rels: Iterable[str], read: Callable[[str], bytes]) -> Sanitize
     dropped: list[str] = []
     for rel in sorted(rels, key=lambda r: (r.casefold(), r)):
         folded = rel.casefold()
-        if _is_pointer(folded) or _is_worktree_config(folded):
+        cut = _removed_folder(folded.split("/"))
+        if cut is not None:
+            plan.remove.append(rel)
+            folder = "/".join(rel.split("/")[:cut + 1])
+            if cut < folded.count("/") and folder.casefold() not in {d.casefold() for d in plan.remove_dirs}:
+                plan.remove_dirs.append(folder)
+        elif _is_pointer(folded) or _is_worktree_config(folded):
             plan.remove.append(rel)
         elif _is_config(folded):
             new, keys = sanitize_config(read(rel))
@@ -380,6 +414,10 @@ def sanitize_git_dir(path: Path) -> dict:
         p = os.path.join(root, *rel.split("/"))
         _writable(p)
         os.unlink(p)
+    for rel in plan.remove_dirs:  # emptied of files above; empty sub-folders may remain
+        p = os.path.join(root, *rel.split("/"))
+        if os.path.lexists(p):
+            shutil.rmtree(p, onexc=lambda f, q, e: (_writable(q), f(q)))
     for rel, data in plan.rewrite.items():
         p = os.path.join(root, *rel.split("/"))
         _writable(p)

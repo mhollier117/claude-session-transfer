@@ -603,13 +603,18 @@ def _install_git(c: _Ctx, fetch: dict[str, bool]) -> None:
                 # R27: git cannot run against the repo or the staged source; the files came in anyway.
                 entry["action"] = "skip-long-path"
                 c.warnings.append(f"git-long-path:{g['rel']}")
+            elif not gitops.fetch_source_ok(source := os.path.abspath(str(source))):
+                # R50b: the staged .git (sanitised above) is not a plain repository folder; git-upload-pack
+                # would look elsewhere for one. Nothing is fetched; the project files came in anyway.
+                entry["action"] = "skip-unsafe-git"
+                c.warnings.append(f"git-unsafe-source:{g['rel']}")
             else:
                 prefix = _import_prefix(plan.label)
                 before = gitops.list_refs(repo, prefix.rstrip("/"))  # R25: what undo puts back
                 if before is None:
                     raise RuntimeError(f"cannot list the refs of {repo}")
                 logged = c.log.git_refs(repo, prefix, before)
-                got, refs = gitops.fetch_into(repo, source, plan.label)
+                got, refs = gitops.fetch_into(repo, Path(source), plan.label)  # the very path checked
                 if got != logged["prefix"]:
                     logged["prefix"] = got
                     c.log.save()

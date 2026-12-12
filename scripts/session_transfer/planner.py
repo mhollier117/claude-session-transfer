@@ -40,7 +40,7 @@ STATUSES = ("new", "identical", "incoming_extends", "existing_extends", "diverge
 SESSION_ACTIONS = ("install", "replace", "copy", "skip")
 PROJECT_ACTIONS = ("write", "skip", "incoming", "blocked")
 GIT_ACTIONS = ("install", "fetch", "skip-different", "skip-link", "not-included", "skip-home-root", "blocked",
-               "skip-long-path")
+               "skip-long-path", "skip-unsafe-git")
 MEMORY_ACTIONS = ("write", "skip", "merge-index", "incoming")
 
 # spec 6.4 table, "Default (auto)" column.
@@ -109,7 +109,8 @@ class ImportPlan:
     # {rel, action, target (the .git path), kind, included, head_branch, origin, dirty};
     # "install"/"fetch" add arc_prefix, files (manifest entries under it that the import keeps) and
     # sanitized (R48a: {removed_files, dropped_config_keys}, warning "git-sanitized:<rel>" when either
-    # is non-empty); "fetch" adds refs.
+    # is non-empty); "fetch" adds refs. R50c: "skip-link" whenever the zip holds project/<rel>/.git as a
+    # file, and "skip-unsafe-git" (warning "git-unsafe-source:<rel>") when it holds no .git/HEAD.
     git_actions: list[dict]
     # {rel, action, target, arc, size, sha256, mtime_ns}; "merge-index" adds lines, "incoming" original.
     memory_actions: list[dict]
@@ -409,6 +410,7 @@ def _git_actions(src: _Source, zip_path: Path, dest: Path, label: str, private: 
                  home: Path, warnings: list[str]) -> tuple[list[dict], list[str]]:
     actions: list[dict] = []
     hooks: list[str] = []
+    entries = {f["path"].casefold() for f in src.files}
     for r in src.repos:
         rel = r["rel"]
         base = dest if rel == "." else dest / Path(rel)
@@ -416,8 +418,14 @@ def _git_actions(src: _Source, zip_path: Path, dest: Path, label: str, private: 
         included = r.get("included") is True
         if not included:
             action = "not-included"
-        elif r["kind"] == "link":
-            action = "skip-link"  # a worktree/submodule link names a gitdir on the exporter's machine
+        elif r["kind"] == "link" or prefix.rstrip("/").casefold() in entries:
+            # A worktree/submodule link names a gitdir on the exporter's machine. R50c: the zip's own entries
+            # decide, not the manifest: a project/<rel>/.git FILE is a link whatever git.repos says.
+            action = "skip-link"
+        elif (prefix + "HEAD").casefold() not in entries:
+            # R50c: without HEAD the zip's .git is no repository; git-upload-pack would look beside it.
+            action = "skip-unsafe-git"
+            warnings.append(f"git-unsafe-source:{rel}")
         elif home_root if rel == "." else _home_or_drive_root(base, home):
             # R21/R23: a .git at home (or above, or a drive root) would change the memory root of
             # every project below it. A nested repo base counts too, resolved: dest\h may be a
