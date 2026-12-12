@@ -121,7 +121,7 @@ def manifest_summary(manifest: dict) -> dict:
     Ruling R36: sid is the lower-case UUID, or None when the manifest's is not one. launch_name (and
     ``project``, the same value under its older key) is None when the folder's name is unusable, with
     launch_name_unsafe true. launch_name_has_quotes marks a usable name that holds ' or U+2018-U+201B:
-    the skill asks the user for a folder name instead of suggesting that one.
+    the skill still suggests it, saying that it holds a quote character (and quotes it as always).
     """
     source, exporter = _dict(manifest.get("source")), _dict(manifest.get("exporter"))
     name = launch_name_info(_text(source.get("launch_folder")))
