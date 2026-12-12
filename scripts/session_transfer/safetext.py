@@ -7,21 +7,26 @@ first reads it, so a crafted manifest cannot reach a command line through any on
 
 - ``canonical_sid`` / ``require_sid``: a session id is a UUID, lower-case, or it is refused.
 - ``launch_name_info``: the original folder's name as a suggested destination folder, or None.
+- ``is_safe_local_folder``: whether a folder path from the zip is one the engine may use (ruling R44).
 - ``resume_command``: the one command the engine prints to resume a session, safe to paste.
 
-Nothing here touches the disk.
+Only ``is_safe_local_folder`` touches the disk, and only after a path's form has passed.
 """
 
 from __future__ import annotations
 
 import ntpath
+import os
 import re
 from pathlib import Path
 from typing import NamedTuple
 
 from .archive import UnsafeZipError
+from .env import lp
 
-_SID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_LOCAL_FORM = re.compile(r"[A-Za-z]:\\")
+_CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f]")
+_SID_RE =re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 # PowerShell reads all five as the quote of a single-quoted string; inside one, a doubled quote is one quote.
 _SINGLE_QUOTES = "'" + "".join(map(chr, range(0x2018, 0x201C)))  # ' and U+2018, U+2019, U+201A, U+201B
 _DOUBLED = str.maketrans({c: c + c for c in _SINGLE_QUOTES})
@@ -89,6 +94,33 @@ def launch_name_info(launch) -> LaunchName:
     if not is_safe_folder_name(name):
         return LaunchName(None, True, False)
     return LaunchName(name, False, has_quote_chars(name))
+
+
+# --------------------------------------------------------------------------- a folder the zip names
+
+
+def is_safe_local_folder(path) -> bool:
+    """True only for a drive-letter folder (``X:\\...``) that exists on this machine (ruling R44).
+
+    For a folder path read out of text the zip supplied (a transcript's ``cwd``): the engine may show
+    it, ``Set-Location`` into it, or run git there only if this holds. The form is checked first, and
+    only a path that passes it is looked up, so nothing here ever reaches the network: a UNC path
+    (``\\\\server\\share``, ``\\\\?\\UNC\\...``) would open an SMB connection and can leak NTLM
+    credentials, and ``\\\\.\\`` names a device. Refused without a lookup:
+
+    - anything but a string, a relative path, a drive-relative one (``C:x``), ``C:/x``, a UNC path or
+      a ``\\\\?\\`` / ``\\\\.\\`` path (all of them are not ``X:\\``);
+    - a control character, U+0000-U+001F or U+007F-U+009F (a newline would split a pasted command).
+
+    This is a different question from quoting: a folder named ``it's $(x)`` passes (it is quoted when
+    shown), and a path that is quoted well is not thereby a folder worth entering.
+    """
+    if not isinstance(path, str) or not _LOCAL_FORM.match(path) or _CONTROLS.search(path):
+        return False
+    try:
+        return os.path.isdir(lp(path))
+    except (OSError, ValueError):
+        return False
 
 
 # --------------------------------------------------------------------------- resume command

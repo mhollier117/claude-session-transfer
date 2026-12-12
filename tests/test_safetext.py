@@ -15,6 +15,7 @@ from session_transfer.safetext import (
     canonical_sid,
     has_quote_chars,
     is_safe_folder_name,
+    is_safe_local_folder,
     launch_name_info,
     resume_command,
 )
@@ -130,6 +131,65 @@ def test_launch_name_info_unsafe(launch):
 @pytest.mark.parametrize("launch", [None, "", 5, ["C:\\x"]])
 def test_launch_name_info_nothing_to_judge(launch):
     assert launch_name_info(launch) == (None, False, False)
+
+
+# --------------------------------------------------------------------------- a folder named by the zip (R44)
+
+
+def test_safe_local_folder_accepts_an_existing_drive_letter_folder(tmp_path):
+    assert is_safe_local_folder(str(tmp_path)) is True
+    odd = tmp_path / "it's O\u2019Brien $(x) `t; ok"  # names that need quoting, not refusing
+    odd.mkdir()
+    assert is_safe_local_folder(str(odd)) is True
+    assert is_safe_local_folder("C:\\") is True  # a drive root exists and is a local folder
+
+
+@pytest.mark.parametrize("path", [
+    "\\\\attacker.invalid\\share\\PWNED",  # UNC: Set-Location would open an SMB connection
+    "\\\\attacker.invalid",
+    "\\\\?\\UNC\\attacker.invalid\\share\\PWNED",
+    "\\\\?\\C:\\Windows",  # not the drive-letter form
+    "\\\\.\\pipe\\x",  # a device path
+    "\\\\.\\C:\\",
+    "//attacker.invalid/share/PWNED",
+    "C:/Windows",  # drive letter, but not X:\
+    "C:Windows",  # drive-relative
+    "C:",
+    "C:x",
+    "Windows",  # relative
+    "work\\proj",
+    ".\\proj",
+    "..\\proj",
+    "\\Windows",  # rooted on the current drive, no letter
+    "",
+    "C:\\x\ny",  # a newline
+    "C:\\x' ; Write-Output PWNED ; '$(Write-Output PWNED2)\n`n",  # the review's crafted cwd
+    "C:\\x\x00y",
+    "C:\\x\x1by",
+    "C:\\x\x7fy",
+    "C:\\x\x85y",  # a C1 control
+    "C:\\x\x9fy",
+    "C:\\Windows\r",
+])
+def test_unsafe_local_folder_is_refused_before_the_disk_is_touched(path, monkeypatch):
+    """The form is checked first: nothing is looked up (no SMB connection, no device open) for these."""
+    def boom(p):
+        raise AssertionError(f"os.path.isdir({p!r}) was called")
+
+    monkeypatch.setattr(os.path, "isdir", boom)
+    assert is_safe_local_folder(path) is False
+
+
+@pytest.mark.parametrize("bad", [None, 5, b"C:\\Windows", ["C:\\Windows"]])
+def test_unsafe_local_folder_needs_a_string(bad):
+    assert is_safe_local_folder(bad) is False
+
+
+def test_missing_folders_and_files_are_not_local_folders(tmp_path):
+    assert is_safe_local_folder(str(tmp_path / "missing")) is False
+    assert is_safe_local_folder("C:\\x' ; Write-Output PWNED ; '$(Write-Output PWNED2)") is False  # form fine, not there
+    (tmp_path / "f.txt").write_text("x")
+    assert is_safe_local_folder(str(tmp_path / "f.txt")) is False  # a file
 
 
 # --------------------------------------------------------------------------- resume command

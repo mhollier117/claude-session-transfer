@@ -95,7 +95,7 @@ from .jsonl import (DROP_TYPES, RewriteStats, dumps_compact, rewrite_jsonl, rewr
 from .pathmap import PathMap
 from .planner import ImportPlan, _Private, build_plan, memory_index_missing_lines
 from .priorcopy import IMPORTS as _IMPORTS
-from .safetext import canonical_sid, resume_command
+from .safetext import canonical_sid, is_safe_local_folder, resume_command
 
 _CHUNK = 1024 * 1024
 _MIN_BATCH = 64
@@ -360,6 +360,7 @@ class _Ctx:
     git: list[dict] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
     transcript_stats: RewriteStats | None = None
+    move_launch: str | None = None  # the checked launch folder of the copy a move_existing import moves (R44)
     _scratch_n: int = 0
     _git_n: int = 0
 
@@ -466,8 +467,28 @@ def _has_work(plan: ImportPlan, moves, fetch: dict[str, bool]) -> bool:
             or any(x["action"] in ("write", "merge-index", "incoming") for x in plan.memory_actions))
 
 
+def _launch_folder(loc: tr.SessionLocation) -> str | None:
+    """Ruling R44: the folder an installed copy was started in, as its transcript records it, or None.
+
+    The transcript is text from a zip (a crafted one keeps any cwd it likes through an import), so a
+    cwd counts only when it matches the copy's project folder (its encoded name is that folder's name)
+    and is a safe local folder (safetext.is_safe_local_folder: a drive-letter path that exists, never
+    UNC, a device or one with control characters). Otherwise None: the folder is not known.
+    """
+    try:
+        cwd, matched = tr.launch_cwd(loc.transcript, loc.project_dir.name)
+    except OSError:
+        return None
+    return cwd if cwd and matched and is_safe_local_folder(cwd) else None
+
+
 def _resume_folder(plan: ImportPlan, moved: bool) -> Path | None:
-    """Where `claude --resume` finds the session after this import; None if it is nowhere."""
+    """Where `claude --resume` finds the session after this import; None if it is nowhere or unknown.
+
+    When the only copy sits in another project folder, its launch folder comes from _launch_folder (R44).
+    There is no other answer: dest would not find the session, and a project folder's name cannot be
+    turned back into a path.
+    """
     if plan.session_action != "skip" or moved:
         return plan.dest
     if not plan.existing:
@@ -476,11 +497,28 @@ def _resume_folder(plan: ImportPlan, moved: bool) -> Path | None:
         return plan.dest
     loc = next((x for x in plan.existing if plan.compared is not None
                 and _key(x.transcript) == _key(plan.compared)), plan.existing[0])
-    try:
-        cwd, _ = tr.launch_cwd(loc.transcript, loc.project_dir.name)
-    except OSError:
-        return None
+    cwd = _launch_folder(loc)
     return Path(cwd) if cwd else None
+
+
+def _move_launch(source: tr.SessionLocation, sid: str) -> str | None:
+    """Ruling R44: the launch folder of the copy a move_existing import would move (None: its transcript names none).
+
+    The move reads that folder (isdir, then git rev-parse for its memory root), so a folder the zip
+    named must not get that far. A cwd that does not match the copy's project folder, or is not a safe
+    local folder, raises ImportFailed here, before anything is written: nothing is backed up and no
+    command runs in it. The message never repeats the folder.
+    """
+    try:
+        cwd, matched = tr.launch_cwd(source.transcript, source.project_dir.name)
+    except OSError as e:
+        raise _not_started("move check failed", e) from e
+    if cwd is None or (matched and is_safe_local_folder(cwd)):
+        return cwd
+    raise ImportFailed(
+        f"session {sid} cannot be moved safely: the copy in {source.project_dir} records a launch folder that "
+        "does not match that project folder, is not a local folder, or is missing",
+        {"import_id": None, "reason": "move-unsafe", "sid": sid, "project_dir": str(source.project_dir)})
 
 
 # --------------------------------------------------------------------------- installing
@@ -678,12 +716,13 @@ def _local_memory_dir(env: Env, launch: Path) -> Path:
     return env.claude_dir / "projects" / encode_folder_name(str(root)) / "memory"
 
 
-def _move_map(c: _Ctx, source: tr.SessionLocation, transcript: Path) -> PathMap:
+def _move_map(c: _Ctx, source: tr.SessionLocation) -> PathMap:
     """For a copy of the session moved from another project folder on this machine: its launch
-    folder, memory folder and project folder go to the destination's."""
+    folder, memory folder and project folder go to the destination's. The launch folder is the one
+    run_import already checked (_move_launch, R44): only that is ever looked at."""
     plan = c.plan
     pairs = [(str(source.project_dir), str(plan.target_project_dir))]
-    cwd, _ = tr.launch_cwd(transcript, source.project_dir.name)
+    cwd = c.move_launch
     if cwd:
         old_memory = _local_memory_dir(c.env, Path(cwd))
         if _key(old_memory) != _key(plan.memory_dir):
@@ -719,7 +758,7 @@ def _install_session_side(c: _Ctx, moves) -> tuple[Path, PathMap, str | None, fr
         return None
     source, to_backup = moves
     # Before any backup: the map reads the copy's launch folder and its repo (R27).
-    pm = _move_map(c, source, source.transcript) if source is not None else None
+    pm = _move_map(c, source) if source is not None else None
     backed = {_key(loc.transcript): _backup_copy(c, loc) for loc in to_backup}
     if source is None or pm is None:
         return None
@@ -885,6 +924,9 @@ def _report(plan: ImportPlan, *, changed: bool, import_id: str | None, log: Path
             git: list[dict], resume_at: Path | None, verification: dict, staging: Path | None) -> dict:
     sid = plan.new_sid or (plan.prior.sid if plan.prior is not None else plan.sid)  # a prior copy is the session
     stats = c.transcript_stats if c is not None else None
+    warnings = list(plan.warnings) + (list(c.warnings) if c else [])
+    if resume_at is None and (plan.session_action != "skip" or plan.existing):
+        warnings.append("resume-folder-unknown")  # R44: a copy is here, but no safe folder to resume it in
     return {
         "import_id": import_id,
         "status": plan.status,
@@ -906,7 +948,7 @@ def _report(plan: ImportPlan, *, changed: bool, import_id: str | None, log: Path
         "executable_config": list(plan.executable_config),
         "mcp_servers_used": list(plan.mcp_servers_used),
         "venvs": list(plan.venvs),
-        "warnings": list(plan.warnings) + (list(c.warnings) if c else []),
+        "warnings": warnings,
         "counts": dict(c.counts) if c else {},
         "transcript": (None if stats is None else {
             "lines_in": stats.lines_in, "lines_out": stats.lines_out, "changed": stats.changed,
@@ -925,10 +967,7 @@ def _prior_folder(plan: ImportPlan) -> Path | None:
     loc = plan.prior.location_in(plan.target_project_dir)
     if _key(loc.project_dir) == _key(plan.target_project_dir):
         return plan.dest
-    try:
-        cwd, _ = tr.launch_cwd(loc.transcript, loc.project_dir.name)
-    except OSError:
-        return None
+    cwd = _launch_folder(loc)  # R44
     return Path(cwd) if cwd else None
 
 
@@ -947,7 +986,11 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
 
     Raises ImportFailed for every failure. Before anything is written (details: import_id None,
     and stage "plan" or "extract", or reason "session-live" when a replace or a move would touch a
-    running session); after writing began, details hold import_id, log and error.
+    running session, or reason "move-unsafe" when move_existing would read a launch folder it cannot
+    trust, R44); after writing began, details hold import_id, log and error.
+
+    The report's resume_folder and resume_sid are None, with warning "resume-folder-unknown", when an
+    existing copy is here but its launch folder is not known safely (R44).
     """
     zip_path, dest = Path(zip_path), Path(dest)
     try:
@@ -963,6 +1006,8 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     moves = _move_plan(plan) if move_existing and not duplicate else None
     if moves is not None and plan.live:
         raise ImportFailed(f"session {plan.sid} is running; it cannot be moved while it is live", live_details)
+    # R44: the launch folder the move would read must be one this machine can trust; refused before any write.
+    move_launch = _move_launch(moves[0], plan.sid) if moves is not None and moves[0] is not None else None
     try:
         fetch = {g["rel"]: _fetch_needed(plan, g) for g in plan.git_actions if g["action"] == "fetch"}
     except Exception as e:
@@ -995,7 +1040,7 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
             "label": plan.label, "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         })
         c = _Ctx(env, plan, PathMap(plan.pathmap_pairs), log,
-                 {f["path"].casefold(): f for f in plan.manifest["files"]})
+                 {f["path"].casefold(): f for f in plan.manifest["files"]}, move_launch=move_launch)
         log.mkdirs(plan.dest)
         _install_project(c)
         _install_git(c, fetch)

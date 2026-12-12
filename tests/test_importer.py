@@ -814,6 +814,182 @@ def test_resume_fields_are_absent_values_when_the_session_is_nowhere(machine, tm
     assert r["sid"] == SID
 
 
+# --------------------------------------------------------------------------- R44: a folder the zip names
+
+
+EVIL_UNC = "\\\\attacker.invalid\\share\\PWNED"
+EVIL_TEXT = "C:\\x' ; Write-Output PWNED ; '$(Write-Output PWNED2)\n`n"
+
+
+def with_cwd(src: Path, dst: Path, old: str, new: str) -> Path:
+    """Copy a zip, giving every transcript record whose cwd is `old` the cwd `new` instead (the manifest's
+    size and hash for the transcript follow). The importer's path map only moves a cwd equal to the
+    launch folder, so `new` survives into the installed copy, as a crafted zip would arrange."""
+    arc = f"claude/transcript/{SID}.jsonl"
+    with zipfile.ZipFile(src) as zin:
+        manifest = json.loads(zin.read("manifest.json"))
+        lines = []
+        for raw in zin.read(arc).splitlines():
+            obj = json.loads(raw)
+            if obj.get("cwd") == old:
+                obj["cwd"] = new
+            lines.append(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+        data = b"\n".join(lines) + b"\n"
+        for f in manifest["files"]:
+            if f["path"] == arc:
+                f["size"], f["sha256"] = len(data), hashlib.sha256(data).hexdigest()
+        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for zi in zin.infolist():
+                if zi.filename != "manifest.json":
+                    zout.writestr(zi, data if zi.filename == arc else zin.read(zi))
+            zout.writestr("manifest.json", json.dumps(manifest))
+    return dst
+
+
+def crafted_zip(machine, tmp_path: Path, evil_cwd: str):
+    """(machine b, a zip whose transcript's cwd is evil_cwd instead of the launch folder)."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    return b, with_cwd(z, tmp_path / "zips" / "evil.zip", str(launch), evil_cwd)
+
+
+@pytest.mark.parametrize("mode", ["auto", "skip"])
+@pytest.mark.parametrize("evil", [EVIL_UNC, EVIL_TEXT], ids=["unc", "text"])
+def test_resume_folder_is_never_a_cwd_the_zip_named(machine, tmp_path, evil, mode):
+    """R44: the first import keeps the crafted cwd in the installed copy; importing the same zip into another
+    folder then finds that copy elsewhere. Its cwd does not match its project folder, so it is not trusted."""
+    b, z = crafted_zip(machine, tmp_path, evil)
+    first = run_import(b, z, tmp_path / "b" / "work" / "one")
+    assert_resume(first, canonical_path(tmp_path / "b" / "work" / "one"), SID)
+
+    r = run_import(b, z, tmp_path / "b" / "work" / "two", session_mode=mode)
+
+    assert (r["status"], r["session_action"], r["changed"]) == ("identical", "skip", True)  # the project files are new
+    assert (r["resume_command"], r["resume_folder"], r["resume_sid"]) == (None, None, None)
+    assert "resume-folder-unknown" in r["warnings"]
+    shown = json.dumps(r)
+    assert "PWNED" not in shown and "attacker" not in shown
+
+    again = run_import(b, z, tmp_path / "b" / "work" / "two", session_mode=mode)  # nothing left to do
+    assert again["changed"] is False
+    assert (again["resume_command"], again["resume_folder"], again["resume_sid"]) == (None, None, None)
+    assert "resume-folder-unknown" in again["warnings"]
+
+
+def test_resume_folder_follows_a_matching_local_cwd(machine, tmp_path):
+    """The same lookup still answers when the copy's own cwd matches its project folder and is a local folder."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    one = tmp_path / "b" / "work" / "one"
+    run_import(b, z, one)
+
+    r = run_import(b, z, tmp_path / "b" / "work" / "two")
+
+    assert_resume(r, canonical_path(one), SID)  # the existing copy's folder, not this import's dest
+    assert "resume-folder-unknown" not in r["warnings"]
+
+
+def test_resume_folder_is_unknown_when_the_copys_folder_is_gone(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    one = tmp_path / "b" / "work" / "one"
+    run_import(b, z, one)
+    shutil.rmtree(one)  # the session is still saved, its folder is not
+
+    r = run_import(b, z, tmp_path / "b" / "work" / "two")
+
+    assert (r["resume_command"], r["resume_folder"], r["resume_sid"]) == (None, None, None)
+    assert "resume-folder-unknown" in r["warnings"]
+
+
+def test_resume_folder_of_an_earlier_copy_is_never_a_cwd_the_zip_named(machine, tmp_path):
+    a, launch, z2, _ = diverged(machine, tmp_path)
+    with zipfile.ZipFile(z2) as zf:
+        old = json.loads(zf.read("manifest.json"))["source"]["launch_folder"]
+    evil = with_cwd(z2, tmp_path / "zips" / "evil2.zip", old, EVIL_UNC)
+    first = run_import(a, evil, launch)
+    assert (first["status"], first["session_action"]) == ("diverged", "copy")
+    assert_resume(first, launch, first["sid"])
+
+    r = run_import(a, evil, tmp_path / "a" / "work" / "elsewhere")  # the earlier copy sits in launch's folder
+
+    assert (r["status"], r["session_action"], r["sid"]) == ("identical", "skip", first["sid"])
+    assert (r["resume_command"], r["resume_folder"], r["resume_sid"]) == (None, None, None)
+    assert "resume-folder-unknown" in r["warnings"]
+    assert "PWNED" not in json.dumps(r) and "attacker" not in json.dumps(r)
+
+
+def test_resume_folder_of_an_earlier_copy_follows_a_matching_cwd(machine, tmp_path):
+    a, launch, z2, _ = diverged(machine, tmp_path)
+    first = run_import(a, z2, launch)
+
+    r = run_import(a, z2, tmp_path / "a" / "work" / "elsewhere")
+
+    assert (r["status"], r["session_action"], r["changed"]) == ("identical", "skip", True)
+    assert_resume(r, launch, first["sid"])  # the copy's folder, under the copy's own id
+
+
+@pytest.mark.parametrize("evil", ["unc", "text", "local"])
+def test_move_existing_refuses_a_launch_folder_it_cannot_trust(machine, tmp_path, monkeypatch, evil):
+    """R44: with move_existing the engine would read the copy's launch folder (isdir, git rev-parse). A cwd that
+    does not match its project folder, or is not a local folder, stops the import before anything is written."""
+    stranger = tmp_path / "stranger-owned"  # a local folder the zip could name: not the copy's own
+    (stranger / ".git").mkdir(parents=True)
+    cwd = {"unc": EVIL_UNC, "text": EVIL_TEXT, "local": str(stranger)}[evil]
+    b, z = crafted_zip(machine, tmp_path, cwd)
+    run_import(b, z, tmp_path / "b" / "work" / "one")  # installs the copy; the crafted cwd stays in it
+    before = tree(tmp_path)
+
+    git_cwds: list[str] = []
+    isdir_args: list[str] = []
+    real_git, real_isdir = importer_mod.gitops.git, os.path.isdir
+
+    def spy_git(*args, cwd, check=True):
+        git_cwds.append(str(cwd))
+        return real_git(*args, cwd=cwd, check=check)
+
+    def spy_isdir(p):
+        isdir_args.append(str(p))
+        return real_isdir(p)
+
+    monkeypatch.setattr(importer_mod.gitops, "git", spy_git)
+    monkeypatch.setattr(os.path, "isdir", spy_isdir)
+
+    with pytest.raises(ImportFailed) as e:
+        run_import(b, z, tmp_path / "b" / "work" / "two", move_existing=True)
+
+    assert e.value.details["import_id"] is None and e.value.details["reason"] == "move-unsafe"
+    assert "launch folder" in str(e.value) and "PWNED" not in str(e.value) and "attacker" not in str(e.value)
+    assert tree(tmp_path) == before  # no backup, no log, no staging, no project file
+    needle = "stranger-owned" if evil == "local" else ("attacker" if evil == "unc" else "PWNED")
+    assert not any(needle in c for c in git_cwds), git_cwds  # git never ran in the folder the zip named
+    assert not any(needle in a for a in isdir_args), isdir_args  # and nothing looked at it
+
+
+def test_move_existing_still_moves_a_copy_whose_cwd_matches(machine, tmp_path):
+    """The refusal is only for a launch folder that cannot be trusted: test_move_existing_from_other_folder
+    moves a copy whose cwd matches its project folder; here the same, made by an earlier import."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    one, two = tmp_path / "b" / "work" / "one", tmp_path / "b" / "work" / "two"
+    run_import(b, z, one)
+
+    r = run_import(b, z, two, move_existing=True)
+
+    assert r["verification"]["ok"] is True
+    assert_resume(r, canonical_path(two), SID)
+    assert not (folder_of(b, one) / f"{SID}.jsonl").exists()
+    assert (folder_of(b, two) / f"{SID}.jsonl").is_file()
+
+
 # --------------------------------------------------------------------------- hard stop (undo contract)
 
 
