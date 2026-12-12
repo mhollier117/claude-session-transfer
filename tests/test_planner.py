@@ -432,11 +432,38 @@ def test_plan_lists_restored_hooks(machine, tmp_path):
     plan = build_plan(b, z, tmp_path / "b" / "work" / "new")
     assert plan.hooks == [".git/hooks/post-merge", ".git/hooks/pre-commit"]
     assert plan_to_dict(plan)["hooks"] == plan.hooks
+    assert set(plan.hooks) <= set(plan.executable_config)  # I5: they can run commands later
 
     # Fetched into an existing clone, the incoming .git (and its hooks) is never installed.
     plan = build_plan(b, z, clone(launch, tmp_path / "b" / "work" / "clone"))
     assert by_rel(plan.git_actions) == {".": "fetch"}
     assert plan.hooks == []
+    assert not any("/hooks/" in x for x in plan.executable_config)
+
+
+def test_plan_lists_submodule_hooks(machine, tmp_path):
+    """I5: a submodule's git dir lives in .git/modules/<path>/ (nested paths too) and its hooks are installed with
+    the .git: they are listed, and in executable_config. A ref or a removed folder named hooks is not a hook."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(tmp_path / "a" / "work" / "myproj")
+    g = launch / ".git"
+    for git_dir in ("modules/lib", "modules/vendor/deep"):  # submodule git dirs: a folder holding HEAD
+        write(g / git_dir / "HEAD", "ref: refs/heads/main\n")
+        write(g / git_dir / "hooks" / "post-checkout", "#!/bin/sh\n")
+        write(g / git_dir / "hooks" / "pre-push.sample", "#!/bin/sh\n")
+    write(g / "modules" / "lib" / "refs" / "heads" / "hooks" / "x", "0" * 40 + "\n")  # a branch named hooks/x
+    write(g / "modules" / "lib" / "remotes" / "hooks" / "y", "x")  # sanitising removes remotes/ (R50d)
+    write(g / "modules" / "nohead" / "hooks" / "z", "x")  # no HEAD: not a git dir
+    write(g / "hooks" / "pre-commit", "#!/bin/sh\n")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+
+    plan = build_plan(b, z, tmp_path / "b" / "work" / "new")
+    want = [".git/hooks/pre-commit", ".git/modules/lib/hooks/post-checkout",
+            ".git/modules/vendor/deep/hooks/post-checkout"]
+    assert plan.hooks == want
+    assert set(want) <= set(plan.executable_config)
+    assert ".git/modules/nohead/hooks/z" not in plan.executable_config
 
 
 # --------------------------------------------------------------------------- session id

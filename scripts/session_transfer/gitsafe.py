@@ -21,7 +21,8 @@ installs it or fetches from it:
   ``ALLOWED_SUB``. Everything else goes: includes, filters, diff and merge drivers, credential helpers,
   aliases, url rewrites, protocol settings, core.fsmonitor / hooksPath / sshCommand / worktree and the
   rest. Each value is written quoted and escaped, so no value can start a section of its own.
-- **Hooks** are kept (the user's "same state" choice); the planner lists them for the user to confirm.
+- **Hooks** are kept (the user's "same state" choice); the planner lists them for the user to confirm, those
+  of submodule git dirs under ``modules/`` included (hook_files, ruling I5).
 
 ``plan_sanitize`` decides all of it from a list of names and a reader, so the planner (zip members,
 read in place) and the importer (staged files, ``sanitize_git_dir``) get the same report:
@@ -459,6 +460,30 @@ def complete_layout(path: Path) -> list[str]:
             os.makedirs(os.path.join(root, *(prefix + d).split("/")), exist_ok=True)
             out.append(prefix + d)
     return out
+
+
+def hook_files(rels: Iterable[str]) -> list[str]:
+    """Ruling I5: the hook files a .git brings when it is installed, from its file names ("/"-separated, relative
+    to the .git): every file under hooks/ of the .git itself and of each submodule git dir under modules/ (a
+    folder holding HEAD, not inside refs/, logs/ or objects/, as _git_dir_roots finds them), except *.sample
+    files and files sanitising removes. Sorted case-insensitively, as given."""
+    names = list(rels)
+    folded = {r.casefold() for r in names}
+    out: list[str] = []
+    for rel in names:
+        parts = rel.casefold().split("/")
+        if parts[-1].endswith(".sample") or _removed_folder(parts) is not None:
+            continue
+        for i, part in enumerate(parts[:-1]):
+            if part != "hooks":
+                continue
+            git_dir = parts[:i]
+            if not git_dir or (git_dir[0] == "modules" and len(git_dir) > 1
+                               and not any(p in _NAME_TREES for p in git_dir[1:])
+                               and "/".join(git_dir + ["head"]) in folded):
+                out.append(rel)
+                break
+    return sorted(out, key=lambda r: (r.casefold(), r))
 
 
 def zip_report(zip_path: Path, arcs: dict[str, str]) -> dict:

@@ -115,7 +115,9 @@ class ImportPlan:
     # {rel, action, target, arc, size, sha256, mtime_ns}; "merge-index" adds lines, "incoming" original.
     memory_actions: list[dict]
     warnings: list[str]
-    hooks: list[str] = field(default_factory=list)  # <repo rel>/.git/hooks/* a restored .git brings
+    # <repo rel>/.git/hooks/* and <repo rel>/.git/modules/**/hooks/* a restored .git brings (I5); also in
+    # executable_config.
+    hooks: list[str] = field(default_factory=list)
     zip_path: Path | None = None
     import_id: str = ""
     session_mode: str = "auto"  # as asked
@@ -127,7 +129,8 @@ class ImportPlan:
     venvs: list[str] = field(default_factory=list)  # project-relative folders left out as virtualenvs
     mcp_servers_used: list[str] = field(default_factory=list)
     # Ruling R22: rels the import writes or installs that can run code for the importer later
-    # (Claude settings, .mcp.json, .claude hooks/commands/agents/skills, installed .git/config).
+    # (Claude settings, .mcp.json, .claude hooks/commands/agents/skills, installed .git/config and, I5, the
+    # installed repos' git hooks).
     executable_config: list[str] = field(default_factory=list)
     # Ruling R26: sha256 of the zip's manifest.json bytes (run_import logs it), and the copy an earlier
     # import of this same zip already made here. With a prior copy the session resolves to status
@@ -470,9 +473,8 @@ def _git_actions(src: _Source, zip_path: Path, dest: Path, label: str, private: 
             if action == "fetch":
                 d["refs"] = f"refs/remotes/import-{gitops.ref_label(label)}/*"
             else:
-                hooks_prefix = (prefix + "hooks/").casefold()
-                hooks += [p[len(_PROJECT):] for p in members
-                          if p.casefold().startswith(hooks_prefix) and not p.casefold().endswith(".sample")]
+                # I5: the .git's own hooks and those of its submodule git dirs (.git/modules/**/hooks).
+                hooks += [prefix[len(_PROJECT):] + h for h in gitsafe.hook_files(p[len(prefix):] for p in members)]
         if action == "skip-different":
             warnings.append(f"git-different-repo:{rel}")
         actions.append(d)
@@ -848,6 +850,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     for g in git_actions:
         if g["action"] == "install" and (g["arc_prefix"] + "config").casefold() in listed:
             executable.append(g["arc_prefix"][len(_PROJECT):] + "config")
+    executable += hooks  # I5: the hooks of installed repos (fetched ones are never installed)
     executable.sort()
 
     (venvs, unsafe_venv), mcp = _venvs(manifest), _mcp(manifest)
