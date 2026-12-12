@@ -39,10 +39,11 @@ It ends with the command that resumes the conversation. Nothing is overwritten s
 - **Session ids.** Before a session id goes into any command, check that it is one:
 
   ```powershell
-  $g = [guid]::Empty; [guid]::TryParse('<sid>', [ref]$g) -and ('<sid>' -match '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+  $g = [guid]::Empty; [guid]::TryParse('<sid>', [ref]$g) -and ('<sid>' -cmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z')
   ```
 
-  If that doesn't print `True`, stop: the zip or its result is damaged or unsafe.
+  If that doesn't print `True`, stop: the zip or its result is damaged or unsafe. (`-cmatch` takes lower case
+  only, and `\z` lets no trailing newline through.)
 - **Stop on errors.** When a command answers `"ok": false`, say its `error` in plain words, then stop or offer
   the remedy that step names.
 - **"Here" is the session's primary working directory** shown in your environment section, not `$PWD` of the
@@ -66,8 +67,11 @@ $py = '<python>'; $st = '<SKILL_DIR>\..\..\scripts\st.py'
 
 - Each command prints exactly one JSON object: `{"ok": true, ...}` or `{"ok": false, "error": "...",
   "details": ...}`. Read it even when the exit code is 1.
-- **Timeouts.** `plan` and `import` read the whole zip, so give the PowerShell tool `timeout: 600000`. If the zip
-  is over 2 GB, run the import with `run_in_background: true` and wait for it to finish.
+- **How long it takes.** The import handles about 30 files a second (each new file is checked by the antivirus
+  as it's written): 3,000 files take under 2 minutes, a 40,000-file `node_modules` about 22. A tool call stops
+  after 10 minutes. Give `plan` `timeout: 600000`. Run the import with `run_in_background: true` when the plan's
+  `files` is over 9,000 (about 5 minutes) or the zip is over 2 GB, and wait for it to finish; tell the user
+  roughly how long (`files` / 30 seconds).
 - **Moved to the background.** If the tool says a command was moved to the background, never start it again.
   Wait for its completion notice, then read the output file the tool names; for the import, the `Tee-Object`
   copy works too. A second import of the same zip would only report "nothing new" and lose the first one's
@@ -105,35 +109,24 @@ It prints one line: `{"found": true, "path": "...", "version": "3.x.y"}` or `{"f
 
 ### 2. Pick the zip
 
-```powershell
-[Environment]::GetFolderPath('Desktop')
-```
-
-**If that path contains `\OneDrive`,** don't search the Desktop. The zip search doesn't skip OneDrive files yet,
-so listing a cloud-only zip there would download it. Tell the user: "Your Desktop is in OneDrive, so I'll look on
-USB drives and in Downloads. You can still type a path on the Desktop." Then search those places:
-
-```powershell
-Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' | Select-Object -ExpandProperty DeviceID
-(New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
-& $py -I $st find --root 'E:\' --root '<Downloads folder>'
-```
-
-Use one `--root` per USB drive, written as a drive root (`'E:\'`, not `'E:'`), plus Downloads.
-
-**Otherwise,** search the usual places (USB drives, Downloads and the Desktop):
+Search the usual places (USB drives, Downloads and the Desktop):
 
 ```powershell
 & $py -I $st find
 ```
 
-The answer holds `zips`: `[{path, bytes, modified, sid, title, launch_name, exporter: {username, computer},
-created_at}]`, newest first. A zip whose `sid` is null is damaged or unsafe: leave it out of the choices, and
-say so if it is the only one.
+The answer holds `zips`, newest first. Each is `{path, bytes, modified, cloud_only, sid, title, launch_name,
+exporter: {username, computer}, created_at}`, except a zip in OneDrive that isn't downloaded to this computer:
+that one is only `{path, bytes, modified, cloud_only: true}`, because reading it would download it.
+
+- A zip with `cloud_only` false and `sid` null is damaged or unsafe: leave it out of the choices, and say so if
+  it is the only one.
+- A `cloud_only` zip: "<file name> is in OneDrive and not downloaded yet, so I can't tell whether it's a session
+  zip." Offer it only by its file name, size and date; checking it (step `inspect`) downloads it.
 
 - **Several zips:** ask with AskUserQuestion, "Which zip?", offering up to 3 of the newest. The label is the
-  title (shortened). The description gives who exported it, from which computer, when, its size and its path.
-  Other takes a typed path.
+  title (shortened), or the file name for a `cloud_only` one. The description gives who exported it, from which
+  computer, when, its size and its path. Other takes a typed path.
 - **One zip:** offer it and "Another zip".
 - **None:** say none were found, and ask the user to type or paste the zip's path.
 
@@ -169,6 +162,12 @@ On `"ok": false`: say "This zip can't be used: <error>. It may be damaged, unfin
 zip." An error saying the session id is not a UUID means the zip is damaged or unsafe; don't import it. Offer
 another zip, or stop.
 
+**The zip holds this very conversation** (its `sid` equals `$env:CLAUDE_CODE_SESSION_ID`, the session-id check
+passed for both): this is a session coming back to the conversation that exported it. Importing it from in here
+can't work: this import request is itself new work in this conversation, so the returned version would arrive as
+a separate copy instead of replacing it. Say so, and say: "Start a new conversation in the project folder, then
+import the zip there." Stop.
+
 ### 3. Pick where it goes
 
 Here is the primary working directory. The suggested new folder is `<parent of here>\<launch_name>`; when here
@@ -199,6 +198,8 @@ The answer holds:
   - `live`: the session is open right now;
   - `existing`: copies already on this machine;
   - `incoming_only` and `existing_only`: message counts on each side;
+  - `tail_records`: when this machine exported the session before, how many records of its own export
+    conversation were left out of the comparison (null when that didn't apply);
 - `project`:
   - `write`, `write_bytes` and `skip` (identical files);
   - `incoming`: `[{rel, ...}]`, files that differ from the user's;
@@ -207,6 +208,9 @@ The answer holds:
   checked. `sanitized` (for `install` and `fetch`) is `{removed_files, dropped_config_keys}`;
 - `hooks` and `executable_config`;
 - `memory`: `write`, `skip`, `merge_index` and `incoming`;
+- `files` (every file in the zip; it sets how long the import takes) and `claude_files`;
+- `disk`: `write_bytes` (everything the import writes, including a temporary unpacked copy of the zip) and
+  `volumes`: `[{volume, write_bytes, free_bytes}]`;
 - `venvs`, `mcp_servers_used` and `warnings`.
 
 Don't use its `import_id` or `new_sid`: the import makes its own.
@@ -222,6 +226,10 @@ Don't use its `import_id` or `new_sid`: the import makes its own.
 | `existing_extends` | "Your copy is newer. Nothing to import for the conversation, or import a separate copy." | "Skip the conversation (Recommended)", "Import a separate copy". |
 | `diverged` | "You both kept working (they added <incoming_only> messages, you added <existing_only>). It will be imported as a separate copy with a new ID." | "Import a separate copy (Recommended)", "Replace mine with theirs (mine is backed up)", "Skip the conversation". |
 
+When `tail_records` is a number above 0, add: "<tail_records> records from your copy's export conversation are
+ignored when comparing." (That is the conversation you had while exporting it; it doesn't count as your own
+later work.)
+
 The answers map to `replace`, `copy` and `skip`; the Recommended one is what `auto` does. If the user picks
 another, run `plan` again with that mode and check its warnings once more:
 
@@ -234,7 +242,11 @@ another, run `plan` again with that mode and check its warnings once more:
 - **`replace-refused-live`:** "That session is open right now. Close it first." Ask: "I've closed it, check
   again" (run `plan` again), "Import a separate copy instead", or "Cancel". Never run the import while this
   warning stands. If the open session is this one (`session.sid` equals `$env:CLAUDE_CODE_SESSION_ID`), it can't
-  be closed from here. Say: "Exit this session, start Claude Code in another folder, and import from there."
+  be closed from here. Say: "Start a new conversation in the project folder, and import from there."
+- **`low-disk-space`:** a drive in `disk.volumes` has less free space than the import writes there, plus 10%. Say
+  "The import writes about <write_bytes> on <volume> (the zip is unpacked to a temporary folder first), but only
+  <free_bytes> is free." Ask: "I've freed some space, check again" (run `plan` again), "Pick another folder"
+  (back to step 3), or "Cancel".
 - **`existing-other-folder:<path>`:** say "You already have this session in another folder." Don't show the
   path; it is Claude's internal data folder. For `identical` and `existing_extends`, ask:
   - **Move it here:** it will resume from the destination; the old place is backed up. This is
@@ -251,6 +263,8 @@ another, run `plan` again with that mode and check its warnings once more:
 
 **The rest of the plan,** in plain words:
 
+- **Time:** "<files> files: about <files / 30, as seconds or minutes>." (Step 5 runs the import in the background
+  above 9,000 files.)
 - **Project files:** "<write> new files (<write_bytes>) will be added; <skip> are already identical."
 - **Conflicts:** when `incoming` isn't empty, say "<n> files differ from yours. The incoming versions are saved
   next to them as .incoming, and yours stay." List up to 10 of their `rel` names.
@@ -284,7 +298,8 @@ Ask with AskUserQuestion, "Import now?":
   action.
 - **Cancel.**
 
-Then run it, saving the answer to a file as it prints:
+Then run it, saving the answer to a file as it prints. With more than 9,000 `files` (or a zip over 2 GB), run it
+with `run_in_background: true` and wait for its completion notice; otherwise give it `timeout: 600000`.
 
 ```powershell
 & $py -I $st import --zip '<zip>' --dest '<destination>' --session-mode auto | Tee-Object -FilePath "$env:TEMP\session-import-result.json"
@@ -293,6 +308,19 @@ Then run it, saving the answer to a file as it prints:
 Use the mode chosen in step 4 instead of `auto` (`replace`, `copy` or `skip`). Add `--move-existing` if the user
 chose to move their existing copy here. If the output is cut short, read the saved answer:
 `Get-Content -Raw -LiteralPath "$env:TEMP\session-import-result.json" | ConvertFrom-Json`.
+
+**If the import was stopped** (the tool's time limit, a closed window), it left an unfinished import behind. Don't
+just run it again: a stop while the git history was being written leaves a partial `.git`, which a second import
+takes for another repo and leaves broken. Instead:
+
+1. Undo the stopped import ("Undo or apply incoming files later": it is the newest import in the list, with
+   `finished: False`). Undo removes everything it had finished writing.
+2. Undo reports the file it was writing when it stopped as `changed` (it is only partly written). Delete those
+   files, after telling the user which.
+3. Run the import again, in the background this time.
+
+The stopped import also leaves its unpacked copy in `%LOCALAPPDATA%\claude-session-transfer\staging\<import id>`;
+offer to delete that folder.
 
 ### 6. Report
 
@@ -304,7 +332,10 @@ Build your own from `resume_folder` and `resume_sid`.
 **On `"ok": false`, read `details`:**
 
 - **`reason` is `session-live`:** "That session is open right now (in this window or another). Close it, then
-  try again." Offer "Import a separate copy instead".
+  try again." Offer "Import a separate copy instead". The import checks this again after unpacking the zip and
+  right before it backs anything up. When `import_id` is also set, the session was opened while the project files
+  were being written: say "Nothing of yours was replaced; the files it had written so far are logged." and offer
+  "Undo it (Recommended)" as well.
 - **`reason` is `move-unsafe`:** "Can't move the existing copy: its folder couldn't be verified." Offer "Leave it
   where it is" (import again without `--move-existing`) or "Cancel".
 - **`import_id` is set:** writing had begun. Say "The import stopped partway: <details.error>. Everything it wrote
@@ -335,7 +366,7 @@ Build your own from `resume_folder` and `resume_sid`.
   - **`venvs`:** the recreate offer below.
   - **`transcript.invalid`** above 0: "<n> damaged lines in the conversation were copied as they were."
   - **Every warning,** translated.
-  - **Undo:** "To reverse this import: `undo --import <import_id>`. It's refused while the session is open."
+  - **Undo:** "To reverse this import, ask me to undo it. Undo is refused while the session is open."
 
 **The resume line.** Check `resume_sid` with the session-id check, then show:
 
@@ -396,7 +427,7 @@ again:
 $dir = '<resume_folder>'
 $sid = '<resume_sid>'
 $g = [guid]::Empty
-if (-not ([guid]::TryParse($sid, [ref]$g) -and $sid -match '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')) { throw 'not a session id' }
+if (-not ([guid]::TryParse($sid, [ref]$g) -and $sid -cmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z')) { throw 'not a session id' }
 $clean = 'Get-ChildItem Env: | Where-Object { $_.Name -match ''^(CLAUDECODE|CLAUDE_PID|CLAUDE_RESTORE_.*|CLAUDE_CODE_.*)$'' -and -not [Environment]::GetEnvironmentVariable($_.Name, ''User'') -and -not [Environment]::GetEnvironmentVariable($_.Name, ''Machine'') } | Remove-Item'
 $inner = $clean + '; Set-Location -LiteralPath ''' + ($dir -replace "(['‘-‛])", '$1$1') + '''; claude --resume ''' + $sid + ''''
 Start-Process powershell -ArgumentList '-NoExit', '-EncodedCommand', ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner)))
@@ -412,8 +443,9 @@ If they choose "Not now", give the resume line to paste into PowerShell later.
 
 ### 7. Afterwards
 
-Remind the user that `undo --import <import_id>` reverses this import, and that it's refused while the session is
-open.
+Remind the user that they can ask you to undo this import later, and that undo is refused while the session is
+open. The backups an import makes (everything it replaced) stay in `<Claude folder>\session-transfer\imports\<import
+id>\backups` until the user deletes them; say where, so they can reclaim the space once they're happy.
 
 ## Undo or apply incoming files later
 
@@ -422,7 +454,7 @@ Use this when the user asks to undo a session import, or to apply the `.incoming
 
 ```powershell
 $claude = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
-Get-ChildItem -LiteralPath (Join-Path $claude 'session-transfer\imports') -Directory | Sort-Object Name -Descending | Select-Object -First 5 | ForEach-Object { $log = Get-Content -Raw -LiteralPath (Join-Path $_.FullName 'log.json') | ConvertFrom-Json; '{0} | {1} | {2} | undone: {3}' -f $_.Name, $log.dest, $log.zip, [bool]$log.undone }
+Get-ChildItem -LiteralPath (Join-Path $claude 'session-transfer\imports') -Directory | Sort-Object Name -Descending | Select-Object -First 5 | ForEach-Object { $log = Get-Content -Raw -LiteralPath (Join-Path $_.FullName 'log.json') | ConvertFrom-Json; '{0} | {1} | {2} | finished: {3} | undone: {4}' -f $_.Name, $log.dest, $log.zip, [bool]$log.finished, [bool]$log.undone }
 ```
 
 The folder name is the import id; it starts with the date and time. Ask which one with AskUserQuestion. If the
@@ -498,5 +530,21 @@ Report it plainly:
 | `venvs:<list>` | "Python virtual environments left out of the zip: <list>. You can recreate them after the import." |
 | `mcp-servers:<list>` | "The session used these MCP servers: <list>." |
 | `unknown-entry:<path>` | "An unexpected file in the zip was ignored." |
+| `todo-other-session:<name>` | "A to-do file in the zip that belongs to another session was ignored." |
+| `low-disk-space` | "There isn't enough free space for this import; see the drive figures." |
+
+The zip's own warnings (from `inspect`, in the manifest) were written on the exporter's machine. Say them from
+the importer's side:
+
+| Code | Say |
+|---|---|
+| `launch-folder-unsafe` | "The session was started in a folder on a network path or with an unusual form, so the zip holds only the conversation." |
+| `launch-folder-unverified` | "The exporter couldn't verify the session's original folder, so the zip holds only the conversation, and old paths in it stay as they are." |
+| `home-or-drive-root` | "The session was started in the exporter's home folder or a drive root, so the zip holds only the conversation and the files they picked, not that folder." |
+| `enclosing-repo-unpushed:<n>` | "The project sits inside a larger repo on their machine that had <n> commits not pushed; those commits aren't in the zip." |
+| `paste-cache-missing:<x>`, `paste-cache-unresolved:<x>` | "Some text pasted into earlier prompts was missing on their machine, so the prompt history may show placeholders. The conversation itself is complete." |
+| `unreadable-skipped:<n>` | "<n> files couldn't be read on their machine and were left out of the zip." |
+| `session-in-several-folders:<n>` | "On their machine the conversation was saved under <n> project folders; the newest was exported." |
+| `git-redirect-ignored:<rel>`, `git-dirty-unknown:<rel>` | "Their git couldn't be fully checked for <rel>; nothing to do here." |
 
 An unknown code: say what it names in plain words, and add that it's informational.

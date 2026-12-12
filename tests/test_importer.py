@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -1676,6 +1677,57 @@ def test_verification_reports_ok(machine, tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- failure
+
+
+_DIE_IN_GIT = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, {scripts!r})
+from session_transfer import importer
+from session_transfer.env import Env, lp
+real, seen = importer._copy_new, []
+
+def dying(src, dst, mtime_ns=None):
+    if "\\\\.git\\\\objects" in str(dst):
+        seen.append(dst)
+        if len(seen) > 2:  # a few objects in: stop dead halfway through one, as a killed process does
+            os.makedirs(os.path.dirname(lp(dst)), exist_ok=True)
+            with open(lp(dst), "xb") as out, open(lp(src), "rb") as fin:
+                out.write(fin.read(10))
+            os._exit(9)
+    return real(src, dst, mtime_ns)
+
+importer._copy_new = dying
+env = Env(Path({claude!r}), Path({home!r}), Path({staging!r}), "b", "B")
+importer.run_import(env, Path({zip!r}), Path({dest!r}))
+"""
+
+
+def test_after_a_killed_import_undo_then_import_again(machine, tmp_path):
+    """I2: an import killed (a tool timeout) while installing .git leaves a partial .git. Importing again over it
+    reads as another repo (skip-different) and leaves it broken; undoing the stopped import first, then importing
+    again, installs it whole. The skills give that order."""
+    from session_transfer.undo import undo_import
+
+    a, b = machine("a"), machine("b")
+    launch = init_repo(tmp_path / "a" / "work" / "proj")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    child = _DIE_IN_GIT.format(scripts=str(Path(importer_mod.__file__).parents[1]), claude=str(b.claude_dir),
+                               home=str(b.home), staging=str(b.staging_root), zip=str(z), dest=str(dest))
+    assert subprocess.run([sys.executable, "-I", "-c", child]).returncode == 9
+    [stopped] = list((b.claude_dir / "session-transfer" / "imports").iterdir())
+    assert json.loads((stopped / "log.json").read_text(encoding="utf-8"))["finished"] is False
+    assert list(b.staging_root.iterdir())  # a killed run leaves its staging folder
+
+    plan = build_plan(b, z, dest)
+    assert [g["action"] for g in plan.git_actions] == ["skip-different"]  # the partial .git is not repaired
+
+    assert undo_import(b, stopped.name)["complete"] is True
+    r = run_import(b, z, dest)
+    assert [g["action"] for g in r["git"]] == ["install"] and r["verification"]["ok"] is True
+    assert git(dest, "status", "--porcelain") == ""
 
 
 def test_failure_midway_then_undo(machine, tmp_path, monkeypatch):

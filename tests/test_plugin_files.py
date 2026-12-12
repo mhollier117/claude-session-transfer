@@ -266,6 +266,43 @@ def test_skill_drops_the_raw_resume_command_and_the_old_cut_advice(name):
     assert "Completion notices move the cut" not in text
 
 
+@pytest.mark.parametrize("name", sorted(SKILLS))
+def test_skill_session_id_check_is_case_sensitive_and_anchored(name):
+    """Final review: -match ignores case and $ lets a trailing newline through; the check uses -cmatch and \\z."""
+    text = SKILLS[name].read_text(encoding="utf-8")
+    assert "-cmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z'" in text
+    assert "-match '^[0-9a-f]" not in text and "{12}$'" not in text
+
+
+def test_export_skill_shows_the_cut_and_handles_time_and_onedrive():
+    """R52 visibility, I1 (invoke the skill again for a retry), I2 (time by file count), I7 and the minors."""
+    text = SKILLS["session-export"].read_text(encoding="utf-8")
+    for field in ("kept_lines", "total_lines", "last_kept_prompt_time", "human_prompts_after_cut"):
+        assert field in text, field
+    assert "later prompts are not included" in text
+    assert "invoke it again with the Skill tool" in text  # I1
+    assert "30 files a second" in text and "node_modules_files" in text and "npm ci" in text  # I2
+    assert "run_in_background: true" in text
+    assert "cloud_only" in text and "OneDrive uploads a zip saved here" in text  # I7, OneDrive Desktop
+    assert "`missing` ones" in text  # "Nothing proposed" leaves out missing items
+    assert "start a new conversation in the project folder, then import" in text  # I3
+
+
+def test_import_skill_covers_the_final_review_items():
+    text = SKILLS["session-import"].read_text(encoding="utf-8")
+    assert "tail_records" in text and "ignored when comparing" in text  # R52
+    assert "CLAUDE_CODE_SESSION_ID" in text and "Start a new conversation in the project folder" in text  # I3
+    assert "start Claude Code in another folder" not in text
+    assert "cloud_only" in text and "not downloaded yet" in text  # I7
+    assert "--root 'E:\\'" not in text  # the OneDrive Desktop workaround is gone: find skips cloud-only files
+    assert "30 files a second" in text and "If the import was stopped" in text  # I2
+    for code in ("low-disk-space", "todo-other-session:", "launch-folder-unsafe", "launch-folder-unverified",
+                 "home-or-drive-root", "enclosing-repo-unpushed:", "paste-cache-missing:", "unreadable-skipped:"):
+        assert f"`{code}" in text, code
+    assert "ask me to undo it" in text  # undo is something to ask for, not an engine command to type
+    assert "To reverse this import: `undo" not in text
+
+
 # --------------------------------------------------------------------------- preflight
 
 

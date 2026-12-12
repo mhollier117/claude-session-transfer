@@ -35,10 +35,11 @@ secrets if the project folder holds them.
 - **Session ids.** Before a session id goes into any command, check that it is one:
 
   ```powershell
-  $g = [guid]::Empty; [guid]::TryParse('<sid>', [ref]$g) -and ('<sid>' -match '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+  $g = [guid]::Empty; [guid]::TryParse('<sid>', [ref]$g) -and ('<sid>' -cmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z')
   ```
 
-  If that doesn't print `True`, stop and say the session id looks wrong.
+  If that doesn't print `True`, stop and say the session id looks wrong. (`-cmatch` takes lower case only, and
+  `\z` lets no trailing newline through.)
 - **Stop on errors.** When a command answers `"ok": false`, say its `error` in plain words, then stop or offer
   the remedy that step names.
 
@@ -59,12 +60,16 @@ $py = '<python>'; $st = '<SKILL_DIR>\..\..\scripts\st.py'
 
 - Each command prints exactly one JSON object: `{"ok": true, ...}` or `{"ok": false, "error": "...",
   "details": ...}`. Read it even when the exit code is 1.
-- **Timeouts.** The dry run and the export walk the whole project folder, so give the PowerShell tool
-  `timeout: 600000`. If the dry run's total is over 2 GB, run the export with `run_in_background: true` and
-  wait for it to finish.
+- **How long it takes.** The dry run opens every file of the project folder once to check it can be read, at about
+  30 files a second (the antivirus checks each new file): 3,000 files take under 2 minutes, a 40,000-file
+  `node_modules` about 20. A tool call stops after 10 minutes. So:
+  - run the dry run with `run_in_background: true` every time, and wait for its completion notice;
+  - run the export itself with `run_in_background: true` when the dry run's `project.files` + `claude.files` is
+    over 20,000, or the total is over 2 GB. Otherwise give it `timeout: 600000`. (The export is much faster than
+    the dry run: the files were just checked.)
 - **Moved to the background.** If the tool says a command was moved to the background, never start it again.
-  Wait for its completion notice, then read the output file the tool names; for the export, the `Tee-Object`
-  copy works too.
+  Wait for its completion notice, then read the output file the tool names; for the dry run and the export, the
+  `Tee-Object` copy works too.
 - **Long output.** If a read-only command's output comes back cut short, run it again as
   `$r = & $py -I $st <command> ... | ConvertFrom-Json` and print only the parts you need, for example
   `$r.candidates | Select-Object path, kind, size, written | Format-Table -AutoSize | Out-String -Width 400`.
@@ -97,6 +102,12 @@ It prints one line: `{"found": true, "path": "...", "version": "3.x.y"}` or `{"f
   - On "Not now", stop.
 
 ### 2. Pick the session
+
+**Was this skill loaded for this request?** The cut (below) is anchored to the turn in which this export skill was
+invoked. If the user asks for the export again after other work (for example "do the export again" after a
+cancelled export), and this skill was not loaded in the current turn, invoke it again with the Skill tool
+before running any engine command. Otherwise the cut stays at the old request, and everything since is left
+out of the zip. The dry run's `cut` (step 3) shows what was kept, which catches the rest.
 
 ```powershell
 $env:CLAUDE_CODE_SESSION_ID
@@ -137,9 +148,15 @@ own".
 
 ### 3. Preview it (dry run)
 
+Run it with `run_in_background: true`, saving the answer as it prints, and tell the user it checks every file of
+the project folder (about 30 files a second). Wait for the completion notice, then read the saved answer:
+
 ```powershell
-& $py -I $st export --session '<sid>' --dry-run
+& $py -I $st export --session '<sid>' --dry-run | Tee-Object -FilePath "$env:TEMP\session-export-dryrun.json"
 ```
+
+`Get-Content -Raw -LiteralPath "$env:TEMP\session-export-dryrun.json" | ConvertFrom-Json` reads it back; run the
+dry run again only when this step says so.
 
 The answer holds:
 
@@ -148,8 +165,11 @@ The answer holds:
 - `session_imported`: true when this session was installed on this machine by an import (step 4);
 - `project`: `included`, and when it's false, `reason` (`home-or-drive-root`, `launch-folder-missing`,
   `launch-folder-unverified`, `launch-folder-unsafe` or `session-only`). Also `files`, `bytes`, `git_bytes`,
-  `node_modules_bytes`, `venvs`, `reparse_points` and `unreadable`;
+  `node_modules_bytes`, `node_modules_files`, `venvs`, `reparse_points` and `unreadable`;
 - `claude`: `files` and `bytes` of the conversation and its Claude data;
+- `cut`: what the zip's conversation holds: `kept_lines` of `total_lines`, `last_kept_prompt_time` (the newest
+  prompt kept) and `human_prompts_after_cut` (prompts after the one that asked for this export);
+- `cloud_only`: `files` and `bytes` of files in OneDrive that aren't downloaded (the dry run doesn't open them);
 - `repos`: the git repos inside the project (`rel`, `head_branch`, `origin`, `dirty`; `dirty` is null when it
   couldn't be checked);
 - `enclosing_repo`: a larger repo around the folder (`root`, `origin`, `head_branch`, `unpushed`), or null;
@@ -163,6 +183,9 @@ Show the user, plainly:
 
 - the session's title, and the folder it was started in. If `launch_folder` is null, say the folder couldn't be
   verified;
+- what the conversation in the zip holds: "The zip will hold the conversation up to <last_kept_prompt_time>
+  (<kept_lines> of <total_lines> lines)." When `human_prompts_after_cut` is above 0, add "<n> later prompts are not
+  included." (see "Prompts after the cut" below);
 - the project folder: file count and size, with the `.git` and `node_modules` sizes. If it isn't included, say
   why, using the warning table;
 - the conversation and Claude data: file count and size;
@@ -174,13 +197,24 @@ Show the user, plainly:
   in the zip either way;
 - an `enclosing_repo`: "This folder is part of a larger git repo (<origin>, branch <head_branch>). Only this
   folder goes in the zip, not that repo's history.";
+- `cloud_only` with `files` above 0: "<files> files (<bytes>) are in OneDrive and not downloaded to this computer.
+  Exporting downloads them.";
 - every warning, translated.
+
+**Prompts after the cut.** When `human_prompts_after_cut` is above 0, stop before going on. Say: "The zip will hold
+the conversation up to <last_kept_prompt_time>. <n> later prompts are not included." For this session, add: "If
+those are only replies you typed during this export, that's expected. Otherwise the conversation's newest part
+would be missing: ask for the export again in a new message." Ask with AskUserQuestion: "Continue the export" or
+"Stop". On "Stop", stop.
 
 **What to include.** When `project.included` is true, ask with AskUserQuestion, "What should the zip hold?".
 Offer only the options that apply:
 
 - **Everything (Recommended):** the total size; the project folder, its git history and the conversation.
 - **Leave out node_modules** (if `node_modules_bytes` > 0): saves that much. The coworker reinstalls packages.
+  When `node_modules_files` is over 10,000, call it **"Leave out node_modules (rebuild with npm ci)"** and make it
+  the Recommended option instead of Everything: every file costs time on both sides (about 30 files a second
+  on import), so 40,000 files add some 20 minutes, while `npm ci` rebuilds it in a minute or two.
 - **Leave out .git** (if `git_bytes` > 0): saves that much. The files go; the git history stays behind.
 - **Conversation only:** no project folder; only the conversation, its Claude data and the outside files picked
   next.
@@ -253,9 +287,10 @@ the candidates with `written: true` whose `kind` is `file` or `dir`.
   can come through Other.
 - **More than 4:** show a numbered list, then ask with AskUserQuestion: "Take this list" or "Take none of them".
   Changes come through Other or a chat reply (for example "drop 3 and 5, add C:\data\input.csv").
-- **Nothing proposed, but there are candidates:** show the candidates as a numbered list (skip `unsafe-path`
-  ones), then ask "Add any of these?" with "None" and "Yes, I'll say which". Take the numbers or paths from the
-  reply.
+- **Nothing proposed, but there are candidates:** show the candidates as a numbered list, leaving out
+  `unsafe-path` and `missing` ones (a file that no longer exists can't be exported; the export would stop with
+  "unreadable files"). Then ask "Add any of these?" with "None" and "Yes, I'll say which". Take the numbers or
+  paths from the reply. If no candidate is left after that, treat it as no candidates.
 
 Check any path the user adds as above. Turn down a folder that contains the project folder, and explain why: it
 would pack the project a second time, along with everything around it (the export also refuses it, as
@@ -276,6 +311,9 @@ Ask with AskUserQuestion, "Where should the zip go?":
 - **Downloads**, with its path, if there are fewer than 2 options so far.
 
 Other takes a folder, or a full path ending in `.zip`.
+
+When the Desktop (or the folder picked) is inside OneDrive (its path contains `\OneDrive`), say in its option's
+description: "OneDrive uploads a zip saved here to the cloud."
 
 The zip will be about the size of everything included, less what compression saves. Before going on:
 
@@ -308,6 +346,7 @@ On success the answer holds:
 
 - `zip` and `bytes`;
 - `files`;
+- `cut`: as in the dry run;
 - `relocations`: `[{old_abs, new_rel}]`. Each outside item is in the project folder under `new_rel`, such as
   `session-files\scratchpad`;
 - `excluded`: `[{path, reason}]`;
@@ -316,6 +355,9 @@ On success the answer holds:
 Report:
 
 - "Saved <zip> (<size>)."
+- "The zip holds the conversation up to <last_kept_prompt_time> (<kept_lines> of <total_lines> lines)." When
+  `human_prompts_after_cut` is above 0: "<n> later prompts are not included" (your replies during this export
+  count among them).
 - Each outside item: "<old_abs> travels as <new_rel> inside the project folder. On their machine it ends up at
   <their folder>\<new_rel>."
 - What was left out. Group `excluded` by reason and translate it (table at the end). Give counts and a few
@@ -331,7 +373,8 @@ On `"ok": false`:
   - **Try again:** often it's a file that was being written at that moment, sometimes by Claude Code itself.
   - **Leave them out:** run the same command with `--skip-unreadable`.
   - **Cancel.**
-- **`ExportError: cannot write the zip`:** the drive is full, read-only or was removed. Go back to step 5.
+- **`ExportError: cannot write the zip`:** `details` says why in plain words (the drive isn't there, the folder
+  can't be created, access is denied, the disk is full). Say it, then go back to step 5.
 - **`ExportError: verification failed`:** the zip didn't check out after writing and was deleted. Try again,
   perhaps on another drive.
 - **`ExportError: session not found`** or **`nothing to export`:** say so. There's nothing to pack.
@@ -345,6 +388,9 @@ Tell the user:
   `/session-transfer:session-import`, or ask Claude to import a session zip.
 - If you keep working in this session here, their version can't replace yours when it comes back. It arrives as a
   separate copy. To swap versions cleanly, stop working on it here until it returns.
+- To bring a returned session back, start a new conversation in the project folder, then import. Importing from
+  inside this conversation doesn't work: the import request itself would count as new work here, so it would
+  arrive as a separate copy.
 
 ## Warnings and reasons, in plain words
 
