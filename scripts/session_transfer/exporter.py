@@ -206,7 +206,9 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
 
     launch = Path(cwd)
     exists = is_safe_local_folder(cwd)
-    memory_root = gitops.memory_root(launch) if exists else launch
+    # R48c: git's answers about the launch folder's repos are checked against a Python walk; when they
+    # name another repo or leave this machine they are ignored (warning "git-redirect-ignored:<rel>").
+    memory_root = gitops.memory_root(launch, warnings) if exists else launch
     memory_dir = None
     memory_folder_name = encode_folder_name(str(memory_root))
     for folder in (encode_folder_name(str(memory_root)), encode_folder_name(cwd)):
@@ -214,7 +216,7 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
             memory_dir, memory_folder_name = projects / folder / "memory", folder
             break
 
-    enclosing = gitops.enclosing_repo(launch) if exists else None
+    enclosing = gitops.enclosing_repo(launch, warnings) if exists else None
     if enclosing and enclosing.get("unpushed"):
         warnings.append(f"enclosing-repo-unpushed:{enclosing['unpushed']}")
 
@@ -228,7 +230,7 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
         included, reason = False, "session-only"
     else:
         included, reason = True, None
-    repos = gitops.find_repos(launch) if included else []
+    repos = gitops.find_repos(launch, warnings) if included else []  # R48b: "git-dirty-unknown:<rel>" too
 
     return _Ctx(sid=sid, loc=loc, launch=launch, launch_str=cwd, launch_unverified=None, cut_mode=mode, cut=cut,
                 title=title, memory_root=memory_root, memory_dir=memory_dir, memory_folder_name=memory_folder_name,

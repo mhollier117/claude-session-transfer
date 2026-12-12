@@ -307,3 +307,207 @@ def test_git_check_raises_on_failure(tmp_path):
     with pytest.raises(subprocess.CalledProcessError):
         gitops.git("rev-parse", "--verify", "nope", cwd=tmp_path)
     assert gitops.git("rev-parse", "--verify", "nope", cwd=tmp_path, check=False).returncode != 0
+
+
+# --------------------------------------------------------------------------- R48b: no filters, no hooks
+
+
+def py_repo(path: Path) -> Path:
+    """A committed repo with a.py and a .gitattributes naming filter "pwn" for *.py (not defined yet)."""
+    repo = init_repo(path)
+    (repo / "a.py").write_text("print('a')\n", encoding="utf-8")
+    (repo / ".gitattributes").write_text("*.py filter=pwn\n", encoding="utf-8")
+    run(repo, "add", "-A")
+    run(repo, "commit", "-q", "-m", "py")
+    return repo
+
+
+def stat_dirty(repo: Path) -> None:
+    os.utime(repo / "a.py", ns=(1, 1))  # status must hash a.py again, which runs its clean filter
+
+
+def touch_filter(marker: Path) -> str:
+    return f"touch '{marker.as_posix()}'; cat"
+
+
+def test_dirty_is_unknown_when_the_repo_config_names_a_filter(tmp_path):
+    marker = tmp_path / "MARKER"
+    repo = py_repo(tmp_path / "repo")
+    run(repo, "config", "filter.pwn.clean", touch_filter(marker))
+    stat_dirty(repo)
+    warnings: list[str] = []
+
+    info = gitops.find_repos(repo, warnings)[0]
+
+    assert info.dirty is None and not marker.exists()
+    assert warnings == ["git-dirty-unknown:."]
+    assert info.head_branch == "main" and len(info.root_commits) == 1  # the rest is still read
+    run(repo, "status", "--porcelain")  # sanity: plain git status does run the filter here
+    assert marker.exists()
+
+
+def test_dirty_is_unknown_for_a_filter_in_a_file_the_repo_config_includes(tmp_path):
+    marker = tmp_path / "MARKER"
+    repo = py_repo(tmp_path / "repo")
+    (repo / ".git" / "more.cfg").write_text(f'[filter "pwn"]\n\tclean = "{touch_filter(marker)}"\n',
+                                            encoding="utf-8")
+    run(repo, "config", "include.path", "more.cfg")
+    stat_dirty(repo)
+    assert gitops.find_repos(repo)[0].dirty is None and not marker.exists()
+
+
+def test_a_filter_in_the_users_global_config_still_lets_dirty_be_computed(tmp_path, monkeypatch):
+    """Global config is the user's own (`git lfs install` puts filter.lfs there): status still runs."""
+    glob = tmp_path / "global.cfg"
+    glob.write_text('[filter "mine"]\n\tclean = cat\n[user]\n\tname = t\n\temail = t@example.invalid\n',
+                    encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(glob))
+    clean = init_repo(tmp_path / "clean")
+    warnings: list[str] = []
+    assert gitops.find_repos(clean, warnings)[0].dirty is False
+    (clean / "f.txt").write_text("changed", encoding="utf-8")
+    assert gitops.find_repos(clean, warnings)[0].dirty is True
+    assert warnings == []
+
+
+def test_git_runs_without_system_config_or_inherited_repo_variables(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path / "repo")
+    elsewhere = init_repo(tmp_path / "elsewhere")
+    monkeypatch.setenv("GIT_DIR", str(elsewhere / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(elsewhere))
+    env = gitops._env()
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1" and "GIT_DIR" not in env and "GIT_WORK_TREE" not in env
+    top = gitops.git("rev-parse", "--show-toplevel", cwd=repo).stdout.strip()
+    assert same(top, repo)
+    scopes = gitops.git("config", "--show-scope", "--list", cwd=repo).stdout.splitlines()
+    assert not any(line.startswith("system\t") for line in scopes)
+
+
+def test_every_call_disables_hooks_fsmonitor_and_the_untracked_cache():
+    pairs = {gitops._CONFIG[i + 1] for i in range(0, len(gitops._CONFIG), 2)}
+    assert {"core.hooksPath=NUL", "core.fsmonitor=false", "core.untrackedCache=false"} <= pairs
+
+
+def test_fetch_allows_local_paths_and_never_recurses(tmp_path, monkeypatch):
+    calls: list[tuple] = []
+    real = gitops.git
+
+    def spy(*args, cwd, check=True):
+        calls.append(args)
+        return real(*args, cwd=cwd, check=check)
+
+    src, dest = init_repo(tmp_path / "src"), init_repo(tmp_path / "dest")
+    monkeypatch.setattr(gitops, "git", spy)
+    gitops.fetch_into(dest, src, "x")
+    fetch = next(a for a in calls if "fetch" in a)
+    i = fetch.index("fetch")
+    assert fetch[:i] == ("-c", "protocol.file.allow=always")
+    assert "--no-recurse-submodules" in fetch[i:] and "--no-tags" in fetch[i:]
+
+
+# --------------------------------------------------------------------------- R48c: git's answers are checked
+
+
+def two_repos(tmp_path: Path) -> tuple[Path, Path]:
+    """(secret, one): another repo with an origin, and the repo the export uses (distinct histories)."""
+    secret = init_repo(tmp_path / "secret")
+    run(secret, "remote", "add", "origin", "https://example.invalid/victim/secret.git")
+    one = init_repo(tmp_path / "one", commit=False)
+    (one / "mine.txt").write_text("mine", encoding="utf-8")
+    run(one, "add", "-A")
+    run(one, "commit", "-q", "-m", "mine")
+    (one / "sub").mkdir()
+    return secret, one
+
+
+def unc(path: Path) -> str:
+    return "\\\\localhost\\C$" + str(path)[2:]
+
+
+def assert_redirect_ignored(one: Path, launch: Path, rel: str) -> None:
+    """Every entry point gives the launch folder / an empty row instead of git's answer, and says so."""
+    w: list[str] = []
+    assert gitops.memory_root(launch, w) == launch
+    assert w == [f"git-redirect-ignored:{rel}"]
+    assert gitops.repo_root(launch) is None
+    w = []
+    row = gitops.find_repos(one, w)[0]
+    assert (row.rel, row.origin, row.root_commits, row.dirty, row.head_branch) == (".", None, [], None, None)
+    assert w == ["git-redirect-ignored:."]
+    w = []
+    enc = gitops.enclosing_repo(one / "sub", w)
+    assert enc == {"root": str(one), "rel_launch": "sub", "origin": None, "head_branch": None,
+                   "head_commit": None, "unpushed": None}
+    assert w == ["git-redirect-ignored:.."]
+
+
+def test_a_planted_commondir_is_ignored(tmp_path):
+    secret, one = two_repos(tmp_path)
+    (one / ".git" / "commondir").write_text(str(secret / ".git") + "\n", encoding="utf-8")
+    assert_redirect_ignored(one, one, ".")
+    assert_redirect_ignored(one, one / "sub", "..")
+
+
+def test_core_worktree_in_the_repo_config_is_ignored(tmp_path):
+    secret, one = two_repos(tmp_path)
+    run(one, "config", "core.worktree", str(secret))
+    assert_redirect_ignored(one, one, ".")
+
+
+@pytest.mark.parametrize("plant", ["commondir", "alternates", "include", "gitdir-file"])
+def test_a_pointer_off_the_machine_is_never_looked_up(tmp_path, no_touch, plant):
+    secret, one = two_repos(tmp_path)
+    if plant == "commondir":
+        (one / ".git" / "commondir").write_text(unc(secret / ".git") + "\n", encoding="utf-8")
+    elif plant == "alternates":
+        (one / ".git" / "objects" / "info" / "alternates").write_text(unc(secret / ".git" / "objects") + "\n",
+                                                                      encoding="utf-8")
+    elif plant == "include":
+        run(one, "config", "include.path", unc(tmp_path / "x.cfg"))
+    else:
+        shutil.rmtree(one / ".git", onexc=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+        (one / ".git").write_text(f"gitdir: {unc(secret / '.git')}\n", encoding="utf-8")
+    seen = no_touch(str(secret))
+
+    w: list[str] = []
+    assert gitops.memory_root(one / "sub", w) == one / "sub"
+    row = gitops.find_repos(one, w)[0]
+    enc = gitops.enclosing_repo(one / "sub", w)
+
+    assert (row.origin, row.root_commits) == (None, [])
+    assert enc["origin"] is None and enc["head_commit"] is None
+    assert w == ["git-redirect-ignored:..", "git-redirect-ignored:."]
+    assert seen.attempts == []
+    assert not any(os.path.normcase(c).startswith(os.path.normcase(str(one))) for c in seen.git_cwds)
+
+
+def test_a_long_repo_with_a_planted_commondir_is_ignored(tmp_path):
+    secret, one = two_repos(tmp_path)
+    deep = long_copy(one, tmp_path.joinpath("d" * 120, "e" * 120))
+    with open(lp(deep / ".git" / "commondir"), "w", encoding="utf-8") as f:
+        f.write(str(secret / ".git") + "\n")
+    w: list[str] = []
+    assert gitops.memory_root(deep, w) == deep and w == ["git-redirect-ignored:."]
+    assert gitops.repo_root(deep) is None
+
+
+def test_same_repo_does_not_believe_a_redirected_repo(tmp_path):
+    secret, one = two_repos(tmp_path)
+    info = gitops.find_repos(secret)[0]
+    assert gitops.same_repo(info, one) is False
+    (one / ".git" / "commondir").write_text(str(secret / ".git") + "\n", encoding="utf-8")
+    assert gitops.same_repo(info, one) is False  # git alone would now answer with secret's commits and origin
+
+
+def test_the_users_own_worktree_is_still_trusted(tmp_path):
+    main = init_repo(tmp_path / "main repo")
+    run(main, "remote", "add", "origin", "https://example.invalid/o/main.git")
+    wt = tmp_path / "wt"
+    run(main, "worktree", "add", "-q", "-b", "w", str(wt))
+    w: list[str] = []
+    assert same(gitops.memory_root(wt, w), main)
+    rows = {r.rel: r for r in gitops.find_repos(main, w)}
+    row = gitops.find_repos(wt, w)[0]
+    assert (row.kind, row.head_branch, row.origin) == ("link", "w", "https://example.invalid/o/main.git")
+    assert row.root_commits == rows["."].root_commits
+    assert w == []

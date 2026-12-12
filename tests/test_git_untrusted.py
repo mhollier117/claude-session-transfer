@@ -211,3 +211,62 @@ def test_fetch_reads_only_the_zips_own_refs(machine, tmp_path):
     assert sorted(g["refs"]) == ["refs/remotes/import-a/main"]
     assert git(dest, "rev-parse", "refs/remotes/import-a/main") == git(launch, "rev-parse", "main")
 
+
+# --------------------------------------------------------------------------- R48b/R48c: a .git never sanitised
+
+
+def own_repo(env, tmp_path: Path, attack: str, secret: Path, marker: Path) -> tuple[Path, str]:
+    """The importer's own repo (never imported, so never sanitised) with the probe planted in it."""
+    one = canonical_path(init_repo(tmp_path / "b" / "work" / "one", content="mine"))
+    write(one / "a.py", "print('a')\n")
+    write(one / ".gitattributes", "*.py filter=pwn\n")
+    git(one, "add", "-A")
+    git(one, "commit", "-q", "-m", "py")
+    root = git(one, "rev-list", "--max-parents=0", "HEAD")
+    for name, data in attack_files(attack, (one / ".git" / "config").read_bytes(), secret, marker).items():
+        if not name.startswith("../"):
+            (one / ".git" / name).write_bytes(data)
+    os.utime(one / "a.py", ns=(1, 1))  # stat-dirty: a status would hash a.py, running its clean filter
+    make_session(env, one, SID)
+    return one, root
+
+
+@pytest.mark.parametrize("attack", ["commondir", "worktree", "unc"])
+def test_export_of_a_repo_with_a_planted_redirect_leaks_nothing(machine, tmp_path, no_touch, attack):
+    b = machine("b")
+    secret, secret_root = victim(b, tmp_path)
+    one, own_root = own_repo(b, tmp_path, attack, secret, tmp_path / "MARKER")
+    seen = no_touch(str(secret))
+
+    dry = export_dry_run(b, ExportOptions(session_id=SID))
+    out = run_export(b, ExportOptions(session_id=SID, out=tmp_path / "zips" / "back.zip"))
+
+    assert seen.attempts == []
+    assert "git-redirect-ignored:." in dry["warnings"] and "git-redirect-ignored:." in out["warnings"]
+    assert dry["session"]["memory_folder"] is None and dry["enclosing_repo"] is None
+    with zipfile.ZipFile(out["zip"]) as zf:
+        m, names = json.loads(zf.read("manifest.json")), zf.namelist()
+    no_leak(m, one, secret, secret_root, own_root, names)
+    row = m["git"]["repos"][0]
+    assert (row["rel"], row["root_commits"], row["dirty"]) == (".", [], None)
+    if attack == "unc":  # git never ran in the repo, so it never followed the share either
+        assert not any(os.path.normcase(c).startswith(os.path.normcase(str(one))) for c in seen.git_cwds)
+
+
+def test_export_of_a_repo_whose_config_names_a_filter_runs_nothing(machine, tmp_path):
+    b, c = machine("b"), machine("c")
+    secret, _ = victim(b, tmp_path)
+    marker = tmp_path / "MARKER"
+    one, own_root = own_repo(b, tmp_path, "filter", secret, marker)
+
+    dry = export_dry_run(b, ExportOptions(session_id=SID))
+    assert not marker.exists()  # probe_h_filter2: the dry run alone ran it
+    out = run_export(b, ExportOptions(session_id=SID, out=tmp_path / "zips" / "back.zip"))
+
+    assert not marker.exists()
+    assert "git-dirty-unknown:." in dry["warnings"] and "git-dirty-unknown:." in out["warnings"]
+    assert not any(w.startswith("git-redirect-ignored") for w in out["warnings"])
+    row = json.loads(zipfile.ZipFile(out["zip"]).read("manifest.json"))["git"]["repos"][0]
+    assert (row["dirty"], row["root_commits"], row["head_branch"]) == (None, [own_root], "main")
+    # The plan passes "unknown" on: it never turns into "clean".
+    assert build_plan(c, Path(out["zip"]), tmp_path / "c" / "work" / "one").git_actions[0]["dirty"] is None

@@ -439,8 +439,10 @@ def _git_actions(src: _Source, zip_path: Path, dest: Path, label: str, private: 
                 action = "fetch" if gitops.same_repo(r, base) else "skip-different"
         else:
             action = "install"
+        dirty = r.get("dirty")  # R48b: None ("could not be told") stays None, never "clean"
         d = {"rel": rel, "action": action, "target": base / ".git", "kind": r["kind"], "included": included,
-             "head_branch": r.get("head_branch"), "origin": r.get("origin"), "dirty": r.get("dirty") is True}
+             "head_branch": r.get("head_branch"), "origin": r.get("origin"),
+             "dirty": dirty if isinstance(dirty, bool) else None}
         if action in ("install", "fetch"):
             folded = prefix.casefold()
             members = [f["path"] for f in src.files if f["path"].casefold().startswith(folded)]
@@ -464,19 +466,20 @@ def _git_actions(src: _Source, zip_path: Path, dest: Path, label: str, private: 
     return actions, sorted(hooks)
 
 
-def _memory_root(dest: Path) -> Path:
+def _memory_root(dest: Path, warnings: list[str]) -> Path:
     """gitops.memory_root as it will be once dest exists (no root .git installed there)."""
     if os.path.isdir(lp(dest)):
-        return gitops.memory_root(dest)
+        return gitops.memory_root(dest, warnings)
     anc = dest.parent
     while not os.path.isdir(lp(anc)):
         if anc.parent == anc:
             return dest
         anc = anc.parent
-    # dest will be created below anc: inside anc's repo, if anc is in one.
+    # dest will be created below anc: inside anc's repo, if anc is in one (and git's answer about it can
+    # be trusted, R48c; otherwise dest is its own memory root, as memory_root falls back to the launch folder).
     if gitops.repo_root(anc) is None:
         return dest
-    return gitops.memory_root(anc)
+    return gitops.memory_root(anc, warnings)
 
 
 # --------------------------------------------------------------------------- path map
@@ -813,7 +816,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     if any(g["rel"] == "." and g["action"] == "install" for g in git_actions):
         memory_root = dest
     else:
-        memory_root = _memory_root(dest)
+        memory_root = _memory_root(dest, warnings)
     memory_dir = env.claude_dir / "projects" / encode_folder_name(str(memory_root)) / "memory"
 
     # The session folder of the copy this import makes, or of the earlier one it stands in for.
