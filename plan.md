@@ -15,14 +15,17 @@ A Claude Code plugin that hands a session to a coworker as one zip: a stdlib-onl
 
 - All plan tasks done (1 to 15, with 9b and 13b to 13e added during the build), the final whole-branch review
   (Fable: "ready with fixes"), and its fix wave: C1 (export cut for background sessions, R52), I1 to I8 and the
-  minor items. Tests pass on 3.14 and 3.12, and the real-data tests pass. The real-CLI end-to-end run
-  (`tests/e2e/run_e2e.py`) last passed at 6ac3f92, before the fix wave (which was not allowed to run `claude`);
-  re-run it alongside the live walkthrough.
-- **Release state:** release candidate on `build/session-transfer`, not merged and not pushed by the fix wave.
-- **Last gate (C2):** the plugin and both skills have never been run live. The controller does that with the
-  user: install the plugin from a local copy of the branch, export a session, import it on a fake second
-  machine or folder, round-trip it back.
+  minor items. Tests pass on 3.14 and 3.12 (941 passed, 5 skipped), and the real-data tests pass. A Fable
+  re-review of the fix wave approved every item ("ready to release pending the live walkthrough"); its two
+  skill-wording notes are fixed (a09e012). The real-CLI end-to-end run passed 40/40 again at 53739e1.
+- **Release state:** release candidate on `build/session-transfer`, pushed; not merged to `main`.
+- **Last gate (C2), needs the user:** the plugin and both skills have never been run live. Install the plugin
+  from a local copy of the branch, export a session through the skill, import it in another folder, resume,
+  `/rewind`, continue, export back, import as replace, undo. Watch especially: the dry run always runs in the
+  background; the stop-and-ask when prompts come after the cut; the refusal to import a zip of the running
+  session; the skill is not re-invoked for a completion notice.
 - Then: merge to `main` (the GitHub marketplace install reads `main`), push, update `.claude-project`.
+- Every decision made on the user's behalf during the build: `docs/rulings.md`.
 
 ## Run the tests
 
