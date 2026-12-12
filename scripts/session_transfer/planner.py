@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import uuid
 from dataclasses import dataclass, field
@@ -57,6 +58,7 @@ _INDEX = "memory.md"
 _CHUNK = 1024 * 1024
 _FOLDER_NAME_RE = re.compile(r"[A-Za-z0-9-]+")  # what encode_folder_name produces
 _DRIVE_ROOT_RE = re.compile(r"[a-z]:")  # a normcased drive root without its backslash
+_DRIVE_ROOT_TEXT = re.compile(r"[A-Za-z]:[\\/]*")  # a drive root as a manifest writes it: C:\, C:/ or C:
 # Ruling R22: project files that can make Claude Code run something for the importer later.
 _EXEC_FILES = frozenset({".mcp.json"})
 _EXEC_CLAUDE_FILES = frozenset({"settings.json", "settings.local.json"})
@@ -141,6 +143,11 @@ class ImportPlan:
     # copy its export tail left out of the comparison (0 if the note's export prompt is not in that copy).
     # None when no note was used (no existing copy, no note, or an earlier copy of this zip stands in).
     tail_records: int | None = None
+    # Disk space (final review): every byte the import writes (the staging copy of the whole zip, the project
+    # files and git, the Claude data), and per volume what lands there and its free space (disk_needs). Warning
+    # "low-disk-space" when a volume has less free than its bytes plus 10%.
+    write_bytes: int = 0
+    volumes: list[dict] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- manifest
@@ -513,7 +520,9 @@ def _pairs(src: _Source, env: Env, dest: Path, target_project_dir: Path, memory_
     pairs.append((str(old_projects / src.folder_name), str(target_project_dir)))
     pairs.append((str(old_projects / src.memory_folder_name), str(memory_dir.parent)))
     pairs.append((src.old_claude, str(env.claude_dir)))
-    if src.launch is not None:  # R45: a session-only zip without a launch folder has no such pair
+    # R45: a session-only zip without a launch folder has no such pair. Nor has a drive-root launch folder
+    # (final review): C:\ -> dest would rewrite every C:\ path in the session.
+    if src.launch is not None and not _DRIVE_ROOT_TEXT.fullmatch(src.launch):
         pairs.append((src.launch, str(dest)))
     pairs.append((src.old_home, str(env.home)))
     return pairs
@@ -747,6 +756,47 @@ def _mcp(manifest: dict) -> list[str]:
     return [s for s in servers if isinstance(s, str) and s] if isinstance(servers, list) else []
 
 
+_DISK_MARGIN = 1.1  # final review: warn when a volume's free space is below what lands there plus 10%
+
+
+def _nearest_folder(p: Path) -> Path | None:
+    """p, or its nearest ancestor that is an existing folder (dest may not exist yet); None if none does."""
+    while not os.path.isdir(lp(p)):
+        if p.parent == p:
+            return None
+        p = p.parent
+    return p
+
+
+def disk_needs(needs: list[tuple[Path, int]]) -> tuple[list[dict], bool]:
+    """Ruling (final review), the import's disk space: needs lists (where bytes are written, how many). Bytes
+    landing on one volume (the same st_dev, so a folder mounted from another volume counts there) are added up
+    and compared with that volume's free space (shutil.disk_usage). Returns ([{volume, write_bytes, free_bytes}]
+    in first-seen order, whether any volume has less free than its bytes plus 10%). A volume whose free space
+    cannot be read has free_bytes None and never counts as short."""
+    volumes: dict[int, dict] = {}
+    for where, n in needs:
+        folder = _nearest_folder(Path(where))
+        if folder is None:
+            continue
+        try:
+            dev = os.stat(lp(folder)).st_dev
+        except OSError:
+            continue
+        v = volumes.get(dev)
+        if v is None:
+            try:
+                free: int | None = shutil.disk_usage(lp(folder)).free
+            except (OSError, ValueError):
+                free = None
+            v = volumes[dev] = {"volume": os.path.splitdrive(str(folder))[0] or str(folder), "write_bytes": 0,
+                                "free_bytes": free}
+        v["write_bytes"] += n
+    rows = list(volumes.values())
+    low = any(v["free_bytes"] is not None and v["free_bytes"] < v["write_bytes"] * _DISK_MARGIN for v in rows)
+    return rows, low
+
+
 def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "auto",
                label: str | None = None, new_sid: str | None = None) -> ImportPlan:
     """Validate the zip and decide every action of the import. Writes nothing (spec 6.4).
@@ -863,7 +913,24 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     if prior is not None:
         warnings.append(f"already-imported-as:{prior.sid}")
 
+    # Disk space (final review): the zip is extracted to staging whole, then the project files and git go to
+    # dest and the session's Claude data (or only the memory) to the Claude dir.
+    files = src.files
+    project_bytes = sum(x["size"] for x in project_actions if x["action"] in ("write", "incoming"))
+    for g in git_actions:
+        if g["action"] == "install":
+            pre = g["arc_prefix"].casefold()
+            project_bytes += sum(f["size"] for f in files if f["path"].casefold().startswith(pre))
+    if session_action in ("install", "replace", "copy"):
+        claude_bytes = sum(f["size"] for f in files if f["kind"] == "claude")
+    else:
+        claude_bytes = sum(x["size"] for x in memory_actions if x["action"] in ("write", "incoming", "merge-index"))
+    staging_bytes = sum(f["size"] for f in files)
     import_id = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+    volumes, low = disk_needs([(dest, project_bytes), (env.claude_dir, claude_bytes),
+                               (env.staging_root / import_id, staging_bytes)])
+    if low:
+        warnings.append("low-disk-space")
     return ImportPlan(
         manifest=manifest, dest=dest, staging=env.staging_root / import_id, label=label,
         status=status, existing=existing, live=live, sid=sid, new_sid=new_sid,
@@ -873,7 +940,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         session_mode=session_mode, session_action=session_action, memory_root=memory_root,
         compared=compared, incoming_only=incoming_only, existing_only=existing_only,
         venvs=venvs, mcp_servers_used=mcp, executable_config=executable, zip_identity=identity, prior=prior,
-        tail_records=tail_records,
+        tail_records=tail_records, write_bytes=project_bytes + claude_bytes + staging_bytes, volumes=volumes,
     )
 
 
@@ -961,6 +1028,9 @@ def plan_to_dict(plan: ImportPlan) -> dict:
         },
         "venvs": list(plan.venvs),
         "mcp_servers_used": list(plan.mcp_servers_used),
+        "files": len(m["files"]),  # I2: the import handles about 30 files a second; the skill picks the background
+        "claude_files": sum(1 for f in m["files"] if f.get("kind") == "claude"),
+        "disk": {"write_bytes": plan.write_bytes, "volumes": [dict(v) for v in plan.volumes]},
         "pathmap_pairs": [[old, new] for old, new in plan.pathmap_pairs],
         "warnings": list(plan.warnings),
     }

@@ -45,6 +45,7 @@ class TreeStats:
     bytes: int = 0
     git_bytes: int = 0
     node_modules_bytes: int = 0
+    node_modules_files: int = 0  # I2: a large node_modules (over 10,000 files) is best left out and rebuilt
     venvs: list[str] = field(default_factory=list)
     reparse_points: list[str] = field(default_factory=list)
     unreadable: list[str] = field(default_factory=list)  # relative to the walked root
@@ -212,8 +213,9 @@ def _is_link(e: os.DirEntry) -> bool:
     return bool(attrs & _REPARSE_POINT and getattr(st, "st_reparse_tag", 0) & _NAME_SURROGATE)
 
 
-def tree_size(root: str) -> int:
-    total = 0
+def tree_size(root: str) -> tuple[int, int]:
+    """(bytes, files) below root, from the directory listing only (nothing is opened)."""
+    total = files = 0
     stack = [root]
     while stack:
         d = stack.pop()
@@ -227,11 +229,12 @@ def tree_size(root: str) -> int:
                             stack.append(os.path.join(d, e.name))
                         elif e.is_file(follow_symlinks=False):
                             total += e.stat(follow_symlinks=False).st_size
+                            files += 1
                     except OSError:
                         pass
         except OSError:
             pass
-    return total
+    return total, files
 
 
 def readable(path: str) -> bool:
@@ -311,6 +314,7 @@ class Collector:
             stats.git_bytes += size
         if in_nm:
             stats.node_modules_bytes += size
+            stats.node_modules_files += 1
         return True
 
     # ------------------------------------------------------------------ walk
@@ -324,11 +328,12 @@ class Collector:
         if (is_git and self.no_git) or (is_nm and self.no_node_modules):
             self.exclude(arc, "no-git" if is_git else "no-node-modules")
             if self.measure:
-                n = tree_size(path)
+                n, count = tree_size(path)
                 if is_git or in_git:
                     stats.git_bytes += n
                 if is_nm or in_nm:
                     stats.node_modules_bytes += n
+                    stats.node_modules_files += count
             return None
         return in_git or is_git, in_nm or is_nm
 

@@ -88,6 +88,9 @@ def _env() -> dict[str, str]:
     env["GIT_TERMINAL_PROMPT"] = "0"  # never block on a credential prompt
     env["GIT_ASKPASS"] = ""
     env["LC_ALL"] = "C"  # same output format on every machine
+    # Final review: `status` refreshes and rewrites the index when it can take index.lock. On the exporter's own
+    # repo that lock can collide with the user's git (or an IDE) running at the same moment; never take it.
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     # Ruling R49 (reversing that part of R48b): the system and global config are left on. Git for
     # Windows installs the system config and the administrator controls it; its core.autocrlf=true and
     # other machine defaults are what makes `dirty` right. Only repo-local config can come from a zip.

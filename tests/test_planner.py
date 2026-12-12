@@ -960,6 +960,66 @@ def test_plan_pairs_order_and_relocations(machine, tmp_path):
     assert not any(old.endswith(SID) for old, _new in plan.pathmap_pairs)
 
 
+def test_plan_reports_disk_space_and_warns_when_short(machine, tmp_path, monkeypatch):
+    """Final review: the plan reports every byte the import writes (the staging copy of the whole zip, the project
+    files, the Claude data) per volume with its free space, and warns low-disk-space below that plus 10%. dest
+    need not exist yet: its nearest existing folder decides the volume."""
+    import collections
+    from session_transfer import planner as planner_mod
+
+    a, b = machine("a"), machine("b")
+    make_session(a, project(tmp_path), SID)
+    z = export_zip(a, tmp_path)
+    files = manifest_of(z)["files"]
+    total = sum(f["size"] for f in files)
+    dest = tmp_path / "b" / "work" / "new"
+
+    plan = build_plan(b, z, dest)
+    assert plan.write_bytes == 2 * total  # staging (all of it), then project + Claude data (all of it, as new)
+    [volume] = plan.volumes  # tmp holds dest, the Claude dir and staging
+    assert (volume["volume"], volume["write_bytes"]) == (tmp_path.drive, 2 * total) and volume["free_bytes"] > 0
+    assert "low-disk-space" not in plan.warnings
+    d = plan_to_dict(plan)
+    assert d["disk"] == {"write_bytes": 2 * total, "volumes": [volume]}
+    assert (d["files"], d["claude_files"]) == (len(files), sum(1 for f in files if f["kind"] == "claude"))
+
+    usage = collections.namedtuple("usage", "total used free")
+    monkeypatch.setattr(planner_mod.shutil, "disk_usage", lambda p: usage(10**12, 0, int(2 * total * 1.05)))
+    assert "low-disk-space" in build_plan(b, z, dest).warnings
+    monkeypatch.setattr(planner_mod.shutil, "disk_usage", lambda p: usage(10**12, 0, int(2 * total * 1.2)))
+    assert "low-disk-space" not in build_plan(b, z, dest).warnings
+
+
+def test_disk_needs_adds_up_per_volume(tmp_path, monkeypatch):
+    """Bytes for folders on one volume are added up; a volume whose free space cannot be read is never short."""
+    from session_transfer.planner import disk_needs
+    rows, low = disk_needs([(tmp_path / "x", 5), (tmp_path / "missing" / "deeper", 7)])
+    assert len(rows) == 1 and rows[0]["write_bytes"] == 12 and low is False
+    from session_transfer import planner as planner_mod
+
+    def unreadable(p):
+        raise OSError(21, "not ready")
+
+    monkeypatch.setattr(planner_mod.shutil, "disk_usage", unreadable)
+    rows, low = disk_needs([(tmp_path, 10**18)])
+    assert rows[0]["free_bytes"] is None and low is False
+
+
+@pytest.mark.parametrize("root", ["C:\\", "C:/", "c:"])
+def test_plan_has_no_pair_for_a_drive_root_launch_folder(machine, tmp_path, root):
+    """Final review: a session started at a drive root (a session-only zip) would get the pair C:\\ -> dest,
+    which rewrites every C:\\ path in the session. That pair is left out; the home pair still maps home."""
+    a, b = machine("a"), machine("b")
+    make_session(a, project(tmp_path), SID)
+    z = with_manifest(export_zip(a, tmp_path), tmp_path / "zips" / "root.zip",
+                      lambda m: m["source"].update(launch_folder=root))
+    plan = build_plan(b, z, tmp_path / "b" / "work" / "proj")
+    assert not any(old == root for old, _new in plan.pathmap_pairs)
+    # The memory, project-folder, memory-folder, Claude-dir and home pairs; no launch-folder pair.
+    assert len(plan.pathmap_pairs) == 5 and plan.pathmap_pairs[-1] == (str(a.home), str(b.home))
+    assert PathMap(plan.pathmap_pairs).map_text("C:\\tools\\x.exe") == "C:\\tools\\x.exe"
+
+
 def test_plan_memory_pair_for_own_memory_root(machine, tmp_path):
     """Ruling R20: the launch folder was its own memory root (folder_name == memory_folder_name) and
     the new memory root is a repo above dest. Pair 3 would send old memory paths to

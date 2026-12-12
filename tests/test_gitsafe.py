@@ -204,6 +204,7 @@ ALLOWED_CONFIG = """\
 [extensions]
 \tobjectFormat = sha1
 \trefStorage = files
+\tpartialClone = origin
 [remote "origin"]
 \turl = https://example.invalid/o/r.git
 \tpushurl = git@example.invalid:o/r.git
@@ -211,6 +212,8 @@ ALLOWED_CONFIG = """\
 \tfetch = +refs/tags/*:refs/tags/*
 \ttagOpt = --no-tags
 \tprune = true
+\tpromisor = true
+\tpartialCloneFilter = blob:none
 [branch "main"]
 \tremote = origin
 \tmerge = refs/heads/main
@@ -453,3 +456,26 @@ def test_a_sanitised_repo_still_works(tmp_path):
     assert git(install, "config", "remote.origin.url") == "https://example.invalid/o/r.git"
     assert git(install, "config", "branch.main.merge") == "refs/heads/main"
     assert not marker.exists()
+
+
+def test_a_sanitised_partial_clone_still_fetches_what_it_lacks(tmp_path):
+    """Final review: a partial clone (git clone --filter) names its promisor remote in remote.<name>.promisor and
+    partialCloneFilter (Git 2.56 writes these; older versions also extensions.partialClone, kept by
+    test_every_allowed_key_is_kept). They run nothing; dropped, git takes the missing blobs for corruption and the
+    installed repo breaks."""
+    src = tmp_path / "src"
+    src.mkdir()
+    git(src, "init", "-q", "-b", "main")
+    write(src / "a.txt", "alpha\n")
+    git(src, "add", "-A")
+    git(src, "commit", "-q", "-m", "one")
+    git(src, "config", "uploadpack.allowFilter", "true")
+    git(tmp_path, "clone", "-q", "--filter=blob:none", "--no-checkout", f"file:///{src.as_posix()}", "partial")
+    install = tmp_path / "install"
+    shutil.copytree(tmp_path / "partial", install)
+
+    report = gitsafe.sanitize_git_dir(install / ".git")
+
+    assert report["dropped_config_keys"] == []
+    assert git(install, "config", "remote.origin.promisor") == "true"
+    assert git(install, "-c", "protocol.file.allow=always", "show", "HEAD:a.txt") == "alpha"  # fetched on demand

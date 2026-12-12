@@ -383,6 +383,19 @@ def test_git_runs_without_inherited_repo_variables(tmp_path, monkeypatch):
     assert same(top, repo)
 
 
+def test_status_never_rewrites_the_index(tmp_path):
+    """Final review: `dirty` runs `git status` on the exporter's own repo. Without GIT_OPTIONAL_LOCKS=0 status takes
+    index.lock and rewrites a stale index, which can collide with the user's git running at the same moment."""
+    repo = init_repo(tmp_path / "repo")
+    f, index = repo / "f.txt", repo / ".git" / "index"
+    later = f.stat().st_mtime_ns + 5 * 10**9
+    os.utime(f, ns=(later, later))  # same content, newer time: the index entry is stale
+    before = (index.stat().st_mtime_ns, index.read_bytes())
+    assert gitops._env()["GIT_OPTIONAL_LOCKS"] == "0"
+    assert gitops._dirty(repo) is False
+    assert (index.stat().st_mtime_ns, index.read_bytes()) == before
+
+
 def test_dirty_follows_the_system_config_autocrlf(tmp_path, monkeypatch):
     """R49: Git for Windows' system config sets core.autocrlf=true. A clean checkout then has CRLF files over
     LF blobs; once their stat data is stale (as after a copy or an import), status hashes them through

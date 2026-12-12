@@ -329,6 +329,7 @@ def test_venv_excluded_node_modules_included(machine, tmp_path):
     d = export_dry_run(env, opts())
     assert d["project"]["venvs"] == [".venv", "tools/env2"]
     assert d["project"]["node_modules_bytes"] == len("module.exports = 1;\n")
+    assert d["project"]["node_modules_files"] == 1  # I2: the skill nudges a big node_modules out
 
     r = run_export(env, opts(out=out_zip(tmp_path)))
     got = names(Path(r["zip"]))
@@ -347,6 +348,7 @@ def test_no_node_modules_option(machine, tmp_path):
 
     d = export_dry_run(env, opts(no_node_modules=True))
     assert d["project"]["node_modules_bytes"] == 8  # still measured, to show the saving
+    assert d["project"]["node_modules_files"] == 2
     assert d["project"]["files"] == 2
 
     r = run_export(env, opts(out=out_zip(tmp_path), no_node_modules=True))
@@ -1828,6 +1830,22 @@ def test_dry_run_session_imported_reads_finished_import_logs(machine, tmp_path, 
     make_session(env, project(tmp_path), SID)
     write_import_log(env, "20261211-100000-aaaaaa", **fields)
     assert export_dry_run(env, opts())["session_imported"] is imported
+
+
+def test_upper_case_session_id_is_the_same_session(machine, tmp_path, monkeypatch):
+    """Minor (final review): an upper-case --session read as another session's: cut mode "end" for the running
+    session, and no R47 match in the import logs (an import-installed session got outside files proposed)."""
+    hexsid = "aabbccdd-eeff-4a1b-8c2d-3e4f5a6b7c8d"  # letters, so upper case differs
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, hexsid, two_turn_records(launch, hexsid))
+    write_import_log(env, "20261211-100000-aaaaaa", sid=hexsid)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", hexsid)
+    dry = export_dry_run(env, opts(hexsid.upper()))
+    assert (dry["session"]["sid"], dry["cut_mode"], dry["session_imported"]) == (hexsid, "last-prompt", True)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", hexsid.upper())  # either side may be the upper-case one
+    r = run_export(env, opts(hexsid, out=out_zip(tmp_path)))
+    assert r["cut_mode"] == "last-prompt" and manifest_of(Path(r["zip"]))["source"]["sid"] == hexsid
 
 
 def test_dry_run_session_imported_ignores_unreadable_logs(machine, tmp_path):

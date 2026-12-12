@@ -362,6 +362,48 @@ def test_import_rewrites_home_and_relocations(machine, tmp_path):
     assert thinking == {"type": "thinking", "thinking": f"I should open {launch}\\a.py", "signature": "SIG-abc=="}
 
 
+def with_extra_files(src: Path, dst: Path, extra: dict[str, bytes]) -> Path:
+    """Copy a zip, adding claude/ entries the manifest lists (a crafted zip)."""
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        manifest = json.loads(zin.read("manifest.json"))
+        for zi in zin.infolist():
+            if zi.filename != "manifest.json":
+                zout.writestr(zi, zin.read(zi))
+        for arc, data in extra.items():
+            zout.writestr(arc, data)
+            manifest["files"].append({"path": arc, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                                      "mtime_ns": 1_700_000_000 * 10**9, "kind": "claude"})
+        zout.writestr("manifest.json", json.dumps(manifest))
+    return dst
+
+
+def test_import_skips_todo_files_of_other_sessions(machine, tmp_path):
+    """Final review: claude/todos/<name> is installed only when the name starts with "<sid>-". A crafted zip could
+    otherwise replace another session's todo file (a differing side file is backed up and replaced)."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    write(a.claude_dir / "todos" / f"{SID}-agent-{SID}.json", "[]")
+    z = export_zip(a, tmp_path)
+    theirs = write(b.claude_dir / "todos" / f"{SID2}-agent-{SID2}.json", '[{"content": "b\'s own todo"}]')
+    kept = theirs.read_bytes()
+    crafted = with_extra_files(z, tmp_path / "zips" / "crafted.zip", {
+        f"claude/todos/{SID2}-agent-{SID2}.json": b'[{"content": "replaced"}]',
+        "claude/todos/notes.json": b"[]",
+        f"claude/todos/{SID}-x/inner.json": b"[]",  # starts with the sid, but is no plain file name
+    })
+
+    r = run_import(b, crafted, tmp_path / "b" / "work" / "proj")
+
+    assert r["verification"]["ok"] is True
+    assert theirs.read_bytes() == kept
+    assert sorted(p.name for p in (b.claude_dir / "todos").iterdir()) == sorted(
+        [f"{SID}-agent-{SID}.json", f"{SID2}-agent-{SID2}.json"])
+    assert sorted(w for w in r["warnings"] if w.startswith("todo-other-session:")) == [
+        f"todo-other-session:{SID}-x/inner.json", f"todo-other-session:{SID2}-agent-{SID2}.json",
+        "todo-other-session:notes.json"]
+
+
 def test_import_drops_machine_records(machine, tmp_path):
     a, b = machine("a"), machine("b")
     launch = project(tmp_path)

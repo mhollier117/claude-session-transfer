@@ -44,7 +44,7 @@ from .env import Env, encode_folder_name, known_folder, lp, replace_with_retry
 from .priorcopy import IMPORTS
 from .exporter_collect import (Collector, Item, PrivateGuard, TreeStats, forms, plan_files, readable,
                                scan_transcript, within)
-from .safetext import is_safe_local_folder, is_safe_local_path
+from .safetext import canonical_sid, is_safe_local_folder, is_safe_local_path
 
 WARN_BYTES = 4 * 1024**3
 """A zip larger than this gets warning "over-4gb" (the FAT32 file limit; transfer is by USB)."""
@@ -140,12 +140,20 @@ def _output_path(env: Env, opts: ExportOptions, name: str) -> Path:
 # --------------------------------------------------------------------------- step 1
 
 
-def _cut_mode(opts: ExportOptions) -> str:
-    if opts.cut == "auto":
-        return "last-prompt" if opts.session_id == os.environ.get("CLAUDE_CODE_SESSION_ID") else "end"
-    if opts.cut not in _CUT_MODES:
-        raise ExportError(f"unknown cut mode: {opts.cut!r}", [opts.cut])
-    return opts.cut
+def _session_id(value: str) -> str:
+    """The canonical lower-case form of a UUID session id, else the value as given. An upper-case id names the
+    same session; compared as given it read as another session's (cut mode "end") and was not found in import
+    logs (R47)."""
+    return canonical_sid(value) or value
+
+
+def _cut_mode(sid: str, cut: str) -> str:
+    if cut == "auto":
+        current = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        return "last-prompt" if current and sid == _session_id(current) else "end"
+    if cut not in _CUT_MODES:
+        raise ExportError(f"unknown cut mode: {cut!r}", [cut])
+    return cut
 
 
 def contains_private_profile(launch: Path, home: Path, claude_dir: Path) -> bool:
@@ -160,7 +168,7 @@ def contains_private_profile(launch: Path, home: Path, claude_dir: Path) -> bool
 
 
 def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
-    sid = opts.session_id
+    sid = _session_id(opts.session_id)  # before cut-mode detection, notes and the R47 lookup
     warnings: list[str] = []
     locs = tr.find_sessions(env.claude_dir, sid)
     if not locs:
@@ -180,7 +188,7 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
     if untrusted:
         warnings.append(untrusted)
 
-    mode = _cut_mode(opts)
+    mode = _cut_mode(sid, opts.cut)
     # R39: export invocations stamped by the time of this session's newest export note belong to an
     # export that already finished (a second export without a new Skill call).
     note = tr.newest_export_note(env.claude_dir, sid) if mode == "last-prompt" else None
@@ -291,7 +299,7 @@ def _repos(ctx: _Ctx, col: Collector) -> list[dict]:
 
 def _stats(s: TreeStats) -> dict:
     return {"files": s.files, "bytes": s.bytes, "git_bytes": s.git_bytes,
-            "node_modules_bytes": s.node_modules_bytes, "venvs": s.venvs,
+            "node_modules_bytes": s.node_modules_bytes, "node_modules_files": s.node_modules_files, "venvs": s.venvs,
             "reparse_points": s.reparse_points, "unreadable": s.unreadable,
             "cloud_only": s.cloud_only, "cloud_only_bytes": s.cloud_only_bytes}
 

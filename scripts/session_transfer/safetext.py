@@ -27,7 +27,7 @@ from .env import lp
 
 _LOCAL_FORM = re.compile(r"[A-Za-z]:\\")
 _CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f]")
-_SID_RE =re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_SID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 # PowerShell reads all five as the quote of a single-quoted string; inside one, a doubled quote is one quote.
 _SINGLE_QUOTES = "'" + "".join(map(chr, range(0x2018, 0x201C)))  # ' and U+2018, U+2019, U+201A, U+201B
 _DOUBLED = str.maketrans({c: c + c for c in _SINGLE_QUOTES})

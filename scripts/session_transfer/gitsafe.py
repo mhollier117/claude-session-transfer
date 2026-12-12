@@ -52,7 +52,9 @@ ALLOWED: dict[str, frozenset[str]] = {
     "core": frozenset({"repositoryformatversion", "filemode", "bare", "logallrefupdates", "symlinks",
                        "ignorecase", "autocrlf", "eol", "safecrlf", "precomposeunicode", "longpaths",
                        "quotepath"}),
-    "extensions": frozenset({"objectformat", "refstorage"}),
+    # partialclone (final review): a partial clone names its promisor remote here; without it git takes the
+    # missing blobs for corruption. It runs nothing.
+    "extensions": frozenset({"objectformat", "refstorage", "partialclone"}),
     "user": frozenset({"name", "email"}),
     "pull": frozenset({"rebase", "ff"}),
     "push": frozenset({"default", "autosetupremote"}),
@@ -61,7 +63,8 @@ ALLOWED: dict[str, frozenset[str]] = {
 """Keys kept from a section without a subsection (names lower-cased, as git compares them)."""
 
 ALLOWED_SUB: dict[str, frozenset[str]] = {
-    "remote": frozenset({"url", "pushurl", "fetch", "tagopt", "prune"}),
+    # promisor, partialclonefilter (final review): how a partial clone fetches the blobs it lacks; data only.
+    "remote": frozenset({"url", "pushurl", "fetch", "tagopt", "prune", "promisor", "partialclonefilter"}),
     "branch": frozenset({"remote", "merge", "rebase", "pushremote"}),
     "submodule": frozenset({"url", "path", "branch", "active"}),
 }

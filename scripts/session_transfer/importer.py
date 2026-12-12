@@ -717,6 +717,11 @@ def _incoming_side_items(c: _Ctx) -> list[_Side]:
             if folded.startswith(prefix.casefold()):
                 rest = path[len(prefix):]
                 if kind == "todos":
+                    # Final review: a todo file is this session's only when its name starts with "<sid>-" (and
+                    # it is a plain file name). Anything else could replace another session's todo file.
+                    if not rest.startswith(f"{sid}-") or "/" in rest:
+                        c.warnings.append(f"todo-other-session:{rest}")
+                        break
                     rest = rest.replace(sid, final)  # <sid>-agent-<sid>.json names the sid twice
                 m = mode or _mode_for(rest)
                 groups[i].append(_Side(c.staged(path), base.joinpath(*rest.split("/")), m, kind, f["mtime_ns"],
