@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .archive import UnsafeZipError, check_entry_name
-from .env import lp
+from .env import is_cloud_only, lp
 from .safetext import is_safe_local_path
 from .transcript import HOME_CREDENTIAL_DIRS, HOME_CREDENTIAL_FILES, UNSAFE_PATH
 
@@ -49,6 +49,10 @@ class TreeStats:
     reparse_points: list[str] = field(default_factory=list)
     unreadable: list[str] = field(default_factory=list)  # relative to the walked root
     git_dirs: set[str] = field(default_factory=set)  # folders whose .git folder is included ("." = root)
+    # Ruling I7 (dry run only): files in OneDrive that are not downloaded. Included, but never opened by the
+    # dry run, which would download them; the export reads (downloads) them.
+    cloud_only: int = 0
+    cloud_only_bytes: int = 0
 
 
 def is_under(child: str, parent: str) -> bool:
@@ -275,19 +279,27 @@ class Collector:
         return True
 
     def add_file(self, path: str, arc: str, kind: str, stats: TreeStats, rel: str, *,
-                 size: int | None = None, in_git: bool = False, in_nm: bool = False) -> bool:
+                 st: os.stat_result | None = None, in_git: bool = False, in_nm: bool = False) -> bool:
+        """st: the walk's directory-listing stat (os.DirEntry.stat, which opens nothing), when it has one."""
         if not self.name_ok(arc):
             return False
         folded = arc.casefold()
         if folded in self.seen:
             self.exclude(arc, "duplicate-name")
             return False
-        if size is None:
+        if st is None:
             try:
-                size = os.stat(lp(path)).st_size
+                # The dry run never opens a cloud-only file (I7): lstat opens the placeholder, not its data.
+                st = os.lstat(lp(path)) if self.measure else os.stat(lp(path))
             except OSError:
-                size = 0
-        if not readable(path):
+                st = None
+        size = st.st_size if st is not None else 0
+        if self.measure and st is not None and is_cloud_only(st):
+            # I7: in OneDrive and not downloaded. Proving it readable would download it, so the dry run counts
+            # it instead; the export reads it, as the user chose to include it.
+            stats.cloud_only += 1
+            stats.cloud_only_bytes += size
+        elif not readable(path):
             self.unreadable.append(Item(path, arc, kind, size))
             stats.unreadable.append(rel)
             return False
@@ -378,7 +390,7 @@ class Collector:
                 try:
                     is_dir = e.is_dir(follow_symlinks=False)
                     is_file = not is_dir and e.is_file(follow_symlinks=False)
-                    size = e.stat(follow_symlinks=False).st_size if is_file else 0
+                    st = e.stat(follow_symlinks=False) if is_file else None  # from the listing: opens nothing
                 except OSError:
                     self.unreadable.append(Item(path, arc, kind, 0))
                     stats.unreadable.append(rel)
@@ -396,7 +408,7 @@ class Collector:
                         stats.git_dirs.add(drel or ".")
                     children.append((path, rel, *flags))
                 elif is_file:
-                    self.add_file(path, arc, kind, stats, rel, size=size, in_git=in_git, in_nm=in_nm)
+                    self.add_file(path, arc, kind, stats, rel, st=st, in_git=in_git, in_nm=in_nm)
             stack.extend(reversed(children))
         return True
 

@@ -93,6 +93,17 @@ def known_folder(name: str, home: Path) -> Path:
     return home / name
 
 
+CLOUD_ONLY_ATTRIBUTES = 0x400000 | 0x40000 | 0x1000
+"""Ruling I7: FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN and FILE_ATTRIBUTE_OFFLINE. A
+OneDrive file that is only in the cloud has them; opening or reading it downloads it."""
+
+
+def is_cloud_only(st) -> bool:
+    """True for a stat result (os.lstat, or os.DirEntry.stat from a directory listing, which opens nothing)
+    of a file whose data is not on this machine (ruling I7)."""
+    return bool(getattr(st, "st_file_attributes", 0) & CLOUD_ONLY_ATTRIBUTES)
+
+
 def _utf16_units(s: str) -> list[int]:
     data = s.encode("utf-16-le", errors="surrogatepass")
     return [int.from_bytes(data[i : i + 2], "little") for i in range(0, len(data), 2)]

@@ -738,6 +738,30 @@ def test_cut_mode_auto_uses_env(machine, tmp_path, monkeypatch):
     assert r["export_note"] is None
 
 
+def test_dry_run_never_opens_cloud_only_files(machine, tmp_path, cloud_only):
+    """I7: the dry run's readability check would download a OneDrive file that is only in the cloud. It reads the
+    attributes from the directory listing (or lstat) instead, never opens the file, and counts it; the export
+    reads it, since the user chose to include it."""
+    env = machine("a")
+    launch = project(tmp_path)
+    big = write(launch / "data" / "report.xlsx", "x" * 5000)
+    ext = write(tmp_path / "outside" / "notes.docx", "y" * 300)
+    make_session(env, launch, SID)
+    spy = cloud_only(big, ext)
+
+    dry = export_dry_run(env, opts(include_external=[ext]))
+    assert spy.opened == []
+    assert (dry["project"]["cloud_only"], dry["project"]["cloud_only_bytes"]) == (1, 5000)
+    assert dry["cloud_only"] == {"files": 2, "bytes": 5300}
+    assert dry["unreadable"] == [] and dry["project"]["unreadable"] == []
+    assert dry["project"]["files"] == 3 and dry["project"]["bytes"] == len("print('a')\n") + 3 + 5000
+
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[ext]))
+    assert spy.opened  # read, so downloaded: what the user chose
+    assert member(Path(r["zip"]), "project/data/report.xlsx") == b"x" * 5000
+    assert member(Path(r["zip"]), "project/session-files/notes.docx") == b"y" * 300
+
+
 def test_dry_run_and_result_report_the_cut(machine, tmp_path):
     """R52: the dry run and the export result say what the zip's transcript holds: lines kept of the total,
     the newest kept prompt's time, and the human prompts after the export request."""

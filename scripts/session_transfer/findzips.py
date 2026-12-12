@@ -3,6 +3,10 @@
 Each root is searched directly and one folder level down, never deeper. A hit is a ``*.zip`` file whose
 manifest ``read_manifest`` accepts, so a stray zip, a damaged one or one in a newer format is not offered.
 Nothing here writes, extracts or runs anything from a zip.
+
+Ruling I7: a zip in OneDrive that is only in the cloud (env.is_cloud_only, read from the directory listing)
+is never opened, since reading it downloads it. It is listed with ``cloud_only: true`` and no manifest
+summary; every other row has ``cloud_only: false``.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .archive import read_manifest
-from .env import Env, known_folder, lp
+from .env import Env, is_cloud_only, known_folder, lp
 from .safetext import canonical_sid, launch_name_info
 
 _DRIVE_REMOVABLE = 2
@@ -72,9 +76,10 @@ def _key(path: Path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
-def _names(folder: Path) -> tuple[list[str], list[str]]:
-    """(file names, folder names) directly inside folder; both empty when it cannot be listed."""
-    files: list[str] = []
+def _names(folder: Path) -> tuple[list[tuple[str, os.stat_result]], list[str]]:
+    """([(zip file name, its stat from the listing)], folder names) directly inside folder; both empty when it
+    cannot be listed. The listing's stat opens nothing, so a cloud-only file is not downloaded (I7)."""
+    files: list[tuple[str, os.stat_result]] = []
     folders: list[str] = []
     try:
         with os.scandir(lp(folder)) as it:
@@ -83,7 +88,7 @@ def _names(folder: Path) -> tuple[list[str], list[str]]:
                     if entry.is_dir():
                         folders.append(entry.name)
                     elif entry.name.lower().endswith(".zip") and entry.is_file():
-                        files.append(entry.name)
+                        files.append((entry.name, entry.stat(follow_symlinks=False)))
                 except OSError:
                     continue
     except OSError:  # no such folder, an empty card reader, access denied (System Volume Information)
@@ -132,16 +137,18 @@ def manifest_summary(manifest: dict) -> dict:
     }
 
 
-def _row(path: Path) -> tuple[int, dict] | None:
-    """(mtime_ns, result row) when path is a session zip; None otherwise."""
+def _row(path: Path, st: os.stat_result) -> tuple[int, dict] | None:
+    """(mtime_ns, result row) when path is a session zip, or a cloud-only zip (I7: not opened, so not known to be
+    one); None otherwise."""
+    modified = datetime.fromtimestamp(st.st_mtime_ns / 1e9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    row = {"path": str(path), "bytes": st.st_size, "modified": modified}
+    if is_cloud_only(st):
+        return st.st_mtime_ns, {**row, "cloud_only": True}
     try:
-        st = os.stat(lp(path))
         manifest = read_manifest(path)
     except Exception:  # not a zip, not ours, too new, or locked right now: simply not offered
         return None
-    modified = datetime.fromtimestamp(st.st_mtime_ns / 1e9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return st.st_mtime_ns, {"path": str(path), "bytes": st.st_size, "modified": modified,
-                            **manifest_summary(manifest)}
+    return st.st_mtime_ns, {**row, "cloud_only": False, **manifest_summary(manifest)}
 
 
 def find_zips(env: Env, roots: list[Path] | None = None) -> list[dict]:
@@ -149,9 +156,9 @@ def find_zips(env: Env, roots: list[Path] | None = None) -> list[dict]:
 
     roots defaults to the removable drives plus ``<home>\\Downloads`` and ``<home>\\Desktop``; an
     explicit list, even an empty one, is used as given. A root that is missing or cannot be read is
-    skipped. Each result is {path, bytes, modified, sid, title, project, exporter, created_at}:
-    modified is the file's UTC modified time, project the launch folder's name, exporter
-    {username, computer}.
+    skipped. Each result is {path, bytes, modified, cloud_only, sid, title, project, launch_name, ...,
+    exporter, created_at}: modified is the file's UTC modified time, project the launch folder's name,
+    exporter {username, computer}. A cloud-only zip (I7) is {path, bytes, modified, cloud_only: true}.
     """
     with _quiet_drives():
         if roots is None:
@@ -159,14 +166,14 @@ def find_zips(env: Env, roots: list[Path] | None = None) -> list[dict]:
         seen: set[str] = set()
         found: list[tuple[int, str, dict]] = []
 
-        def consider(folder: Path, names: list[str]) -> None:
-            for name in names:
+        def consider(folder: Path, names: list[tuple[str, os.stat_result]]) -> None:
+            for name, st in names:
                 path = folder / name
                 key = _key(path)
                 if key in seen:
                     continue
                 seen.add(key)
-                hit = _row(path)
+                hit = _row(path, st)
                 if hit is not None:
                     found.append((hit[0], hit[1].get("created_at") or "", hit[1]))
 

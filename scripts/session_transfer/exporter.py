@@ -292,7 +292,8 @@ def _repos(ctx: _Ctx, col: Collector) -> list[dict]:
 def _stats(s: TreeStats) -> dict:
     return {"files": s.files, "bytes": s.bytes, "git_bytes": s.git_bytes,
             "node_modules_bytes": s.node_modules_bytes, "venvs": s.venvs,
-            "reparse_points": s.reparse_points, "unreadable": s.unreadable}
+            "reparse_points": s.reparse_points, "unreadable": s.unreadable,
+            "cloud_only": s.cloud_only, "cloud_only_bytes": s.cloud_only_bytes}
 
 
 # --------------------------------------------------------------------------- dry run
@@ -341,6 +342,10 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
 
     cut (R52, transcript.CutPoint.summary): {kept_lines, total_lines, last_kept_prompt_time,
     human_prompts_after_cut}. The run_export result carries it too.
+
+    cloud_only (I7): {files, bytes} of the files in OneDrive that are only in the cloud (project.cloud_only
+    and cloud_only_bytes for the project folder alone). The dry run never opens them, which would download
+    them; the export does.
     """
     ctx = _prepare(env, opts)
     col = _collect(env, opts, ctx, None, measure=True)
@@ -358,6 +363,7 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
     candidates = [c for c in candidates if c.kind == tr.UNSAFE_PATH or not (
         guard.outside_private(c.path) or guard.in_claude_dir(c.path) or within(launch_keys, forms(c.path)))]
     project = {"included": ctx.project_included, "reason": ctx.project_reason, **_stats(col.project)}
+    trees = (col.project, col.claude, col.external)
     return {
         "session": {
             "sid": ctx.sid,
@@ -373,6 +379,9 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
                    "unreadable": [i.src for i in col.unreadable if i.kind == "claude"]},
         "relocations": col.relocations,
         "unreadable": [i.src for i in col.unreadable],
+        # I7: files in OneDrive that are not downloaded (project, Claude data and outside items). The dry run
+        # never opens them; the export downloads them.
+        "cloud_only": {"files": sum(t.cloud_only for t in trees), "bytes": sum(t.cloud_only_bytes for t in trees)},
         "repos": _repos(ctx, col),
         "enclosing_repo": ctx.enclosing,
         "candidates": [asdict(c) for c in candidates],

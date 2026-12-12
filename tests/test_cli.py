@@ -504,7 +504,8 @@ def test_find_zips_in_roots(tmp_path):
     assert deeper.exists()
     first = found[0]
     assert set(first) == {"path", "bytes", "modified", "sid", "title", "project", "exporter", "created_at",
-                          "launch_name", "launch_name_unsafe", "launch_name_has_quotes"}
+                          "launch_name", "launch_name_unsafe", "launch_name_has_quotes", "cloud_only"}
+    assert not any(z["cloud_only"] for z in found)
     assert first["bytes"] == new.stat().st_size and first["title"] == "Newest"
     assert ISO_UTC.fullmatch(first["modified"]) and first["modified"] == "2033-05-18T03:33:20Z"
     assert first["project"] == "myproj" and first["created_at"] == "2026-12-10T10:00:00.000000Z"
@@ -547,6 +548,27 @@ def test_find_reports_launch_name_safety_and_neutralises_the_session_id(tmp_path
         assert row["project"] == name  # the older key, with the same safe value
     # A session id that is not a UUID is not reported; an upper-case one comes out lower-case.
     assert [by_name[f"z{i}.zip"]["sid"] for i in range(100, 104)] == list(odd.values())
+
+
+def test_find_lists_cloud_only_zips_without_opening_them(tmp_path, cloud_only):
+    """I7: reading a zip that is only in the cloud (OneDrive) downloads it. find takes the attributes from the
+    folder listing, never opens such a zip, and lists it with cloud_only true and no manifest summary."""
+    usb = tmp_path / "usb"
+    local = session_zip(usb / "local.zip", sid=uid(0x1), mtime=1_800_000_000)
+    cloud = session_zip(usb / "cloud.zip", sid=uid(0x2), mtime=1_900_000_000)
+    other = write(usb / "sub" / "photos.zip", "not even a zip")  # not known to be a session zip either
+    os.utime(other, (1_700_000_000, 1_700_000_000))
+    spy = cloud_only(cloud, other)
+
+    rows = find_zips(Env(tmp_path / "c", tmp_path / "h", tmp_path / "s", "u", "pc"), roots=[usb])
+
+    assert spy.opened == []
+    assert [Path(r["path"]).name for r in rows] == ["cloud.zip", "local.zip", "photos.zip"]  # newest first
+    assert rows[0] == {"path": str(cloud), "bytes": cloud.stat().st_size, "modified": "2030-03-17T17:46:40Z",
+                       "cloud_only": True}
+    assert rows[2] == {"path": str(other), "bytes": len("not even a zip"), "modified": "2023-11-14T22:13:20Z",
+                       "cloud_only": True}
+    assert rows[1]["cloud_only"] is False and rows[1]["sid"] == uid(0x1) and Path(rows[1]["path"]) == local
 
 
 def test_find_zips_default_roots_and_dedupe(machine, monkeypatch, tmp_path):

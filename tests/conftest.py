@@ -134,6 +134,96 @@ def no_touch(monkeypatch):
     return activate
 
 
+# The attributes of a real cloud-only OneDrive file on this machine (0x501620 with the archive bit):
+# RECALL_ON_DATA_ACCESS | UNPINNED | OFFLINE | REPARSE_POINT | SPARSE_FILE. Its reparse tag is not a name surrogate.
+CLOUD_ONLY_BITS = 0x501600
+_SEQ_FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size")
+
+
+def _as_cloud_only(st: os.stat_result) -> os.stat_result:
+    extra = {k: getattr(st, k) for k in dir(st) if k.startswith("st_") and k not in _SEQ_FIELDS}
+    extra["st_file_attributes"] = extra.get("st_file_attributes", 0) | CLOUD_ONLY_BITS
+    return os.stat_result(tuple(st), extra)
+
+
+@pytest.fixture
+def cloud_only(monkeypatch):
+    """Factory: cloud_only(*paths) -> Seen. From then on those files look like OneDrive files that are only in the
+    cloud (ruling I7): their stat from a directory listing (os.scandir entries), os.lstat and os.stat carry the
+    recall-on-data-access attributes. Every open() of one (builtins.open, io.open: zipfile too) is recorded in
+    .opened and still works, as reading a real one would download it."""
+
+    def activate(*paths) -> SimpleNamespace:
+        seen = SimpleNamespace(opened=[])
+
+        def key(p) -> str | None:
+            if isinstance(p, int):
+                return None
+            try:
+                s = os.fsdecode(os.fspath(p))
+            except TypeError:
+                return None
+            if s.startswith("\\\\?\\"):
+                s = s[4:]
+            return os.path.normcase(os.path.abspath(s))
+
+        marked = {key(p) for p in paths}
+        real_scandir, real_lstat, real_stat = os.scandir, os.lstat, os.stat
+
+        class Entry:
+            def __init__(self, entry):
+                self._entry = entry
+                self.name, self.path = entry.name, entry.path
+
+            def __getattr__(self, name):
+                return getattr(self._entry, name)
+
+            def __fspath__(self):
+                return self._entry.path
+
+            def stat(self, *, follow_symlinks=True):
+                st = self._entry.stat(follow_symlinks=follow_symlinks)
+                return _as_cloud_only(st) if key(self._entry.path) in marked else st
+
+        class Listing:
+            def __init__(self, it):
+                self._it = it
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._it.close()
+
+            def __iter__(self):
+                return (Entry(e) for e in self._it)
+
+            def close(self):
+                self._it.close()
+
+        def stat_of(real):
+            def wrapper(p, *args, **kwargs):
+                st = real(p, *args, **kwargs)
+                return _as_cloud_only(st) if key(p) in marked else st
+            return wrapper
+
+        def opener(real):
+            def wrapper(file, *args, **kwargs):
+                if key(file) in marked:
+                    seen.opened.append(str(file))
+                return real(file, *args, **kwargs)
+            return wrapper
+
+        monkeypatch.setattr(os, "scandir", lambda path=".": Listing(real_scandir(path)))
+        monkeypatch.setattr(os, "lstat", stat_of(real_lstat))
+        monkeypatch.setattr(os, "stat", stat_of(real_stat))
+        monkeypatch.setattr(builtins, "open", opener(builtins.open))
+        monkeypatch.setattr(io, "open", opener(io.open))
+        return seen
+
+    return activate
+
+
 @pytest.fixture
 def machine(tmp_path):
     """Factory: machine(name) -> Env rooted in tmp_path/<name>/ (never the real ~/.claude)."""
