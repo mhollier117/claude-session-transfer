@@ -1120,6 +1120,79 @@ def test_candidates_skip_home_ancestors_and_claude_json(machine, tmp_path):
     assert str(home / ".claude.json").lower() in old and str(home).lower() in old
 
 
+def test_candidates_unc_and_unsafe_paths_reported_without_a_lookup(machine, tmp_path, no_touch):
+    """R45: a crafted transcript names any path it likes. A UNC or \\\\?\\UNC path (an SMB connection, NTLM
+    credentials), a device path, and a drive path the lookup would rewrite (R44b) are reported as kind
+    "unsafe-path" and never measured: no stat, no walk."""
+    env = machine("alice")
+    root = tmp_path / "proj"
+    ok = tmp_path / "outside" / "ok.txt"
+    ok.parent.mkdir()
+    ok.write_bytes(b"123")
+    odd = "C:\\zz-r45-unsafe"
+    unsafe = [
+        "\\\\attacker.invalid\\share\\a.txt",
+        "\\\\?\\UNC\\attacker.invalid\\share\\b.txt",
+        "//attacker.invalid/share/c.txt",
+        "\\\\?\\C:\\zz-r45-unsafe\\d.txt",
+        "\\\\.\\pipe\\zz-r45-unsafe",
+        odd + "\\NUL",
+        odd + "\\con.txt",
+        odd + "\\e.txt::$DATA",
+        odd + "\\f.txt.",
+        odd + "\\g ",
+    ]
+    records = [
+        user("p1", "A"),
+        assistant("a1", [
+            tool_use("Read", tool_id="t1", file_path=unsafe[0]),
+            tool_use("Glob", tool_id="t2", path=unsafe[1], pattern="*"),
+            tool_use("Write", tool_id="t3", file_path=unsafe[2]),
+            tool_use("Read", tool_id="t4", file_path=unsafe[3]),
+            tool_use("Read", tool_id="t5", file_path=unsafe[4]),
+            tool_use("Read", tool_id="t6", file_path=unsafe[5]),
+            tool_use("Bash", tool_id="t7", command=f"type {unsafe[6]}"),
+            tool_use("Read", tool_id="t8", file_path=unsafe[7]),
+            tool_use("Edit", tool_id="t9", file_path=unsafe[8]),
+            tool_use("Read", tool_id="t10", file_path=unsafe[9]),
+            tool_use("Read", tool_id="t11", file_path=str(ok)),
+        ]),
+        {"type": "file-history-snapshot", "messageId": "p1",
+         "snapshot": {"trackedFileBackups": {"\\\\attacker.invalid\\share\\h.txt": {"backupFileName": "x@v1"}}}},
+        {"type": "file-history-delta", "trackingPath": "\\\\?\\UNC\\attacker.invalid\\share\\i.txt"},
+    ]
+    p = make_session(env, root, "s1", records)
+    spy = no_touch("attacker", "zz-r45-unsafe")
+
+    cands = {c.path: c for c in external_candidates(p, root, env.claude_dir, home=env.home)}
+
+    assert spy.attempts == []
+    reported = {path for path, c in cands.items() if c.kind == "unsafe-path"}
+    assert reported == {*unsafe, "\\\\attacker.invalid\\share\\h.txt", "\\\\?\\UNC\\attacker.invalid\\share\\i.txt"}
+    assert all(cands[x].size == 0 for x in reported)
+    assert cands[unsafe[2]].written and cands["\\\\attacker.invalid\\share\\h.txt"].written
+    assert (cands[str(ok)].kind, cands[str(ok)].size) == ("file", 3)  # an ordinary path is still measured
+
+
+def test_candidates_skip_credential_folders(machine, tmp_path):
+    """R46: with home given, ~/.ssh, .aws, .azure, .gnupg, .kube and .docker (and everything in them), and
+    ~/.git-credentials, ~/.netrc and ~/_netrc, are never offered. A look-alike name is."""
+    env = machine("alice")
+    root = tmp_path / "proj"
+    home = env.home
+    private = [home / ".ssh", home / ".ssh" / "id_ed25519", home / ".SSH" / "config", home / ".aws" / "credentials",
+               home / ".azure", home / ".azure" / "msal_token_cache.json", home / ".gnupg" / "private-keys-v1.d",
+               home / ".kube" / "config", home / ".docker" / "config.json", home / ".git-credentials",
+               home / ".NETRC", home / "_netrc"]
+    kept = [home / ".sshx" / "notes.txt", home / "Documents" / ".ssh" / "x", home / ".netrc.d"]
+    tools = [tool_use("Read", tool_id=f"t{i}", file_path=str(p)) for i, p in enumerate(private + kept)]
+    p = make_session(env, root, "s1", [user("p1", "A"), assistant("a1", tools)])
+
+    paths = {c.path.lower() for c in external_candidates(p, root, env.claude_dir, home=home)}
+
+    assert paths == {str(x).lower() for x in kept}
+
+
 def test_candidates_dir_size_cap(machine, tmp_path, monkeypatch):
     env = machine("alice")
     root = tmp_path / "proj"

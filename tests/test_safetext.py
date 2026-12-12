@@ -16,6 +16,7 @@ from session_transfer.safetext import (
     has_quote_chars,
     is_safe_folder_name,
     is_safe_local_folder,
+    is_safe_local_path,
     launch_name_info,
     resume_command,
 )
@@ -183,6 +184,72 @@ def test_unsafe_local_folder_is_refused_before_the_disk_is_touched(path, monkeyp
 @pytest.mark.parametrize("bad", [None, 5, b"C:\\Windows", ["C:\\Windows"]])
 def test_unsafe_local_folder_needs_a_string(bad):
     assert is_safe_local_folder(bad) is False
+
+
+@pytest.mark.parametrize("path", [
+    # R44b: the form passed, but the lookup (lp(abspath(path))) would name something else.
+    "C:\\Windows\\..\\Users",  # ".." is resolved by the lookup, not by the check
+    "C:\\work\\x\\..\\y",  # the review's case: "x -- y" and "x\\..\\y" have the same folder name
+    "C:\\work\\.\\y",
+    "C:\\work/y",  # a "/" separator ("work/y" and "work\\y" encode alike)
+    "C:\\work\\\\y",  # a doubled separator
+    "C:\\work\\y\\",  # a trailing separator
+    "C:\\Windows.",  # Windows strips a trailing dot or space: this is C:\\Windows
+    "C:\\Windows ",
+    "C:\\work\\y. \\z",
+    "C:\\work\\...",
+    "C:\\Windows::$INDEX_ALLOCATION",  # a stream name: the folder itself
+    "C:\\work\\y:z",
+    "C:\\work\\y\\D:\\z",
+    "C:\\NUL",  # looked up as \\\\?\\UNC\\.\\NUL
+    "C:\\work\\nul",
+    "C:\\work\\CON.txt",
+    "C:\\work\\aux .log",
+    "C:\\work\\Com1",
+    "C:\\work\\LPT9\\x",
+    "C:\\work\\COM\u00b9",
+    "C:\\work\\CONIN$",
+    "C:\\work\\conout$",
+    "C:\\work\\PRN",
+])
+def test_paths_the_lookup_would_rewrite_are_refused_before_the_disk_is_touched(path, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError(f"the disk was touched for {path!r}")
+
+    for name in ("isdir", "isfile", "exists", "lexists", "realpath"):
+        monkeypatch.setattr(os.path, name, boom)
+    for name in ("stat", "lstat", "scandir"):
+        monkeypatch.setattr(os, name, boom)
+    assert is_safe_local_path(path) is False
+    assert is_safe_local_folder(path) is False
+
+
+@pytest.mark.parametrize("path", ["C:\\", "C:\\Windows", "c:\\work\\proj", "D:\\x\\v1.2\\it's here",
+                                  "C:\\work\\NULL", "C:\\work\\console", "C:\\work\\com10", "C:\\work\\my.nul",
+                                  "C:\\work\\.git", "C:\\work\\a..b", "C:\\Users\\Bob\\OneDrive - Bastionpoint "
+                                  "Technology LLC\\Docs \u00e9"])
+def test_safe_local_path_is_a_form_check_only(path, monkeypatch):
+    """is_safe_local_path judges the text alone: it holds for a well-formed drive path that need not exist."""
+    def boom(*a, **k):
+        raise AssertionError("the disk was touched")
+
+    for name in ("isdir", "isfile", "exists", "lexists", "realpath"):
+        monkeypatch.setattr(os.path, name, boom)
+    for name in ("stat", "lstat", "scandir"):
+        monkeypatch.setattr(os, name, boom)
+    assert is_safe_local_path(path) is True
+
+
+@pytest.mark.parametrize("path", ["\\\\attacker.invalid\\share\\x", "\\\\?\\UNC\\attacker.invalid\\share",
+                                  "\\\\?\\C:\\Windows", "\\\\.\\pipe\\x", "C:x", "x\\y", "", None, 5, "C:\\x\ny"])
+def test_safe_local_path_refuses_what_safe_local_folder_refuses(path):
+    assert is_safe_local_path(path) is False
+
+
+def test_safe_local_folder_still_accepts_names_with_dots_inside(tmp_path):
+    for name in ("v1.2", "a..b", ".hidden", "NULL", "com10", "my.nul"):
+        (tmp_path / name).mkdir()
+        assert is_safe_local_folder(str(tmp_path / name)) is True, name
 
 
 def test_missing_folders_and_files_are_not_local_folders(tmp_path):

@@ -7,6 +7,7 @@ first reads it, so a crafted manifest cannot reach a command line through any on
 
 - ``canonical_sid`` / ``require_sid``: a session id is a UUID, lower-case, or it is refused.
 - ``launch_name_info``: the original folder's name as a suggested destination folder, or None.
+- ``is_safe_local_path``: whether a path from a zip or a transcript may be looked up at all (R44b, R45).
 - ``is_safe_local_folder``: whether a folder path from the zip is one the engine may use (ruling R44).
 - ``resume_command``: the one command the engine prints to resume a session, safe to paste.
 
@@ -21,7 +22,7 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
-from .archive import UnsafeZipError
+from .archive import UnsafeZipError, is_reserved_name
 from .env import lp
 
 _LOCAL_FORM = re.compile(r"[A-Za-z]:\\")
@@ -99,23 +100,48 @@ def launch_name_info(launch) -> LaunchName:
 # --------------------------------------------------------------------------- a folder the zip names
 
 
-def is_safe_local_folder(path) -> bool:
-    """True only for a drive-letter folder (``X:\\...``) that exists on this machine (ruling R44).
+def is_safe_local_path(path) -> bool:
+    """True for a local drive-letter path (``X:\\...``) that is looked up exactly as written (rulings R44, R44b).
 
-    For a folder path read out of text the zip supplied (a transcript's ``cwd``): the engine may show
-    it, ``Set-Location`` into it, or run git there only if this holds. The form is checked first, and
-    only a path that passes it is looked up, so nothing here ever reaches the network: a UNC path
-    (``\\\\server\\share``, ``\\\\?\\UNC\\...``) would open an SMB connection and can leak NTLM
-    credentials, and ``\\\\.\\`` names a device. Refused without a lookup:
+    The form alone: nothing here touches the disk, so it may be asked of any path text a zip or a
+    transcript supplies, before anything looks at that path. Refused:
 
-    - anything but a string, a relative path, a drive-relative one (``C:x``), ``C:/x``, a UNC path or
-      a ``\\\\?\\`` / ``\\\\.\\`` path (all of them are not ``X:\\``);
-    - a control character, U+0000-U+001F or U+007F-U+009F (a newline would split a pasted command).
+    - anything but a string, a relative path, a drive-relative one (``C:x``), a UNC path (``\\\\server\\share``,
+      ``\\\\?\\UNC\\...``: an SMB connection that can leak NTLM credentials) or a ``\\\\?\\`` / ``\\\\.\\`` path
+      (``\\\\.\\`` names a device): all of them are not ``X:\\``;
+    - a control character, U+0000-U+001F or U+007F-U+009F (a newline would split a pasted command);
+    - R44b, a path the lookup (``lp(abspath(path))``) would rewrite into another one:
+      - not already normalised (``os.path.normpath(p) == p``): ``..`` or ``.`` components, a ``/``
+        separator, a doubled or trailing separator;
+      - a component ending in a dot or a space (Windows strips them: ``C:\\Windows.`` is ``C:\\Windows``);
+      - a ``:`` after the drive's (a stream: ``C:\\Windows::$INDEX_ALLOCATION`` is the folder itself);
+      - a reserved device name as a component (``C:\\NUL`` is looked up as ``\\\\?\\UNC\\.\\NUL``);
+      - and as a last guard, a path whose lp() form is not exactly ``\\\\?\\`` + the path.
 
     This is a different question from quoting: a folder named ``it's $(x)`` passes (it is quoted when
     shown), and a path that is quoted well is not thereby a folder worth entering.
     """
     if not isinstance(path, str) or not _LOCAL_FORM.match(path) or _CONTROLS.search(path):
+        return False
+    if os.path.normpath(path) != path or ":" in path[2:]:
+        return False
+    for comp in path[3:].split("\\"):
+        if comp and (comp[-1] in " ." or is_reserved_name(comp)):  # only "X:\\" has an empty one
+            return False
+    try:
+        return lp(path) == "\\\\?\\" + path
+    except (OSError, ValueError):
+        return False
+
+
+def is_safe_local_folder(path) -> bool:
+    """True only for a folder that exists on this machine at a path is_safe_local_path accepts (ruling R44).
+
+    For a folder path read out of text the zip supplied (a transcript's ``cwd``): the engine may show
+    it, ``Set-Location`` into it, or run git there only if this holds. The form is checked first, and
+    only a path that passes it is looked up, so nothing here ever reaches the network or a device.
+    """
+    if not is_safe_local_path(path):
         return False
     try:
         return os.path.isdir(lp(path))

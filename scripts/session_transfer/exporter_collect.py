@@ -17,6 +17,8 @@ from pathlib import Path
 
 from .archive import UnsafeZipError, check_entry_name
 from .env import lp
+from .safetext import is_safe_local_path
+from .transcript import HOME_CREDENTIAL_DIRS, HOME_CREDENTIAL_FILES, UNSAFE_PATH
 
 # Paths are compared by path_key() and checked in both their written and resolved forms
 # (forms()); see PrivateGuard.
@@ -122,6 +124,11 @@ class PrivateGuard:
     Every path is held as written and as resolved (a junction or symlink cannot smuggle one in),
     and by file identity (volume serial + file id), which also sees through \\\\localhost\\C$ share
     aliases and hard links. Paths that do not exist are left out of the identity sets.
+
+    credentials() is a second, narrower question (ruling R46): the credential stores under home
+    (~/.ssh, .aws, .azure, .gnupg, .kube, .docker with everything in them; ~/.git-credentials, .netrc,
+    _netrc), matched the same ways. It is asked of outside items and candidates only: a project's own
+    folder named .ssh is zipped with the project.
     """
 
     def __init__(self, home: Path, claude_dir: Path):
@@ -138,6 +145,12 @@ class PrivateGuard:
         self.id_files = {i for p in files if (i := identity(p))}
         self.id_trees = {i for p in trees if (i := identity(p))}
         self.id_claude = {i for p in claudes if (i := identity(p))}
+        cred_files = [os.path.join(b, n) for b in homes for n in HOME_CREDENTIAL_FILES]
+        cred_trees = [os.path.join(b, n) for b in homes for n in HOME_CREDENTIAL_DIRS]
+        self.cred_files = {k for p in cred_files for k in forms(p)}
+        self.cred_trees = {k for p in cred_trees for k in forms(p)}
+        self.id_cred_files = {i for p in cred_files if (i := identity(p))}
+        self.id_cred_trees = {i for p in cred_trees if (i := identity(p))}
 
     def skip_keys(self) -> dict[str, str]:
         """Path keys a walk must never enter or add."""
@@ -159,6 +172,19 @@ class PrivateGuard:
             return True
         # Inside sessions/, session-env/ or shell-snapshots/ under another name.
         return bool(self.id_trees) and any(identity(a) in self.id_trees for a in _lineage(path))
+
+    def credentials(self, path: Path | str) -> bool:
+        """Ruling R46: path is, or lies inside, one of the credential stores under home."""
+        if any(k in self.cred_files or any(is_under(k, t) for t in self.cred_trees) for k in forms(path)):
+            return True
+        ident = identity(path)
+        if ident is not None and ident in self.id_cred_files:
+            return True
+        return bool(self.id_cred_trees) and any(identity(a) in self.id_cred_trees for a in _lineage(path))
+
+    def outside_private(self, path: Path | str) -> bool:
+        """What an outside item or a candidate may never be: private() or credentials()."""
+        return self.private(path) or self.credentials(path)
 
     def in_claude_dir(self, path: Path | str) -> bool:
         if any(is_under(k, c) for k in forms(path) for c in self.claudes):
@@ -447,25 +473,41 @@ class Collector:
 
     # ------------------------------------------------------------------ outside files
 
-    def relocate(self, items: list[Path], launch: Path, project_included: bool) -> None:
+    def relocate(self, items: list[Path], launch: Path | None, project_included: bool) -> None:
         """Put each outside item under project/<session-files dir>/<name> (spec 6.3 step 5).
 
-        Every check runs on the item as written and as resolved (through junctions and symlinks):
-        the private profile is refused, as are items inside the Claude dir, the project root or a
-        folder holding it ("contains-project", ruling R34: the project would be packed twice; also
-        with session-only), items inside the zipped project, and items inside another outside item.
-        A picked junction to an ordinary folder is walked.
+        Ruling R45: an item's absolute form must pass safetext.is_safe_local_path before anything
+        looks at it. One that does not (a UNC, \\\\?\\ or device path, a reserved name, a stream) is
+        excluded as "unsafe-path" and never touched. launch is None when the transcript's launch
+        folder is not trusted: nothing is compared with it or looked up there.
+
+        Every other check runs on the item as written and as resolved (through junctions and
+        symlinks): the private profile and the credential stores under home (R46) are refused, as are
+        items inside the Claude dir, the project root or a folder holding it ("contains-project",
+        ruling R34: the project would be packed twice; also with session-only), items inside the
+        zipped project, and items inside another outside item. A picked junction to an ordinary
+        folder is walked.
         """
         if not items:
             return
+        paths: list[str] = []
+        refused: set[str] = set()
+        for p in items:
+            path = os.path.abspath(str(p))
+            if is_safe_local_path(path):
+                paths.append(path)
+            elif os.path.normcase(path) not in refused:
+                refused.add(os.path.normcase(path))
+                self.exclude(path, UNSAFE_PATH)
+        if not paths:
+            return
         base = SESSION_FILES
         n = 1
-        while os.path.lexists(lp(launch / base)):
+        while launch is not None and os.path.lexists(lp(launch / base)):
             n += 1
             base = f"{SESSION_FILES}-{n}"
-        paths = [os.path.abspath(str(p)) for p in items]
         keys = [forms(p) for p in paths]
-        launch_keys = forms(launch)
+        launch_keys = forms(launch) if launch is not None else set()
         # Refused, so they hold no other item: a pick beside the project inside a refused parent stays.
         holds_project = [within(launch_keys, ks) for ks in keys]
 
@@ -476,7 +518,7 @@ class Collector:
                 continue
             done.add(path_key(path))
             name = ntpath.basename(path.rstrip("\\/"))
-            if self.guard.private(path):
+            if self.guard.outside_private(path):
                 self.exclude(path, "private-profile")
                 continue
             if self.guard.in_claude_dir(path):

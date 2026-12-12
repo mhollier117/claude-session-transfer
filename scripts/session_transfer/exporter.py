@@ -42,6 +42,7 @@ from .archive import UnsafeZipError, ZipBuilder, validate_zip
 from .env import Env, encode_folder_name, known_folder, lp, replace_with_retry
 from .exporter_collect import (Collector, Item, PrivateGuard, TreeStats, forms, plan_files, readable,
                                scan_transcript, within)
+from .safetext import is_safe_local_folder, is_safe_local_path
 
 WARN_BYTES = 4 * 1024**3
 """A zip larger than this gets warning "over-4gb" (the FAT32 file limit; transfer is by USB)."""
@@ -73,12 +74,13 @@ class ExportOptions:
 class _Ctx:
     sid: str
     loc: tr.SessionLocation
-    launch: Path
-    launch_str: str
+    launch: Path | None  # None: the transcript's launch folder is not trusted (R45), never looked at
+    launch_str: str | None  # the manifest's launch_folder: the cwd that matched its project folder
+    launch_unverified: str | None  # R45: the cwd text when none matched (text only)
     cut_mode: str
     cut: tr.CutPoint
     title: str | None
-    memory_root: Path
+    memory_root: Path | None  # None when the launch folder is not trusted
     memory_dir: Path | None
     memory_folder_name: str
     project_included: bool
@@ -169,10 +171,12 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
     cwd, matched = tr.launch_cwd(loc.transcript, loc.project_dir.name)
     if cwd is None:
         raise ExportError("no launch folder recorded in the transcript", [str(loc.transcript)])
-    if not matched:
-        warnings.append("launch-folder-guessed")
-    launch = Path(cwd)
-    exists = os.path.isdir(lp(launch))
+    # R45: the transcript may have come from a crafted zip, so its cwd is attacker text. Only a cwd that
+    # matches the session's project folder, in a form that is looked up exactly as written, is used.
+    untrusted = "launch-folder-unverified" if not matched else (
+        "launch-folder-unsafe" if not is_safe_local_path(cwd) else None)
+    if untrusted:
+        warnings.append(untrusted)
 
     mode = _cut_mode(opts)
     # R39: export invocations stamped by the time of this session's newest export note belong to an
@@ -184,14 +188,30 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
     except ValueError as e:
         raise ExportError(str(e), [sid]) from e
     title = tr.session_title(loc.transcript, loc.session_dir)
-
-    memory_root = gitops.memory_root(launch) if exists else launch
+    name = suggested_name(cwd, title, sid, datetime.now())  # text only: slugged to [a-z0-9-]
     projects = env.claude_dir / "projects"
+
+    if untrusted:
+        # Session-only, and nothing is looked up at the cwd: no isdir, no git, no private-profile
+        # check (it resolves links), no zipping. Memory comes from the session's own project folder,
+        # never from a folder name derived from the cwd (that could be another project's memory).
+        own = loc.project_dir.name
+        memory_dir = projects / own / "memory"
+        return _Ctx(sid=sid, loc=loc, launch=None, launch_str=cwd if matched else None,
+                    launch_unverified=None if matched else cwd, cut_mode=mode, cut=cut, title=title,
+                    memory_root=None, memory_dir=memory_dir if os.path.isdir(lp(memory_dir)) else None,
+                    memory_folder_name=own, project_included=False, project_reason=untrusted,
+                    enclosing=None, repos=[], suggested_name=name, out=_output_path(env, opts, name),
+                    warnings=warnings)
+
+    launch = Path(cwd)
+    exists = is_safe_local_folder(cwd)
+    memory_root = gitops.memory_root(launch) if exists else launch
     memory_dir = None
     memory_folder_name = encode_folder_name(str(memory_root))
-    for name in (encode_folder_name(str(memory_root)), encode_folder_name(cwd)):
-        if os.path.isdir(lp(projects / name / "memory")):
-            memory_dir, memory_folder_name = projects / name / "memory", name
+    for folder in (encode_folder_name(str(memory_root)), encode_folder_name(cwd)):
+        if os.path.isdir(lp(projects / folder / "memory")):
+            memory_dir, memory_folder_name = projects / folder / "memory", folder
             break
 
     enclosing = gitops.enclosing_repo(launch) if exists else None
@@ -210,9 +230,10 @@ def _prepare(env: Env, opts: ExportOptions) -> _Ctx:
         included, reason = True, None
     repos = gitops.find_repos(launch) if included else []
 
-    name = suggested_name(cwd, title, sid, datetime.now())
-    return _Ctx(sid, loc, launch, cwd, mode, cut, title, memory_root, memory_dir, memory_folder_name,
-                included, reason, enclosing, repos, name, _output_path(env, opts, name), warnings)
+    return _Ctx(sid=sid, loc=loc, launch=launch, launch_str=cwd, launch_unverified=None, cut_mode=mode, cut=cut,
+                title=title, memory_root=memory_root, memory_dir=memory_dir, memory_folder_name=memory_folder_name,
+                project_included=included, project_reason=reason, enclosing=enclosing, repos=repos,
+                suggested_name=name, out=_output_path(env, opts, name), warnings=warnings)
 
 
 # --------------------------------------------------------------------------- steps 3-5
@@ -277,17 +298,19 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
     """Everything the skill shows before exporting. Writes nothing."""
     ctx = _prepare(env, opts)
     col = _collect(env, opts, ctx, None, measure=True)
-    # A home folder, drive root or profile ancestor is not zipped, so files the session used
-    # there are outside files too.
-    cand_root = env.claude_dir if ctx.project_reason == "home-or-drive-root" else ctx.launch
+    # A home folder, drive root or profile ancestor is not zipped, nor is an untrusted launch folder
+    # (R45), so files the session used there are outside files too.
+    cand_root = ctx.launch if ctx.launch is not None and ctx.project_reason != "home-or-drive-root" \
+        else env.claude_dir
     candidates = tr.external_candidates(ctx.loc.transcript, cand_root, env.claude_dir, home=env.home)
     # external_candidates compares path strings; the guard also sees junctions, symlinks, share
     # aliases and hard links, and a junction to the project or a folder holding it is caught resolved
-    # (R34), so nothing the export would refuse is offered.
+    # (R34), so nothing the export would refuse is offered. An unsafe-path candidate (R45) is reported
+    # as it is: the guard would look it up.
     guard = PrivateGuard(env.home, env.claude_dir)
-    launch_keys = forms(ctx.launch)
-    candidates = [c for c in candidates if not (guard.private(c.path) or guard.in_claude_dir(c.path)
-                                                or within(launch_keys, forms(c.path)))]
+    launch_keys = forms(ctx.launch) if ctx.launch is not None else set()
+    candidates = [c for c in candidates if c.kind == tr.UNSAFE_PATH or not (
+        guard.outside_private(c.path) or guard.in_claude_dir(c.path) or within(launch_keys, forms(c.path)))]
     project = {"included": ctx.project_included, "reason": ctx.project_reason, **_stats(col.project)}
     return {
         "session": {
@@ -295,6 +318,7 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
             "title": ctx.title,
             "transcript": str(ctx.loc.transcript),
             "launch_folder": ctx.launch_str,
+            "launch_folder_unverified": ctx.launch_unverified,
             "memory_folder": str(ctx.memory_dir) if ctx.memory_dir is not None else None,
         },
         "project": project,
@@ -335,8 +359,9 @@ def _manifest(env: Env, opts: ExportOptions, ctx: _Ctx, col: Collector, mcp: lis
             "sid": ctx.sid,
             "title": ctx.title,
             "launch_folder": ctx.launch_str,
+            "launch_folder_unverified": ctx.launch_unverified,  # R45: text only, nothing reads it to act
             "folder_name": ctx.loc.project_dir.name,
-            "memory_root": str(ctx.memory_root),
+            "memory_root": str(ctx.memory_root) if ctx.memory_root is not None else None,
             "memory_folder_name": ctx.memory_folder_name,
             "memory_included": ctx.memory_dir is not None,
             "project_included": ctx.project_included,

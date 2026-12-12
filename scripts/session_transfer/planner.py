@@ -139,7 +139,7 @@ class ImportPlan:
 class _Source:
     sid: str
     transcript_arc: str
-    launch: str
+    launch: str | None  # None: the exporter could not verify its launch folder (R45), a session-only zip
     folder_name: str
     memory_folder_name: str
     old_claude: str
@@ -221,10 +221,14 @@ def _read_source(manifest: dict) -> _Source:
             raise UnsafeZipError(f"manifest lists git repo {rel!r} twice")
         seen.add(rel.casefold())
 
+    # R45: null or missing when the exporter's transcript named no launch folder it could verify. The zip
+    # is then session-only; launch_folder_unverified (text) is never read.
+    launch = _text(source, "launch_folder", "source") if source.get("launch_folder") is not None else None
+
     return _Source(
         sid=sid,
         transcript_arc=transcript_arc,
-        launch=_text(source, "launch_folder", "source"),
+        launch=launch,
         folder_name=names["folder_name"],
         memory_folder_name=names["memory_folder_name"],
         old_claude=_text(exporter, "claude_dir", "exporter"),
@@ -482,7 +486,8 @@ def _pairs(src: _Source, env: Env, dest: Path, target_project_dir: Path, memory_
     pairs.append((str(old_projects / src.folder_name), str(target_project_dir)))
     pairs.append((str(old_projects / src.memory_folder_name), str(memory_dir.parent)))
     pairs.append((src.old_claude, str(env.claude_dir)))
-    pairs.append((src.launch, str(dest)))
+    if src.launch is not None:  # R45: a session-only zip without a launch folder has no such pair
+        pairs.append((src.launch, str(dest)))
     pairs.append((src.old_home, str(env.home)))
     return pairs
 
@@ -742,7 +747,9 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     sid = src.sid
     warnings: list[str] = []
     if isinstance(manifest.get("warnings"), list) and "launch-folder-guessed" in manifest["warnings"]:
-        warnings.append("launch-folder-guessed")
+        warnings.append("launch-folder-guessed")  # older zips (before R45)
+    if src.launch is None:
+        warnings.append("launch-folder-unverified")  # R45: old paths under it stay as they are
     if launch_name_info(src.launch).unsafe:  # R36: not refused, the import does not depend on the name
         warnings.append("unsafe-launch-name")
     home_root = _home_or_drive_root(dest, env.home)

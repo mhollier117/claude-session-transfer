@@ -5,7 +5,9 @@ import errno
 import io
 import json
 import os
+import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -64,6 +66,70 @@ def legacy_long_paths(monkeypatch):
             monkeypatch.setattr(os, name, raising(getattr(os, name)))
         for name in ("isfile", "isdir", "exists", "lexists", "islink", "isjunction"):
             monkeypatch.setattr(os.path, name, false(getattr(os.path, name)))
+
+    return activate
+
+
+def _remote(s: str) -> bool:
+    """A UNC or device path, plain or behind \\\\?\\ (\\\\server\\x, //server/x, \\\\?\\UNC\\..., \\\\.\\pipe\\...)."""
+    s = s.replace("/", "\\")
+    if s.startswith("\\\\?\\"):
+        return not re.match(r"[A-Za-z]:\\", s[4:])
+    return s.startswith("\\\\")
+
+
+_PROBES = {os: ("stat", "lstat", "scandir", "listdir"),
+           os.path: ("isdir", "isfile", "exists", "lexists", "realpath", "islink", "isjunction", "samefile")}
+
+
+@pytest.fixture
+def no_touch(monkeypatch):
+    """Factory: no_touch(*markers) -> Touches. From then on every filesystem probe (stat, lstat, scandir,
+    listdir, isdir, isfile, exists, lexists, realpath, islink, isjunction, samefile, open) and every
+    gitops.git call on a UNC or device path, or on a path holding one of the markers (case-insensitive),
+    is recorded in .attempts and raises AssertionError instead of running: nothing reaches the network or
+    the named folder. .git_cwds lists every git working directory, allowed or not.
+
+    On 3.12+ os.path.exists / isfile / isdir are C fast paths that never call os.stat, so each is spied on.
+    """
+
+    def activate(*markers: str) -> SimpleNamespace:
+        seen = SimpleNamespace(attempts=[], git_cwds=[])
+        folded = [m.casefold() for m in markers]
+
+        def bad(p) -> bool:
+            try:
+                s = os.fsdecode(os.fspath(p))
+            except TypeError:
+                return False
+            return _remote(s) or any(m in s.casefold() for m in folded)
+
+        def guard(name: str, fn):
+            def wrapper(*args, **kwargs):
+                if args and bad(args[0]):
+                    seen.attempts.append(f"{name}({args[0]!r})")
+                    raise AssertionError(f"{name} was called on {args[0]!r}")
+                return fn(*args, **kwargs)
+            return wrapper
+
+        for module, names in _PROBES.items():
+            for name in names:
+                monkeypatch.setattr(module, name, guard(name, getattr(module, name)))
+        monkeypatch.setattr(builtins, "open", guard("open", builtins.open))
+        monkeypatch.setattr(io, "open", guard("io.open", io.open))
+
+        from session_transfer import gitops
+        real_git = gitops.git
+
+        def git(*args, cwd, check=True):
+            seen.git_cwds.append(str(cwd))
+            if bad(cwd):
+                seen.attempts.append(f"git{args!r} in {cwd!r}")
+                raise AssertionError(f"git ran in {cwd!r}")
+            return real_git(*args, cwd=cwd, check=check)
+
+        monkeypatch.setattr(gitops, "git", git)
+        return seen
 
     return activate
 

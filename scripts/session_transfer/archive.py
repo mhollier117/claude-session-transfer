@@ -62,6 +62,13 @@ class FileEntry:
 # ------------------------------------------------------------------ names
 
 
+def is_reserved_name(component: str) -> bool:
+    """A path component Windows reads as a device (CON, NUL, COM1, LPT¹, CONIN$, ...): the part before the
+    first dot, without trailing spaces, compared case-insensitively ("nul .txt" and "Com1.log" are devices)."""
+    stem = component.partition(".")[0]
+    return stem.rstrip(" ").upper() in _RESERVED
+
+
 def check_entry_name(name: str) -> None:
     """Raise UnsafeZipError unless `name` is a safe relative entry name for Windows extraction."""
 
@@ -93,9 +100,9 @@ def check_entry_name(name: str) -> None:
             raise bad("component longer than 255 UTF-16 units")
         if any(c in _BAD_CHARS for c in comp):
             raise bad(f"component {comp!r} has a character Windows does not allow")
-        stem, _, ext = comp.partition(".")
-        if stem.rstrip(" ").upper() in _RESERVED:
+        if is_reserved_name(comp):
             raise bad(f"reserved device name {comp!r}")
+        stem, _, ext = comp.partition(".")
         if len(stem) <= 8 and len(ext) <= 3 and re.search(r"~[0-9]+$", stem):
             # 8.3 aliases (GIT~1) can resolve to an existing folder or file such as .git
             raise bad(f"component {comp!r} looks like an 8.3 short name")

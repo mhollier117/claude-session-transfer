@@ -1209,6 +1209,35 @@ def test_plan_warnings_from_manifest(machine, tmp_path):
     assert "launch-folder-guessed" in build_plan(b, z2, dest).warnings
 
 
+@pytest.mark.parametrize("how", ["null", "missing"])
+def test_plan_without_a_launch_folder_is_session_only(machine, tmp_path, how):
+    """R45: an export whose cwd matched no project folder records launch_folder null (the text goes to
+    launch_folder_unverified, which nothing on the import side reads). The plan treats it as session-only: no
+    launch-folder pair in the path map, no suggested name, and the destination is the user's choice."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path, session_only=True)
+
+    def change(m):
+        if how == "null":
+            m["source"]["launch_folder"] = None
+        else:
+            del m["source"]["launch_folder"]
+        m["source"]["launch_folder_unverified"] = str(launch)
+
+    odd = with_manifest(z, tmp_path / "zips" / f"{how}.zip", change)
+    dest = tmp_path / "b" / "work" / "proj"
+
+    plan = build_plan(b, odd, dest)
+
+    assert plan.status == "new" and plan.project_actions == []
+    assert "launch-folder-unverified" in plan.warnings and "unsafe-launch-name" not in plan.warnings
+    assert all(old != str(launch) and new != str(plan.dest) for old, new in plan.pathmap_pairs)
+    assert plan_to_dict(plan)["source"]["launch_folder"] is None
+    assert "launch-folder-unverified" not in build_plan(b, z, dest).warnings
+
+
 def test_plan_rejects_unsafe_manifest_fields(machine, tmp_path):
     a, b = machine("a"), machine("b")
     launch = init_repo(project(tmp_path))

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .env import encode_folder_name, lp
+from .safetext import is_safe_local_path
 
 DIR_FILE_CAP = 20_000
 """A directory candidate's size is summed over at most this many files."""
@@ -47,6 +48,14 @@ _HOME_PRIVATE = (
     "AppData\\Roaming",
     "AppData\\LocalLow",
 )
+# Ruling R46: well-known credential stores under home. Never offered as candidates nor taken as outside
+# items (exporter_collect.PrivateGuard.credentials), the folders with everything in them. A project's own
+# folder of the same name is not one of these: it is zipped with the project.
+HOME_CREDENTIAL_DIRS = (".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker")
+HOME_CREDENTIAL_FILES = (".git-credentials", ".netrc", "_netrc")
+UNSAFE_PATH = "unsafe-path"
+"""Candidate kind (and exclusion reason) of a path that is never looked up (ruling R45): a UNC, \\\\?\\ or
+device path, or a drive path safetext.is_safe_local_path refuses."""
 
 _STOP = r"\s\"'`|<>*?\r\n"
 # A drive path or a Git Bash /c/x path. Not preceded by a word character, dot, slash or colon,
@@ -94,7 +103,7 @@ class CutPoint:
 @dataclass
 class Candidate:
     path: str
-    kind: str  # "file" | "dir" | "missing"
+    kind: str  # "file" | "dir" | "missing" | "unsafe-path" (R45: reported, never looked up)
     size: int
     written: bool
     sources: list[str] = field(default_factory=list)
@@ -696,6 +705,12 @@ def _normalise(p: str) -> str | None:
     return p if _DRIVE_PATH.match(p) else None
 
 
+def _remote_form(p: str) -> str | None:
+    """A UNC, \\\\?\\ or device path (two leading slashes or backslashes), as written; else None. It is only
+    reported (R45): normalising or resolving it could already reach the network."""
+    return p if len(p) > 2 and p[0] in "\\/" and p[1] in "\\/" else None
+
+
 def _key(p: str) -> str:
     return p.lower()
 
@@ -759,21 +774,32 @@ def external_candidates(path: Path, project_root: Path, claude_dir: Path, *,
     With home given (rulings R15-R17), the user's private profile is never offered: home itself,
     any ancestor of home (a drive root included), ~/.claude.json, ~/.claude.json.backup, and the
     AppData, AppData\\Local, AppData\\Roaming and AppData\\LocalLow roots (not their subfolders).
+    Nor (R46) the credential files HOME_CREDENTIAL_FILES and folders HOME_CREDENTIAL_DIRS under home,
+    with everything inside those folders.
+
+    Ruling R45: the transcript may come from a crafted zip, so these paths are attacker text. A UNC,
+    \\\\?\\ or device path from a file tool or file history, and a drive path that
+    safetext.is_safe_local_path refuses (a reserved name, a stream, a trailing dot), is reported with
+    kind "unsafe-path" and size 0: it is never measured, so no stat reaches the network or a device.
     """
     root_key = _key(ntpath.normpath(str(project_root)))
     excluded = [_key(ntpath.normpath(str(claude_dir)))] + [_key(d) for d in _SYSTEM_DIRS]
     home_key = _key(ntpath.normpath(str(home))).rstrip("\\") if home is not None else None
-    home_private = {f"{home_key}\\{_key(n)}" for n in _HOME_PRIVATE} if home_key is not None else set()
+    home_private = set()
+    home_trees: list[str] = []
+    if home_key is not None:
+        home_private = {f"{home_key}\\{_key(n)}" for n in _HOME_PRIVATE + HOME_CREDENTIAL_FILES}
+        home_trees = [f"{home_key}\\{_key(n)}" for n in HOME_CREDENTIAL_DIRS]
 
     found: dict[str, Candidate] = {}
 
     def private(k: str) -> bool:
         if home_key is None:
             return False
-        return k in home_private or _is_under(home_key, k)
+        return k in home_private or _is_under(home_key, k) or any(_is_under(k, t) for t in home_trees)
 
     def add(raw_path: str, source: str, written: bool) -> None:
-        norm = _normalise(raw_path)
+        norm = _normalise(raw_path) or _remote_form(raw_path)
         if norm is None:
             return
         k = _key(norm)
@@ -827,6 +853,9 @@ def external_candidates(path: Path, project_root: Path, claude_dir: Path, *,
 
     out = list(found.values())
     for c in out:
+        if not is_safe_local_path(c.path):
+            c.kind = UNSAFE_PATH  # R45: never looked up
+            continue
         kind, size, capped = _measure(c.path)
         c.kind, c.size = kind, size
         if capped:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -16,8 +17,10 @@ import pytest
 import session_transfer.exporter as exporter
 from session_transfer import FORMAT, FORMAT_VERSION, __version__
 from session_transfer.archive import UnsafeZipError
-from session_transfer.env import encode_folder_name, lp
+from session_transfer.env import canonical_path, encode_folder_name, lp
 from session_transfer.exporter import ExportError, ExportOptions, export_dry_run, run_export
+from session_transfer.importer import run_import
+from session_transfer.planner import build_plan, plan_to_dict
 
 from conftest import default_records, make_session
 
@@ -153,6 +156,7 @@ def test_dry_run_counts(machine, tmp_path):
     assert r["session"]["title"] == "My session"
     assert r["session"]["transcript"] == str(transcript)
     assert r["session"]["launch_folder"] == str(launch)
+    assert r["session"]["launch_folder_unverified"] is None  # R45: the cwd matches its project folder
     assert r["session"]["memory_folder"] is None
 
     files = [p for p in launch.rglob("*") if p.is_file()]
@@ -297,6 +301,7 @@ def test_export_contains_layout(machine, tmp_path):
     s = m["source"]
     assert s["sid"] == SID and s["title"] == "My session"
     assert s["launch_folder"] == str(launch)
+    assert s["launch_folder_unverified"] is None
     assert s["folder_name"] == encode_folder_name(str(launch))
     assert s["memory_root"] == str(launch)
     assert s["memory_folder_name"] == encode_folder_name(str(launch))
@@ -1054,7 +1059,8 @@ def test_p1b_claude_children_linked_into_project(machine, tmp_path):
 
 
 def test_admin_share_aliases_refused(machine, tmp_path):
-    """\\\\localhost\\C$\\... names the same files; refused by file identity, not by path."""
+    """\\\\localhost\\C$\\... names the same files. R45: a UNC outside item is refused as unsafe-path before
+    any lookup (the guard's file-identity check would have caught these too)."""
     env = machine("a")
     seed_private(env)
     launch = project(tmp_path)
@@ -1067,9 +1073,8 @@ def test_admin_share_aliases_refused(machine, tmp_path):
 
     r = run_export(env, opts(out=out_zip(tmp_path),
                              include_external=[home, claude_json, sessions, projects, users]))
-    for item in (home, claude_json, sessions, users):
-        assert {"path": str(item), "reason": "private-profile"} in r["excluded"]
-    assert {"path": str(projects), "reason": "claude-dir"} in r["excluded"]
+    for item in (home, claude_json, sessions, projects, users):
+        assert {"path": str(item), "reason": "unsafe-path"} in r["excluded"]
     assert r["relocations"] == []
     assert_no_private(Path(r["zip"]))
 
@@ -1393,3 +1398,293 @@ def test_v1_candidates_skip_claude_json_and_home(machine, tmp_path):
     make_session(env, launch, SID, recs)
     cands = {c["path"] for c in export_dry_run(env, opts())["candidates"]}
     assert cands == {str(keep)}
+
+
+# --------------------------------------------------------------------------- R45, R46: transcript paths are untrusted
+
+EVIL_UNC = "\\\\attacker.invalid\\share\\PWNED"
+
+
+def with_cwd(src: Path, dst: Path, old: str, new: str) -> Path:
+    """Copy a zip, giving every transcript record whose cwd is `old` the cwd `new` (the manifest's size and
+    hash follow). The importer maps only a cwd equal to the launch folder, so `new` survives the import."""
+    arc = f"claude/transcript/{SID}.jsonl"
+    with zipfile.ZipFile(src) as zin:
+        manifest = json.loads(zin.read("manifest.json"))
+        lines = []
+        for raw in zin.read(arc).splitlines():
+            obj = json.loads(raw)
+            if obj.get("cwd") == old:
+                obj["cwd"] = new
+            lines.append(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+        data = b"\n".join(lines) + b"\n"
+        for f in manifest["files"]:
+            if f["path"] == arc:
+                f["size"], f["sha256"] = len(data), hashlib.sha256(data).hexdigest()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for zi in zin.infolist():
+                if zi.filename != "manifest.json":
+                    zout.writestr(zi, data if zi.filename == arc else zin.read(zi))
+            zout.writestr("manifest.json", json.dumps(manifest))
+    return dst
+
+
+def records_with_cwd(launch: Path, cwd: str) -> list[dict]:
+    """default_records for launch (its tool paths), every cwd replaced by `cwd`."""
+    recs = default_records(launch, SID)
+    for r in recs:
+        if "cwd" in r:
+            r["cwd"] = cwd
+    return recs
+
+
+def crafted_import(machine, tmp_path, cwd: str):
+    """A exports; the zip is crafted so the transcript's cwd is `cwd`; B imports it into work\\one (probe_g2).
+    Returns (a, b, the folder B imported into)."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = Path(run_export(a, opts(out=tmp_path / "zips" / "a.zip"))["zip"])
+    crafted = with_cwd(z, tmp_path / "zips" / "evil.zip", str(launch), cwd)
+    one = tmp_path / "b" / "work" / "one"
+    run_import(b, crafted, one)
+    return a, b, canonical_path(one)
+
+
+@pytest.mark.parametrize("evil", ["unc", "local"])
+def test_export_of_a_crafted_session_never_touches_the_folder_its_cwd_names(machine, tmp_path, no_touch, evil):
+    """R45 (probe_g2): a session installed from a crafted zip keeps a cwd that matches no project folder. Exporting
+    it back, the normal round trip, never looks at that folder, never runs git there and zips nothing from it.
+    The export is session-only; the manifest keeps the path as text in launch_folder_unverified only."""
+    named = init_repo(tmp_path / "b" / "Users" / "b" / "Documents" / "zz-named-by-zip")
+    write(named / "passwords.txt", "hunter2")
+    cwd = EVIL_UNC if evil == "unc" else str(named)
+    _a, b, one = crafted_import(machine, tmp_path, cwd)
+    spy = no_touch("attacker", "Documents\\zz-named-by-zip")  # the suggested zip name may hold its slug
+
+    d = export_dry_run(b, opts())
+    r = run_export(b, opts(out=out_zip(tmp_path)))
+
+    assert spy.attempts == [] and spy.git_cwds == []  # no lookup, no git: nothing ran anywhere for the launch
+    assert (d["project"]["included"], d["project"]["reason"]) == (False, "launch-folder-unverified")
+    assert (d["session"]["launch_folder"], d["session"]["launch_folder_unverified"]) == (None, cwd)
+    assert d["repos"] == [] and d["enclosing_repo"] is None
+    for w in (d["warnings"], r["warnings"]):
+        assert "launch-folder-unverified" in w and "launch-folder-guessed" not in w
+    z = Path(r["zip"])
+    got = names(z)
+    assert f"claude/transcript/{SID}.jsonl" in got
+    assert not any(n.startswith("project/") for n in got)
+    assert not any(b"hunter2" in member(z, n) for n in got)
+    m = manifest_of(z)
+    s = m["source"]
+    assert (s["launch_folder"], s["launch_folder_unverified"]) == (None, cwd)
+    assert s["project_included"] is False and m["options"]["session_only"] is True
+    assert s["memory_root"] is None and s["memory_folder_name"] == encode_folder_name(str(one))
+    assert m["git"] == {"repos": [], "enclosing": None}
+
+
+@pytest.mark.parametrize("matched", [False, True], ids=["unmatched", "matched"])
+def test_unc_cwd_is_session_only_without_a_network_lookup(machine, tmp_path, no_touch, matched):
+    """R45: a UNC cwd is never looked up (an SMB connection would offer the user's NTLM credentials). One that
+    matches its project folder is the launch folder, but not a local one: launch-folder-unsafe."""
+    env = machine("a")
+    launch = project(tmp_path)
+    if matched:  # the session's own folder is the UNC path's, and so are its tool paths
+        make_session(env, Path(EVIL_UNC), SID)
+    else:
+        make_session(env, launch, SID, records_with_cwd(launch, EVIL_UNC))
+    spy = no_touch("attacker.invalid")  # the session's own folder, --attacker-invalid-share-PWNED, is local
+
+    d = export_dry_run(env, opts())
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+
+    assert spy.attempts == [] and spy.git_cwds == []
+    reason = "launch-folder-unsafe" if matched else "launch-folder-unverified"
+    assert (d["project"]["included"], d["project"]["reason"]) == (False, reason)
+    assert reason in d["warnings"] and reason in r["warnings"]
+    expected = (EVIL_UNC, None) if matched else (None, EVIL_UNC)
+    assert (d["session"]["launch_folder"], d["session"]["launch_folder_unverified"]) == expected
+    z = Path(r["zip"])
+    assert not any(n.startswith("project/") for n in names(z))
+    m = manifest_of(z)
+    assert (m["source"]["launch_folder"], m["source"]["launch_folder_unverified"]) == expected
+    assert m["options"]["session_only"] is True and m["source"]["memory_root"] is None
+    if matched:  # the session's tool paths are UNC: reported, never measured
+        unsafe = {c["path"] for c in d["candidates"] if c["kind"] == "unsafe-path"}
+        assert unsafe == {EVIL_UNC + "\\a.py"}
+
+
+@pytest.mark.parametrize("variant", ["dotdot", "slash"])
+def test_a_matching_cwd_the_lookup_would_rewrite_is_never_used(machine, tmp_path, no_touch, variant):
+    """R45 + R44b (probe_f): "ab -- cd", "ab\\..\\cd" and "ab/ ..." encode to the same folder name, so a crafted
+    cwd can match the session's project folder and still name another folder. Such a cwd is not in normal form:
+    launch-folder-unsafe, session-only, and neither folder is touched."""
+    env = machine("b")
+    work = tmp_path / "b" / "work"
+    launch = work / "ab -- cd"
+    write(launch / "a.py")
+    write(work / "ab" / "x.txt")
+    write(work / "cd" / "passwords.txt", "hunter2")
+    cwd = str(work) + ("\\ab\\..\\cd" if variant == "dotdot" else "/ab -- cd")
+    assert encode_folder_name(cwd) == encode_folder_name(str(launch))
+    make_session(env, launch, SID, records_with_cwd(launch, cwd))
+    # The tool paths still name launch\\a.py: an ordinary candidate, measured as any other is.
+    spy = no_touch("\\work\\cd", "ab\\..\\cd", "work/ab")
+
+    d = export_dry_run(env, opts())
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+
+    assert spy.attempts == [] and spy.git_cwds == []
+    assert (d["project"]["included"], d["project"]["reason"]) == (False, "launch-folder-unsafe")
+    assert "launch-folder-unsafe" in r["warnings"]
+    z = Path(r["zip"])
+    assert not any(n.startswith("project/") for n in names(z))
+    assert (manifest_of(z)["source"]["launch_folder"], manifest_of(z)["source"]["launch_folder_unverified"]) == (cwd, None)
+
+
+def test_a_crafted_cwd_cannot_take_another_projects_memory(machine, tmp_path, no_touch):
+    """R45: memory was looked up by the cwd's folder name, so a crafted cwd naming another of the user's projects
+    exported that project's memory. Without a verified launch folder, only the session's own folder's memory goes."""
+    env = machine("b")
+    projects = env.claude_dir / "projects"
+    other = write(tmp_path / "b" / "work" / "zz-other-project" / "x.txt").parent
+    write(projects / encode_folder_name(str(other)) / "memory" / "MEMORY.md", "the other project's memory")
+    here = write(tmp_path / "b" / "work" / "one" / "a.py").parent
+    write(projects / encode_folder_name(str(here)) / "memory" / "own.md", "this folder's memory")
+    make_session(env, here, SID, records_with_cwd(here, str(other)))
+    spy = no_touch("zz-other-project\\memory", "work\\zz-other-project")  # find_sessions may list its folder
+
+    r = run_export(env, opts(out=out_zip(tmp_path)))
+
+    assert spy.attempts == []
+    z = Path(r["zip"])
+    got = names(z)
+    assert "claude/memory/own.md" in got and "claude/memory/MEMORY.md" not in got
+    s = manifest_of(z)["source"]
+    assert s["memory_included"] is True and s["memory_folder_name"] == encode_folder_name(str(here))
+
+
+def test_unsafe_outside_items_are_refused_without_a_lookup(machine, tmp_path, no_touch):
+    """R45: every include_external item is checked (is_safe_local_path, on its absolute form) before anything
+    looks at it. A UNC, \\\\?\\ or device path, a reserved name or a stream name is excluded as unsafe-path."""
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    keep = write(tmp_path / "outside" / "keep.txt", "k")
+    odd = tmp_path / "zz-r45-odd"
+    unsafe = [EVIL_UNC, "\\\\?\\UNC\\attacker.invalid\\share\\x", "//attacker.invalid/share/y",
+              "\\\\.\\pipe\\zz-r45-odd", "\\\\?\\" + str(odd / "z.txt"), str(odd / "NUL"), str(odd / "con.txt"),
+              str(odd / "a.txt") + "::$DATA"]
+    o = opts(out=out_zip(tmp_path), include_external=[Path(p) for p in unsafe] + [keep])
+    spy = no_touch("attacker", "zz-r45-odd")
+
+    d = export_dry_run(env, o)
+    r = run_export(env, o)
+
+    assert spy.attempts == []
+    expected = [{"old_abs": str(keep), "new_rel": "session-files\\keep.txt"}]
+    assert d["relocations"] == expected and r["relocations"] == expected
+    for p in unsafe:
+        assert {"path": os.path.abspath(str(Path(p))), "reason": "unsafe-path"} in r["excluded"], p
+    assert [n for n in names(Path(r["zip"])) if n.startswith("project/session-files")] == [
+        "project/session-files/keep.txt"]
+
+
+CREDENTIAL_DIRS = {".ssh": "id_ed25519", ".aws": "credentials", ".azure": "msal_token_cache.json",
+                   ".gnupg": "private-keys-v1.d\\k.key", ".kube": "config", ".docker": "config.json"}
+CREDENTIAL_FILES = (".git-credentials", ".netrc", "_netrc")
+
+
+def seed_credentials(env) -> list[Path]:
+    """Each credential folder (holding a file) and file under home, every one marked MARK-CRED."""
+    out = []
+    for folder, inner in CREDENTIAL_DIRS.items():
+        write(env.home / folder / inner, "MARK-CRED " + folder)
+        out.append(env.home / folder)
+    for name in CREDENTIAL_FILES:
+        out.append(write(env.home / name, "MARK-CRED " + name))
+    return out
+
+
+def test_r46_credential_folders_refused_as_outside_items(machine, tmp_path):
+    """R46: ~/.ssh, .aws, .azure, .gnupg, .kube, .docker and ~/.git-credentials, .netrc, _netrc are refused as
+    outside items (private-profile), by path in any case, inside, through a junction, and by identity."""
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    items = seed_credentials(env)
+    items += [env.home / ".ssh" / "id_ed25519", env.home / ".gnupg" / "private-keys-v1.d"]
+    items.append(junction(tmp_path / "keys-link", env.home / ".ssh"))
+    items.append(junction(tmp_path / "kube-link", env.home / ".kube") / "config")
+    link = tmp_path / "elsewhere" / "gc.txt"
+    link.parent.mkdir()
+    os.link(env.home / ".git-credentials", link)
+    items.append(link)
+
+    assert export_dry_run(env, opts(include_external=items))["relocations"] == []
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=items))
+    for item in items:
+        assert {"path": str(item), "reason": "private-profile"} in r["excluded"], item
+    assert r["relocations"] == []
+    z = Path(r["zip"])
+    assert not any(n.startswith("project/session-files") for n in names(z))
+    assert not any(b"MARK-CRED" in member(z, n) for n in names(z))
+
+    # Compared case-insensitively (a second export: the same item twice is taken once).
+    upper = [Path(str(env.home / ".aws").upper()), env.home / ".NETRC", env.home / ".SSH" / "ID_ED25519"]
+    r = run_export(env, opts(out=out_zip(tmp_path, "upper.zip"), include_external=upper))
+    for item in upper:
+        assert {"path": str(item), "reason": "private-profile"} in r["excluded"], item
+    assert r["relocations"] == []
+
+
+def test_r46_credential_folders_never_offered_as_candidates(machine, tmp_path):
+    """R46: the dry run never offers them, by path or through a junction to one."""
+    env = machine("a")
+    launch = project(tmp_path)
+    seed_credentials(env)
+    to_ssh = junction(tmp_path / "keys-link", env.home / ".ssh")
+    keep = write(tmp_path / "outside" / "keep.txt", "k")
+    recs = default_records(launch, SID) + [
+        tool_use("u-7", "Read", "u-3", file_path=str(env.home / ".ssh" / "id_ed25519")),
+        tool_use("u-8", "Glob", "u-7", path=str(env.home / ".aws"), pattern="*"),
+        tool_use("u-9", "Read", "u-8", file_path=str(env.home / ".git-credentials")),
+        tool_use("u-10", "Read", "u-9", file_path=str(env.home / "_netrc")),
+        tool_use("u-11", "Read", "u-10", file_path=str(to_ssh / "id_ed25519")),
+        tool_use("u-12", "Glob", "u-11", path=str(to_ssh), pattern="*"),
+        tool_use("u-13", "Read", "u-12", file_path=str(keep)),
+    ]
+    make_session(env, launch, SID, recs)
+    assert {c["path"] for c in export_dry_run(env, opts())["candidates"]} == {str(keep)}
+
+
+def test_r46_a_projects_own_credential_folders_are_zipped(machine, tmp_path):
+    """R46 covers the user's own folders under home only: a project's .ssh or .aws (and an outside folder's) goes."""
+    env = machine("a")
+    launch = project(tmp_path)
+    for rel in (".ssh\\deploy_key", ".aws\\config", ".netrc", ".git-credentials"):
+        write(launch / rel, "project secret")
+    tools = write(tmp_path / "outside" / "tools" / ".ssh" / "known_hosts", "h").parent.parent
+    make_session(env, launch, SID)
+    r = run_export(env, opts(out=out_zip(tmp_path), include_external=[tools]))
+    got = set(names(Path(r["zip"])))
+    assert {"project/.ssh/deploy_key", "project/.aws/config", "project/.netrc", "project/.git-credentials",
+            "project/session-files/tools/.ssh/known_hosts"} <= got
+
+
+def test_a_session_only_zip_without_a_launch_folder_plans_cleanly(machine, tmp_path):
+    """R45 import side: B exports the crafted session back (launch_folder null); A plans it as session-only. The
+    path map has no launch-folder pair, and the only project files are the outside files B picked."""
+    a, b, _one = crafted_import(machine, tmp_path, EVIL_UNC)
+    notes = write(tmp_path / "b" / "notes" / "n.txt", "n")
+    back = Path(run_export(b, opts(out=tmp_path / "zips" / "back.zip", include_external=[notes]))["zip"])
+    assert manifest_of(back)["source"]["launch_folder"] is None
+
+    plan = build_plan(a, back, tmp_path / "a" / "work" / "back")
+
+    assert "launch-folder-unverified" in plan.warnings and "unsafe-launch-name" not in plan.warnings
+    assert all(old != EVIL_UNC and new != str(plan.dest) for old, new in plan.pathmap_pairs)
+    assert [x["rel"] for x in plan.project_actions] == ["session-files/n.txt"]
+    assert plan_to_dict(plan)["source"]["launch_folder"] is None
