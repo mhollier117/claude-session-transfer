@@ -271,7 +271,53 @@ def test_finish_renames_with_retry(tmp_path, monkeypatch):
     zp = tmp_path / "o.zip"
     with ZipBuilder(zp) as zb:
         zb.finish(base_manifest([]))
-    assert calls == [(zp.with_suffix(".partial"), zp)]
+    # I6: through lp(), so an output path past 259 characters renames too.
+    assert calls == [(Path(lp(zp.with_suffix(".partial"))), Path(lp(zp)))]
+
+
+def test_finish_at_a_long_output_path(tmp_path, legacy_long_paths):
+    """I6: without LongPathsEnabled a plain rename of a long .partial fails; finish goes through lp()."""
+    deep = tmp_path
+    for _ in range(14):
+        deep = deep / ("o" * 20)
+    os.makedirs(lp(deep))
+    zp = deep / "out.zip"
+    assert len(str(zp)) > 260
+    legacy_long_paths()
+    with ZipBuilder(zp) as zb:
+        zb.add_bytes(b"x", "project/x", "project")
+        zb.finish(base_manifest([]))
+    assert os.path.isfile(lp(zp)) and not os.path.lexists(lp(zp.with_suffix(".partial")))
+
+
+def test_abort_never_masks_the_original_error(tmp_path, monkeypatch):
+    """I6: a .partial that cannot be deleted (Defender or the indexer holding it) is retried for about 3 seconds
+    with R12's backoff, then left: the error that made the builder abort is the one raised."""
+    from session_transfer import archive
+
+    tries: list[str] = []
+    waits: list[float] = []
+
+    def held(path):
+        tries.append(path)
+        raise PermissionError(13, "The process cannot access the file", path, 32)
+
+    monkeypatch.setattr(archive.os, "unlink", held)
+    monkeypatch.setattr(archive.time, "sleep", waits.append)
+    zp = tmp_path / "o.zip"
+    with pytest.raises(RuntimeError, match="the real error"):
+        with ZipBuilder(zp) as zb:
+            zb.add_bytes(b"x", "project/x", "project")
+            raise RuntimeError("the real error")
+    assert len(tries) > 3 and 3.0 <= sum(waits) < 7.0
+    monkeypatch.undo()
+    os.unlink(lp(zp.with_suffix(".partial")))  # what the held file left behind
+    # Another kind of failure is not retried, and is not raised either.
+    calls: list[str] = []
+    monkeypatch.setattr(archive.os, "unlink", lambda p: (calls.append(p), (_ for _ in ()).throw(OSError(22, "bad"))))
+    zb = ZipBuilder(zp)
+    zb.abort()
+    assert len(calls) == 1
 
 
 def test_add_file_reads_through_long_path_prefix(tmp_path):

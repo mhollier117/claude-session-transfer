@@ -232,6 +232,15 @@ def test_cli_error_json(machine, tmp_path):
     r = st(a, work, "export", ok=False)  # no --session and no CLAUDE_CODE_SESSION_ID
     assert r["error"].startswith("UsageError: ") and "CLAUDE_CODE_SESSION_ID" in r["error"]
 
+    # I6: --out on a drive that is not there, in plain words (it was a raw FileNotFoundError).
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    drive = next((f"{c}:" for c in "QRSTUVWXYZ" if not os.path.exists(f"{c}:\\")), None)
+    if drive is not None:
+        r = st(a, work, "export", "--session", SID, "--out", f"{drive}\\handoff\\s.zip", ok=False)
+        assert r["error"] == "ExportError: cannot write the zip"
+        assert r["details"] == [f"the drive {drive} is not there (removed, or never connected)"]
+
 
 def test_cli_usage_errors_are_json(machine, tmp_path):
     """argparse would print usage to stderr and exit 2; the CLI answers in JSON and exits 1."""

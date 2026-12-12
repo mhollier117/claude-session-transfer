@@ -209,7 +209,7 @@ class ZipBuilder:
                 fout.write(body)
             self._zf.close()
             self._closed = True
-            replace_with_retry(self.partial, self.zip_path)
+            replace_with_retry(lp(self.partial), lp(self.zip_path))  # I6: long output paths too
         except BaseException:
             self.abort()
             raise
@@ -217,17 +217,36 @@ class ZipBuilder:
         return self.zip_path
 
     def abort(self) -> None:
-        """Close and delete the `.partial` file. Safe to call more than once."""
+        """Close and delete the `.partial` file. Safe to call more than once.
+
+        Best effort (ruling I6): a .partial that Defender or the indexer still holds is retried with ruling
+        R12's backoff (about 3 seconds), then left. abort runs while another error is on its way out, and it
+        must never replace that error with its own.
+        """
         if not self._closed:
             self._closed = True
             try:
                 self._zf.close()
             except Exception:
                 pass
+        _unlink_best_effort(self.partial)
+
+
+def _unlink_best_effort(path: Path) -> None:
+    delay, waited = 0.05, 0.0
+    while True:
         try:
-            os.unlink(lp(self.partial))
+            os.unlink(lp(path))
+            return
         except FileNotFoundError:
-            pass
+            return
+        except (OSError, ValueError) as e:
+            transient = isinstance(e, PermissionError) or getattr(e, "winerror", None) in (5, 32)
+            if not transient or waited >= 3.0:
+                return
+        time.sleep(delay)
+        waited += delay
+        delay *= 2
 
 
 # ------------------------------------------------------------------ reader

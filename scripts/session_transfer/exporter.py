@@ -22,6 +22,7 @@ Relocation ``new_rel`` values are Windows paths relative to the project root, wi
 
 from __future__ import annotations
 
+import errno
 import json
 import ntpath
 import os
@@ -435,8 +436,44 @@ def _manifest(env: Env, opts: ExportOptions, ctx: _Ctx, col: Collector, mcp: lis
     }
 
 
+_DISK_FULL = (112, 39)  # ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL
+_NOT_FOUND = (2, 3, 15, 53, 67, 161)  # file, path, drive, network path, network name, bad path name
+_IN_USE = (32, 33)  # sharing violation, lock violation
+
+
+def write_reason(e: OSError, out: Path) -> str:
+    """Ruling I6: why the zip at out could not be written, in plain words for the skill to show (a missing
+    drive or folder, access denied, a full disk, ...), never the raw exception."""
+    win = getattr(e, "winerror", None)
+    folder = out.parent
+    drive = os.path.splitdrive(os.path.abspath(str(out)))[0]
+    if win in _DISK_FULL or e.errno == errno.ENOSPC:
+        return f"the disk is full ({drive or folder})"
+    if win == 21:
+        return f"the drive {drive} is not ready (no disk in it?)"
+    if win == 19:
+        return f"the drive {drive} is write-protected"
+    if win in _IN_USE:
+        return f"another program has {out.name} or its folder open"
+    if isinstance(e, FileNotFoundError) or win in _NOT_FOUND:
+        if drive and not os.path.exists(drive + "\\"):
+            return f"the drive {drive} is not there (removed, or never connected)"
+        return f"the folder {folder} does not exist and could not be created"
+    if isinstance(e, PermissionError) or win == 5:
+        return f"access to {folder} is denied (a read-only or protected folder)"
+    return f"{e.strerror or e} ({folder})"
+
+
+def _cannot_write(e: OSError, out: Path) -> ExportError:
+    return ExportError("cannot write the zip", [write_reason(e, out)])
+
+
 def _write_zip(out: Path, col: Collector, skip: set[str], manifest_fn) -> list:
-    with ZipBuilder(out) as zb:
+    try:
+        zb = ZipBuilder(out)  # creates <zip>.partial
+    except OSError as e:
+        raise _cannot_write(e, out) from e
+    with zb:
         for item in col.items:
             if item.arc in skip:
                 continue
@@ -444,9 +481,12 @@ def _write_zip(out: Path, col: Collector, skip: set[str], manifest_fn) -> list:
                 zb.add_file(Path(item.src), item.arc, item.kind)
             except OSError as e:
                 if readable(item.src):  # the source is fine: writing failed (disk full, output locked)
-                    raise ExportError("cannot write the zip", [str(e)]) from e
+                    raise _cannot_write(e, out) from e
                 raise _AddFailed(item) from e
-        zb.finish(manifest_fn())
+        try:
+            zb.finish(manifest_fn())  # the manifest, then the rename to the final name
+        except OSError as e:
+            raise _cannot_write(e, out) from e
         return list(zb.entries)
 
 
@@ -516,7 +556,10 @@ def run_export(env: Env, opts: ExportOptions) -> dict:
         for i in col.unreadable:
             col.exclude(i.arc, "unreadable")
         mcp = tr.mcp_servers_used(tmp / f"{ctx.sid}.jsonl")
-        os.makedirs(lp(ctx.out.parent), exist_ok=True)
+        try:
+            os.makedirs(lp(ctx.out.parent), exist_ok=True)
+        except OSError as e:  # I6: a missing drive, a protected folder
+            raise _cannot_write(e, ctx.out) from e
 
         def warnings() -> list[str]:
             return ctx.warnings + col.warnings + ([f"unreadable-skipped:{len(skipped)}"] if skipped else [])

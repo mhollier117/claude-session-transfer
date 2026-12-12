@@ -639,9 +639,65 @@ def test_write_failure_is_not_reported_as_unreadable(machine, tmp_path, monkeypa
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(exporter.ZipBuilder, "add_file", disk_full)
-    with pytest.raises(ExportError, match="cannot write the zip"):
+    with pytest.raises(ExportError, match="cannot write the zip") as ei:
         run_export(env, opts(out=out_zip(tmp_path), skip_unreadable=True))
+    assert ei.value.details == [f"the disk is full ({out_zip(tmp_path).drive})"]  # I6: plain words
     assert list(out_zip(tmp_path).parent.iterdir()) == []
+
+
+def missing_drive() -> str:
+    for letter in "QRSTUVWXYZJKLMNOP":
+        if not os.path.exists(f"{letter}:\\"):
+            return f"{letter}:"
+    pytest.skip("every drive letter is in use")
+
+
+def test_out_on_a_missing_drive_is_a_plain_error(machine, tmp_path):
+    """I6: --out on a drive that is not there was a raw FileNotFoundError ([WinError 3] ... '\\\\?\\Q:\\')."""
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID, two_turn_records(launch))
+    drive = missing_drive()
+    with pytest.raises(ExportError) as ei:
+        run_export(env, opts(out=Path(f"{drive}\\handoff\\s.zip"), cut="last-prompt"))
+    assert str(ei.value) == "cannot write the zip"
+    assert ei.value.details == [f"the drive {drive} is not there (removed, or never connected)"]
+    assert not (env.claude_dir / "session-transfer").exists()  # no export note for a zip never written
+
+
+@pytest.mark.parametrize("where", ["create", "rename"])
+def test_output_access_denied_is_a_plain_error(machine, tmp_path, monkeypatch, where):
+    """I6: the .partial cannot be created (a protected folder), or the finished zip cannot be renamed into place.
+    Either way: ExportError with a plain reason, no zip and no .partial left."""
+    env = machine("a")
+    launch = project(tmp_path)
+    make_session(env, launch, SID)
+    denied = OSError(13, "Access is denied", "x", 5)  # a PermissionError with winerror 5
+    if where == "create":
+        def refuse(self, zip_path):
+            raise denied
+        monkeypatch.setattr(exporter.ZipBuilder, "__init__", refuse)
+    else:
+        def refuse(src, dst):
+            raise denied
+        monkeypatch.setattr("session_transfer.archive.replace_with_retry", refuse)
+    out = out_zip(tmp_path)
+    with pytest.raises(ExportError, match="cannot write the zip") as ei:
+        run_export(env, opts(out=out))
+    assert ei.value.details == [f"access to {out.parent} is denied (a read-only or protected folder)"]
+    assert list(out.parent.iterdir()) == []
+
+
+def test_write_reason_words(tmp_path):
+    """I6: each kind of output failure in plain words."""
+    out = tmp_path / "out" / "s.zip"
+    reason = exporter.write_reason
+    assert reason(OSError(28, "No space left on device", "x", 112), out) == f"the disk is full ({out.drive})"
+    assert reason(OSError(22, "not ready", "x", 21), out) == f"the drive {out.drive} is not ready (no disk in it?)"
+    assert reason(OSError(13, "write protected", "x", 19), out) == f"the drive {out.drive} is write-protected"
+    assert reason(OSError(13, "in use", "x", 32), out) == "another program has s.zip or its folder open"
+    assert reason(FileNotFoundError(2, "gone"), out) == f"the folder {out.parent} does not exist and could not be created"
+    assert reason(OSError(5, "Input/output error"), out) == f"Input/output error ({out.parent})"
 
 
 def test_long_path_in_project(machine, tmp_path):
