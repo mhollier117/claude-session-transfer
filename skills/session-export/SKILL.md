@@ -105,9 +105,11 @@ It prints one line: `{"found": true, "path": "...", "version": "3.x.y"}` or `{"f
 
 **Was this skill loaded for this request?** The cut (below) is anchored to the turn in which this export skill was
 invoked. If the user asks for the export again after other work (for example "do the export again" after a
-cancelled export), and this skill was not loaded in the current turn, invoke it again with the Skill tool
-before running any engine command. Otherwise the cut stays at the old request, and everything since is left
-out of the zip. The dry run's `cut` (step 3) shows what was kept, which catches the rest.
+cancelled export), and this skill has not been loaded since that latest request,
+invoke it again with the Skill tool before running any engine command. Otherwise the cut stays at the old
+request, and everything since is left out of the zip. A completion notice (the dry run's, or any other background task's) or a reply to one of your
+questions is not a new request: never re-invoke the skill for those, or the export conversation itself would
+land in the zip. The dry run's `cut` (step 3) shows what was kept, which catches the rest.
 
 ```powershell
 $env:CLAUDE_CODE_SESSION_ID
@@ -185,7 +187,9 @@ Show the user, plainly:
   verified;
 - what the conversation in the zip holds: "The zip will hold the conversation up to <last_kept_prompt_time>
   (<kept_lines> of <total_lines> lines)." When `human_prompts_after_cut` is above 0, add "<n> later prompts are not
-  included." (see "Prompts after the cut" below);
+  included." (see "Prompts after the cut" below). `last_kept_prompt_time` is a UTC timestamp: show it in local
+  time, as the time alone when it is today ("14:02") and with the date otherwise ("Dec 9, 14:02"). If it is null,
+  leave the "up to" part out;
 - the project folder: file count and size, with the `.git` and `node_modules` sizes. If it isn't included, say
   why, using the warning table;
 - the conversation and Claude data: file count and size;
