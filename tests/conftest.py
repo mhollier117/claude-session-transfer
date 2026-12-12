@@ -185,7 +185,7 @@ def cloud_only(monkeypatch):
                 st = self._entry.stat(follow_symlinks=follow_symlinks)
                 return _as_cloud_only(st) if key(self._entry.path) in marked else st
 
-        class Listing:
+        class Listing:  # an iterator, as os.scandir's is (os.walk on 3.12 calls next() on it)
             def __init__(self, it):
                 self._it = it
 
@@ -196,7 +196,10 @@ def cloud_only(monkeypatch):
                 self._it.close()
 
             def __iter__(self):
-                return (Entry(e) for e in self._it)
+                return self
+
+            def __next__(self):
+                return Entry(next(self._it))
 
             def close(self):
                 self._it.close()
