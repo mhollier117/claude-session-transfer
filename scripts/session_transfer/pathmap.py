@@ -3,6 +3,11 @@
 A path may appear in four forms: backslash, doubled backslash (JSON held inside a string),
 forward slash, and Git Bash (/c/...). One compiled regex matches all four for every pair
 in a single pass, so a replacement is never mapped a second time.
+
+A UNC path (\\\\server\\share\\...) matches with its leading separator in the first three forms
+(\\\\srv\\share, \\\\\\\\srv\\\\share, //srv/share); it has no Git Bash form. A replacement takes the
+form of the text it replaces, so a UNC new path is written //nas/home in a forward-slash or Git Bash
+match.
 """
 
 from __future__ import annotations
@@ -22,6 +27,9 @@ _ESC = r"(?<=\\[nrtbf])"
 _START_GIT = r"(?:(?<![A-Za-z0-9_.\-/])|" + _ESC + ")"
 # Drive-letter forms also accept a preceding "/" (file:///C:/...).
 _START_DRIVE = r"(?:(?<![A-Za-z0-9_.\-])|" + _ESC + ")"
+# A UNC path starts with its own two separators: no third one (nor a word) directly before them.
+_START_UNC = r"(?:(?<![A-Za-z0-9_.\-\\/])|" + _ESC + ")"
+_UNC = re.compile(r"^[\\/]{2}(?![\\/])")
 
 
 def _norm(path: str) -> str:
@@ -30,6 +38,11 @@ def _norm(path: str) -> str:
 
 def _components(path: str) -> list[str]:
     return [c for c in re.split(r"[\\/]+", path) if c]
+
+
+def _is_unc(path: str) -> bool:
+    """\\\\server\\share... (or //server/share...): _components drops the two leading separators."""
+    return bool(_UNC.match(path))
 
 
 class PathMap:
@@ -51,6 +64,7 @@ class PathMap:
         self._identity = [_norm(old) == _norm(new) for old, new in kept]
         self._pairs = [p for p, same in zip(kept, self._identity) if not same]
         self._new_parts = [_components(new) for _, new in kept]
+        self._new_unc = [_is_unc(new) for _, new in kept]
         self._regex = self._build() if self._pairs else None
         # Every match of a drive path's alternatives starts at "<letter>:" or at "/" (Git Bash form), so
         # map_text need only try the regex there. An old path that does not start with a drive (a share)
@@ -101,6 +115,12 @@ class PathMap:
         for i, (old, _new) in enumerate(self._all):
             parts = _components(old)
             esc = [re.escape(p) for p in parts]
+            if _is_unc(old):
+                # The separator is captured once (two backslashes, one, or '/'), doubled in front, and repeats.
+                sep = f"s{i}"
+                body = rf"(?P<{sep}>\\\\|\\|/)(?P={sep})" + f"(?P={sep})".join(esc)
+                alts.append(f"{_START_UNC}(?P<p{i}>{body}(?=(?P={sep})|{_END}))")
+                continue  # no Git Bash form
             if len(esc) > 1:
                 sep = f"s{i}"
                 # The separator is captured once (two backslashes, one, or '/') and must repeat.
@@ -122,8 +142,10 @@ class PathMap:
         parts = self._new_parts[i]
         if m.group(f"p{i}") is not None:
             sep = m.groupdict().get(f"s{i}") or "\\"
-            return sep.join(parts)
-        # Git Bash form: /<drive>/<components>
+            return (sep * 2 if self._new_unc[i] else "") + sep.join(parts)
+        # Git Bash form: /<drive>/<components>, or //<server>/<share>/... for a UNC new path
+        if self._new_unc[i]:
+            return "//" + "/".join(parts)
         drive_text = m.group(f"d{i}")
         dm = _DRIVE.match(parts[0]) if parts else None
         if not dm:

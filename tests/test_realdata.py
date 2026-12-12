@@ -21,6 +21,7 @@ made-up strings; those tests always run.
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import hashlib
 import itertools
@@ -29,6 +30,7 @@ import ntpath
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import zipfile
@@ -122,13 +124,42 @@ def _transcripts(projects: Path) -> list[_Info]:
     return out
 
 
-def _markers(path: Path) -> set[str]:
-    """Which _MARKERS the file's bytes hold (chunked, with an overlap so none is split)."""
+# A transcript written to in the last ten minutes may belong to a running session (the controller's own, for one):
+# it is never read where it lies, only copied (briefly opened) to a snapshot that the picker then reads.
+_RECENT_SECONDS = 600
+_snapshot_root: Path | None = None
+_snapshots: dict[tuple[str, str], Path] = {}
+
+
+def _readable(info: _Info) -> Path:
+    """The path to read info's transcript from: the real one, or for a recent one a snapshot copy in a temp
+    folder that is removed when the process exits."""
+    global _snapshot_root
+    if time.time() - info.mtime >= _RECENT_SECONDS:
+        return info.path
+    key = (info.folder, info.sid)
+    if key not in _snapshots:
+        if _snapshot_root is None:
+            _snapshot_root = Path(tempfile.mkdtemp(prefix="st-realdata-snapshots-"))
+            atexit.register(shutil.rmtree, str(_snapshot_root), True)
+        copy = _snapshot_root / info.folder / f"{info.sid}.jsonl"
+        os.makedirs(lp(copy.parent), exist_ok=True)
+        try:
+            shutil.copyfile(lp(info.path), lp(copy))
+        except OSError:
+            Path(lp(copy)).unlink(missing_ok=True)
+            return copy  # unreadable: reading the missing copy finds nothing
+        _snapshots[key] = copy
+    return _snapshots[key]
+
+
+def _markers(info: _Info) -> set[str]:
+    """Which _MARKERS the transcript's bytes hold (chunked, with an overlap so none is split)."""
     found: set[str] = set()
     keep = max(len(m) for m in _MARKERS.values()) - 1
     tail = b""
     try:
-        with open(lp(path), "rb") as f:
+        with open(lp(_readable(info)), "rb") as f:
             while len(found) < len(_MARKERS):
                 chunk = f.read(_CHUNK)
                 if not chunk:
@@ -144,7 +175,7 @@ def _markers(path: Path) -> set[str]:
 def _cwd(info: _Info) -> str | None:
     """The first cwd the transcript records (None: no launch folder, so not exportable). Stops there."""
     try:
-        with open(lp(info.path), "rb") as f:
+        with open(lp(_readable(info)), "rb") as f:
             for raw in f:
                 if b'"cwd"' in raw:
                     obj = _parse(raw)[1]
@@ -165,14 +196,15 @@ def _has_subagents(info: _Info) -> bool:
 
 
 def pick_sessions(projects: Path) -> list[Pick]:
-    """Task 14's picks, each a different session, at most MAX_PICKS. Reads only."""
+    """Task 14's picks, each a different session, at most MAX_PICKS. Reads only, and a recently written
+    transcript only through a snapshot copy (_readable)."""
     infos = sorted(_transcripts(projects), key=lambda i: (i.size, i.folder, i.sid))
     by_flag: dict[str, list[_Info]] = {"thinking": [], "fh-delta": [], "compact": []}
     enough = 4  # each kind is picked after at most three others, so four candidates always leave a new one
     for info in infos:  # smallest first
         if info.size > LARGE or all(len(v) >= enough for v in by_flag.values()):
             break
-        m = _markers(info.path)
+        m = _markers(info)
         if "cwd" not in m:
             continue  # no launch folder recorded: not exportable
         if {"thinking", "tool_use"} <= m:
@@ -203,7 +235,7 @@ def pick_sessions(projects: Path) -> list[Pick]:
     # else a launch folder with a space; a session that used tools, so paths under it appear in it.
     onedrive = (i for i in infos if "onedrive" in i.folder.casefold())
     spaced = (i for i in infos if " " in (_cwd(i) or ""))
-    take("onedrive-space", itertools.chain(onedrive, spaced), lambda i: "tool_use" in _markers(i.path))
+    take("onedrive-space", itertools.chain(onedrive, spaced), lambda i: "tool_use" in _markers(i))
     newest = sorted(infos, key=lambda i: i.mtime, reverse=True)
     take("newest-1", newest)
     take("newest-2", newest)
@@ -238,9 +270,11 @@ def _copy_tree(src: Path, dst: Path) -> int:
     return n
 
 
-def copy_session(pick: Pick, claude: Path) -> Path:
+def copy_session(pick: Pick, claude: Path, scratch: Path) -> Path:
     """Copy one real session's Claude data into the fake claude dir, keeping folder names. Returns the
-    copied transcript. The transcript is copied first: the newest sessions are live and being appended."""
+    copied transcript. The transcript is copied first: the newest sessions are live and being appended.
+    Every real file is only copied; what is read (the transcript's cwd, history.jsonl) is read from the copy.
+    scratch (under tmp) holds the copy of history.jsonl, which every running session appends to."""
     src_folder = REAL_PROJECTS / pick.folder
     dst_folder = claude / "projects" / pick.folder
     transcript = dst_folder / f"{pick.sid}.jsonl"
@@ -267,11 +301,13 @@ def copy_session(pick: Pick, claude: Path) -> Path:
     for name in sorted(names):
         _copy_tree(REAL_PROJECTS / name / "memory", claude / "projects" / name / "memory")
 
-    # This session's history.jsonl lines, and the paste-cache files they name.
+    # This session's history.jsonl lines, and the paste-cache files they name (from a copy: it is live).
     needle = pick.sid.encode("ascii")
     hashes: set[str] = set()
+    history = scratch / "history.jsonl"
     try:
-        with open(lp(REAL_CLAUDE / "history.jsonl"), "rb") as fin, open(lp(claude / "history.jsonl"), "ab") as fout:
+        _copy_file(REAL_CLAUDE / "history.jsonl", history)
+        with open(lp(history), "rb") as fin, open(lp(claude / "history.jsonl"), "ab") as fout:
             for raw in fin:
                 if needle not in raw or not raw.endswith(b"\n"):
                     continue
@@ -570,7 +606,7 @@ def test_real_session_round_trip(pick: Pick, machine, tmp_path, monkeypatch):
     assert not str(a.claude_dir).casefold().startswith(str(REAL_CLAUDE).casefold() + "\\")
 
     t0 = time.perf_counter()
-    copied = copy_session(pick, a.claude_dir)
+    copied = copy_session(pick, a.claude_dir, tmp_path / "snapshots")
     exp = run_export(a, ExportOptions(session_id=pick.sid, out=tmp_path / "zips" / "session.zip",
                                       session_only=True, cut="end"))
     t1 = time.perf_counter()
@@ -713,6 +749,25 @@ def test_walk_pair_flags_every_kind_of_wrong_output():
         problems = []
         walk_pair(src, bad, pm, "t", problems)
         assert problems, bad
+
+
+def test_a_recent_transcript_is_read_from_a_snapshot(tmp_path, monkeypatch):
+    mod = sys.modules[__name__]
+    projects = tmp_path / "projects"
+    monkeypatch.setattr(mod, "REAL_PROJECTS", projects)
+    monkeypatch.setattr(mod, "_snapshot_root", tmp_path / "snapshots")
+    monkeypatch.setattr(mod, "_snapshots", {})
+    for sid in ("old", "live"):
+        (projects / "P").mkdir(parents=True, exist_ok=True)
+        (projects / "P" / f"{sid}.jsonl").write_bytes(b'{"cwd":"C:\\\\w"}\n')
+    old = _Info("P", "old", 15, time.time() - 3600)
+    live = _Info("P", "live", 15, time.time())
+    assert _readable(old) == old.path
+    snap = _readable(live)
+    assert snap != live.path and snap.is_relative_to(tmp_path / "snapshots")
+    assert snap.read_bytes() == live.path.read_bytes() and _readable(live) == snap  # copied once
+    live.path.write_bytes(b"appended later\n")
+    assert _cwd(live) == "C:\\w" and "cwd" in _markers(live)  # both read the snapshot
 
 
 def test_check_jsonl_flags_a_reformatted_unchanged_line_and_skips_dropped(tmp_path):

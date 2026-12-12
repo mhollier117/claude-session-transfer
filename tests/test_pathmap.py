@@ -224,9 +224,62 @@ def test_map_text_equals_regex_sub():
         assert m.map_text(s) == m._regex.sub(m._repl, s), s
 
 
-def test_unc_old_prefix_still_maps():
-    """A pair whose old path does not start with a drive (e.g. a CLAUDE_CONFIG_DIR on a share) is mapped too."""
-    m = PathMap([(r"\\srv\share\claude", r"D:\c"), (r"C:\a", r"D:\b")])
-    text = r"see \\srv\share\claude\x and C:\a\y"
-    assert m.map_text(text) == m._regex.sub(m._repl, text)
-    assert r"D:\c\x" in m.map_text(text) and r"D:\b\y" in m.map_text(text)
+# A UNC old path (a CLAUDE_CONFIG_DIR on a share reaches the import as the manifest's old claude dir) matches with
+# its leading separator, in each of its three forms; it has no Git Bash form. The replacement takes the new path's
+# form, as for drive paths. Task 14 fix round 1: the leading \\ used to be left in front of the new path.
+_UNC_OLD = r"\\srv\share\claude"
+
+
+def test_unc_old_path_to_drive_new_path_in_all_three_forms():
+    m = PathMap([(_UNC_OLD, r"D:\c")])
+    assert m.map_text(r"see \\srv\share\claude\x") == r"see D:\c\x"
+    assert m.map_text(r"see \\\\srv\\share\\claude\\x") == r"see D:\\c\\x"
+    assert m.map_text("see //srv/share/claude/x") == "see D:/c/x"
+    assert m.map_text(r"\\SRV\Share\CLAUDE") == r"D:\c"
+
+
+def test_unc_old_path_to_unc_new_path_in_all_three_forms():
+    m = PathMap([(_UNC_OLD, r"\\nas\home\c")])
+    assert m.map_text(r"see \\srv\share\claude\x") == r"see \\nas\home\c\x"
+    assert m.map_text(r"see \\\\srv\\share\\claude\\x") == r"see \\\\nas\\home\\c\\x"
+    assert m.map_text("see //srv/share/claude/x") == "see //nas/home/c/x"
+
+
+def test_drive_old_path_to_unc_new_path_in_all_four_forms():
+    m = PathMap([(r"C:\a", r"\\nas\home\c")])
+    assert m.map_text(r"C:\a\x") == r"\\nas\home\c\x"
+    assert m.map_text(r"C:\\a\\x") == r"\\\\nas\\home\\c\\x"
+    assert m.map_text("C:/a/x") == "//nas/home/c/x"
+    assert m.map_text("/c/a/x") == "//nas/home/c/x"  # Git Bash writes a share as //server/share
+
+
+def test_unc_boundaries():
+    m = PathMap([(r"\\srv\share", r"D:\c")])
+    for s in (r"\\srv\share2\x", r"\\srv\shared", r"x\\srv\share", r"\\\srv\share", r"\srv\share", "/srv/share",
+              "/s/srv/share"):
+        assert m.map_text(s) == s, s
+    assert m.map_text(r"a\n\\srv\share\x") == r"a\nD:\c\x"  # a JSON escape before the path is a boundary
+
+
+# UNC pairs beside drive pairs, against expected strings written by hand: the code before fix round 1 got UNC wrong,
+# so it cannot serve as the reference here.
+_MIXED = [(_UNC_OLD, r"D:\c"), (r"\\srv\share", r"\\nas\home"), (r"C:\a", r"\\nas\home\b"),
+          (r"C:\Users\me", r"D:\Users\you")]
+_UNC_CASES = [
+    (r"\\srv\share\claude\x and \\srv\share\other", r"D:\c\x and \\nas\home\other"),
+    ("//srv/share/claude and //srv/share/y", "D:/c and //nas/home/y"),
+    (r"\\\\srv\\share\\claude\\x and \\\\srv\\share\\y", r"D:\\c\\x and \\\\nas\\home\\y"),
+    (r"C:\a\f and /c/a/g and C:/Users/me/h and C:\\a\\i", r"\\nas\home\b\f and //nas/home/b/g and D:/Users/you/h and \\\\nas\\home\\b\\i"),
+    (r"\\SRV\SHARE\x", r"\\nas\home\x"),
+    (r"\\srv\share2 \\srv\sharex x\\srv\share", r"\\srv\share2 \\srv\sharex x\\srv\share"),
+    ("file://srv/share/x", "file://nas/home/x"),
+    (r"cd \\srv\share\claude && ls //srv/share/claude/p", r"cd D:\c && ls D:/c/p"),
+    (r"\\srv\share/claude", r"\\nas\home/claude"),  # mixed separators: only the consistent prefix matches
+    ('"\\\\srv\\share\\claude\\x"', '"D:\\c\\x"'),
+]
+
+
+def test_unc_cases_against_written_expectations():
+    m = PathMap(_MIXED)
+    for text, expected in _UNC_CASES:
+        assert m.map_text(text) == expected, text
