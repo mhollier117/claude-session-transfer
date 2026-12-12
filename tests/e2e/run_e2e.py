@@ -29,6 +29,13 @@ Work folders live in ``%LOCALAPPDATA%\\Temp\\st-e2e-<stamp>\\``. The run records
 ``e2e-state.json`` there as it goes; a run that was killed leaves that file, and the next run (or
 ``--cleanup-only``) cleans that run up first. Child ``claude`` processes get os.environ without the
 variables that tie them to the session running this script.
+
+Deletion guards. Before step 1 the run snapshots every session id the machine has (transcripts, the live
+registry, file-history, session-env, tasks, todos) and the id of the session running this script. It
+never records, nor deletes the data of, one of those ids or a live one. It deletes per-session data only
+once no transcript of that id is left in another project folder. Run folders count only when they are
+strictly inside the work folder. A stale state file is used only when its root, temp root and Claude dir
+are this machine's.
 """
 
 from __future__ import annotations
@@ -57,6 +64,7 @@ sys.path.insert(0, str(REPO / "scripts"))  # -I keeps the scripts folder off sys
 from session_transfer.env import canonical_path, default_env, encode_folder_name, lp  # noqa: E402
 from session_transfer.jsonl import is_skipped_block  # noqa: E402
 from session_transfer.liveness import START_UNKNOWN, process_start_filetime  # noqa: E402
+from session_transfer.transcript import find_sessions  # noqa: E402
 
 # Variables that tie a child `claude` to the session running this script (notes, Task 15).
 CHILD_DROP = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
@@ -361,10 +369,78 @@ def save_state(state: dict) -> None:
     os.replace(lp(tmp), lp(root / STATE_FILE))
 
 
-def note_sid(state: dict, sid) -> None:
-    if isinstance(sid, str) and UUID_RE.fullmatch(sid) and sid not in state["sids"]:
-        state["sids"].append(sid)
+def _names(folder: Path) -> list[str]:
+    try:
+        with os.scandir(lp(folder)) as it:
+            return [e.name for e in it]
+    except OSError:
+        return []
+
+
+def _sid(value) -> str | None:
+    """value as a lower-case session id, or None when it is not a UUID."""
+    if isinstance(value, str) and UUID_RE.fullmatch(value.lower()):
+        return value.lower()
+    return None
+
+
+def registry_sids(claude_dir: Path) -> set[str]:
+    """Session ids in Claude Code's live-session registry (sessions\\*.json): the sessions running now."""
+    out: set[str] = set()
+    for name in _names(claude_dir / "sessions"):
+        if not name.lower().endswith(".json"):
+            continue
+        try:
+            with open(lp(claude_dir / "sessions" / name), "rb") as fh:
+                data = json.loads(fh.read())
+        except (OSError, ValueError, RecursionError):
+            continue
+        sid = _sid(data.get("sessionId")) if isinstance(data, dict) else None
+        if sid:
+            out.add(sid)
+    return out
+
+
+def machine_sids(claude_dir: Path) -> set[str]:
+    """Every session id this machine has: transcript names in projects\\*\\, the live registry, and the entries of
+    file-history, session-env, tasks and todos (<sid>-agent-<id>.json)."""
+    found = set(registry_sids(claude_dir))
+    projects = claude_dir / "projects"
+    for folder in _names(projects):
+        found.update(n[:-6] for n in _names(projects / folder) if n.lower().endswith(".jsonl"))
+    for sub in ("file-history", "session-env", "tasks"):
+        found.update(_names(claude_dir / sub))
+    found.update(n[:36] for n in _names(claude_dir / "todos"))
+    return {s for s in map(_sid, found) if s}
+
+
+def protected_sids(state: dict) -> dict[str, str]:
+    """Session ids whose data the run must never delete -> why: every id the machine had before the run
+    (preexisting_sids), the session running this script (parent_sid, and CLAUDE_CODE_SESSION_ID now), and every
+    session in the live registry."""
+    out = {s: "it was on this machine before the run" for s in map(_sid, state.get("preexisting_sids") or []) if s}
+    for s in registry_sids(Path(state["claude_dir"])):
+        out[s] = "it is in the live-session registry"
+    for value in (state.get("parent_sid"), os.environ.get("CLAUDE_CODE_SESSION_ID")):
+        s = _sid(value)
+        if s:
+            out[s] = "it is the session running this script"
+    return out
+
+
+def note_sid(state: dict, sid) -> bool:
+    """Record sid as one of the run's sessions (cleanup deletes its data); never a protected one."""
+    s = _sid(sid)
+    if s is None:
+        return False
+    why = protected_sids(state).get(s)
+    if why:
+        say(f"   NOT recording session {s} as the run's: {why}")
+        return False
+    if s not in state["sids"]:
+        state["sids"].append(s)
         save_state(state)
+    return True
 
 
 def note_import(state: dict, out: dict) -> None:
@@ -408,14 +484,15 @@ def run_steps(chk: Checks, state: dict, claude: str) -> None:
                     "prints the marker you read. Reply DONE.", proj_a, max_turns=6, tools=("Read", "Write"),
                     accept_edits=True)
     sid = r1.get("session_id")
-    note_sid(state, sid)
     found = transcript_sids(claude_dir, proj_a)
-    for s in found:
-        note_sid(state, s)
     chk.check("1. claude -p in projA succeeded", r1 and not r1.get("is_error") and "DONE" in str(r1.get("result")),
               f"subtype {r1.get('subtype')}", fatal=True)
     chk.check("1. the sid found by scanning projects/<encode(projA)>/ is the CLI's session id",
               found == [sid], f"scan {found}, CLI {sid}", fatal=True)
+    why = protected_sids(state).get(str(sid).lower())
+    chk.check("1. the session id is new (not this script's session, not on the machine before, not live)",
+              why is None, why or "", fatal=True)
+    note_sid(state, sid)  # only now: cleanup deletes the data of every recorded id
     hello = proj_a / "hello.py"
     hello_text = hello.read_text(encoding="utf-8", errors="replace") if hello.is_file() else ""
     chk.check("1. projA\\hello.py exists and holds the marker", marker in hello_text, fatal=True)
@@ -551,11 +628,14 @@ def run_steps(chk: Checks, state: dict, claude: str) -> None:
     note_import(state, i3)
     _show(i3, IMPORT_KEYS)
     new_sid = i3.get("sid")
-    note_sid(state, new_sid)
     chk.check("7. copy import ok and verified, under a new session id",
               i3.get("ok") and (i3.get("verification") or {}).get("ok") and i3.get("session_action") == "copy"
               and isinstance(new_sid, str) and UUID_RE.fullmatch(new_sid) and new_sid != sid,
               str(i3.get("error") or new_sid), fatal=True)
+    why = protected_sids(state).get(new_sid)
+    chk.check("7. the copy's session id is new (not this script's session, not on the machine before, not live)",
+              why is None, why or "", fatal=True)
+    note_sid(state, new_sid)
     chk.check("7. resume_folder is projC and resume_sid the new id",
               norm(i3.get("resume_folder") or "") == norm(proj_c) and i3.get("resume_sid") == new_sid,
               f"{i3.get('resume_folder')} {i3.get('resume_sid')}", fatal=True)
@@ -620,6 +700,16 @@ def _under(path: str, root: Path) -> bool:
     return a == b or a.startswith(b.rstrip("\\") + "\\")
 
 
+def _inside(path, root: Path) -> bool:
+    """path is a non-empty text naming a folder strictly inside root (a run folder: projA, projB, projC)."""
+    return isinstance(path, str) and bool(path) and _under(path, root) and norm(os.path.abspath(path)) != norm(root)
+
+
+def _same_path(a, b) -> bool:
+    return isinstance(a, (str, Path)) and isinstance(b, (str, Path)) and \
+        norm(os.path.normpath(str(a))).rstrip("\\") == norm(os.path.normpath(str(b))).rstrip("\\")
+
+
 def _run_imports(imports: Path, root: Path) -> set[str]:
     """Import ids whose log names a zip or destination in the work folder (also failed imports)."""
     ids = set()
@@ -639,13 +729,17 @@ def _run_imports(imports: Path, root: Path) -> set[str]:
     return ids
 
 
-def _purge_entries(claude: str | None, folders: list[str], tag: str, sids: set[str], problems: list[str]) -> None:
+def _purge_entries(claude: str | None, folders: list[str], root: Path, tag: str, sids: set[str],
+                   problems: list[str]) -> None:
     """Remove what Claude Code itself keeps for each folder (its ~/.claude.json project entry): `claude purge`,
-    only when its dry run lists nothing but this run's items."""
+    only for a folder inside the work folder, and only when its dry run lists nothing but this run's items."""
     if not claude:
         problems.append("claude not on PATH: ~/.claude.json entries not purged")
         return
     for folder in folders:
+        if not _inside(folder, root):
+            problems.append(f"claude purge not run for {folder!r}: not inside the work folder")
+            continue
         run = dict(cwd=tempfile.gettempdir(), env=child_env(), stdin=subprocess.DEVNULL, capture_output=True,
                    text=True, encoding="utf-8", errors="replace", timeout=120)
         try:
@@ -694,17 +788,31 @@ def cleanup(state: dict, claude: str | None) -> tuple[list[str], list[str]]:
         problems.append(f"refusing to clean up: state does not look like an e2e run ({root})")
         return removed, problems
     sids = set(state["sids"])
+    run_folders = [f for f in folders if _inside(f, root)]
+    for f in folders:
+        if f not in run_folders:
+            problems.append(f"refusing to treat {f!r} as a run folder: not inside the work folder {root}")
 
-    for folder in folders:  # projects\<encoded folder>: every transcript there is this run's
+    for folder in run_folders:  # projects\<encoded folder>: every transcript there is this run's
         pd = project_dir(claude_dir, folder)
         if tag not in pd.name:
             problems.append(f"refusing to remove {pd}")
             continue
         sids.update(transcript_sids(claude_dir, folder))
         _rm(pd, removed, problems)
-    sids = {s for s in sids if UUID_RE.fullmatch(s)}
+    sids = {s for s in map(_sid, sids) if s}
 
+    # Per-session data goes only for an id the run made: never one the machine had before the run, the session
+    # running this script or a live one; and never while a transcript of it is left in another project folder
+    # (checked now that the run's own folders are gone).
+    protected = protected_sids(state)
     for sid in sorted(sids):
+        elsewhere = find_sessions(claude_dir, sid)
+        why = protected.get(sid) or (f"its transcript is in {elsewhere[0].project_dir}" if elsewhere else None)
+        if why:
+            problems.append(f"kept the per-session data of {sid}: {why}")
+            say(f"   KEPT the per-session data of {sid}: {why}")
+            continue
         for sub in ("session-env", "file-history", "tasks"):
             _rm(claude_dir / sub / sid, removed, problems)
         for sub, pattern in (("todos", f"{sid}-*"), (os.path.join("session-transfer", "exports"), f"{sid}-*.json")):
@@ -728,12 +836,12 @@ def cleanup(state: dict, claude: str | None) -> tuple[list[str], list[str]]:
         if not pre.get(key):
             _rmdir_if_empty(path, removed)
 
-    for folder in folders:  # Claude Code's own temp folder per project
+    for folder in run_folders:  # Claude Code's own temp folder per project
         t = temp_claude / encode_folder_name(folder)
         if tag in t.name:
             _rm(t, removed, problems)
 
-    _purge_entries(claude, folders, tag, sids, problems)
+    _purge_entries(claude, run_folders, root, tag, sids, problems)
 
     if root.parent == Path(state["temp_root"]) and tag in root.name:
         _rm(root, removed, problems)
@@ -780,30 +888,49 @@ def verify_clean(state: dict) -> tuple[list[str], int]:
     return left, history
 
 
-def sweep_stale(temp_root: Path, claude: str | None) -> None:
-    """Clean up runs that were killed before their own cleanup (their state file is still there)."""
+def sweep_stale(temp_root: Path, claude: str | None, claude_dir: Path | None = None) -> None:
+    """Clean up runs that were killed before their own cleanup (their state file is still there).
+
+    A state file is trusted only as far as this machine confirms it: its root must be the folder it sits in, its
+    temp_root the folder being swept, and its claude_dir this machine's Claude dir (claude_dir, default
+    default_env().claude_dir; compared ignoring case). cleanup() itself only touches run folders inside that root
+    and the data of session ids the machine did not have before the run. One bad state file never stops the
+    others from being handled.
+    """
+    expected = Path(claude_dir) if claude_dir is not None else default_env().claude_dir
     for d in sorted(temp_root.glob(PREFIX + "*")):
-        state_path = d / STATE_FILE
-        if not state_path.is_file():
-            say(f"stale work folder without {STATE_FILE}, left alone: {d}")
-            continue
         try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            say(f"unreadable {state_path}, left alone: {e}")
-            continue
-        if norm(state.get("root", "")) != norm(d):
-            say(f"{state_path} names another folder, left alone")
-            continue
-        if _alive(state):
-            say(f"run {d.name} is still running (pid {state.get('pid')}), left alone")
-            continue
-        say(f"== cleaning up the stale run {d.name}")
-        _, problems = cleanup(state, claude)
-        left, history = verify_clean(state)
-        for item in problems + [f"LEFT: {x}" for x in left]:
-            say(f"   {item}")
-        say(f"   stale run {d.name}: {len(left)} left, {len(problems)} problem(s), {history} history.jsonl line(s)")
+            state_path = d / STATE_FILE
+            if not state_path.is_file():
+                say(f"stale work folder without {STATE_FILE}, left alone: {d}")
+                continue
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                say(f"unreadable {state_path}, left alone: {e}")
+                continue
+            if not isinstance(state, dict) or not _same_path(state.get("root"), d):
+                say(f"{state_path} names another folder, left alone")
+                continue
+            if not _same_path(state.get("temp_root"), temp_root):
+                say(f"{state_path} names another temp folder, left alone")
+                continue
+            if not _same_path(state.get("claude_dir"), expected):
+                say(f"{state_path} names another Claude dir ({state.get('claude_dir')!r}, expected {expected}), "
+                    "left alone")
+                continue
+            if _alive(state):
+                say(f"run {d.name} is still running (pid {state.get('pid')}), left alone")
+                continue
+            say(f"== cleaning up the stale run {d.name}")
+            _, problems = cleanup(state, claude)
+            left, history = verify_clean(state)
+            for item in problems + [f"LEFT: {x}" for x in left]:
+                say(f"   {item}")
+            say(f"   stale run {d.name}: {len(left)} left, {len(problems)} problem(s), {history} history.jsonl "
+                "line(s)")
+        except Exception as e:  # a malformed state file: report it and go on with the next folder
+            say(f"stale run {d.name}: skipped after an error: {type(e).__name__}: {e}")
 
 
 # --------------------------------------------------------------------------- main
@@ -837,9 +964,11 @@ def main(argv: list[str] | None = None) -> int:
     say(f"engine: {st('--version').get('version')}")
     say(f"claude dir: {env.claude_dir}")
     say(f"log: {log_path}")
-    sweep_stale(temp_root, claude)
+    sweep_stale(temp_root, claude, env.claude_dir)
     if args.cleanup_only:
         return 0
+    parent_sid = _sid(os.environ.get("CLAUDE_CODE_SESSION_ID"))  # read here: child processes never see it
+    preexisting = sorted(machine_sids(env.claude_dir))  # after the sweep; nothing of these is ever deleted
 
     root = temp_root / f"{PREFIX}{stamp}"
     os.makedirs(lp(root))
@@ -850,12 +979,14 @@ def main(argv: list[str] | None = None) -> int:
         "proc_start": process_start_filetime(os.getpid()), "claude_dir": str(env.claude_dir), "home": str(env.home),
         "staging_root": str(env.staging_root), "temp_claude": str(Path(tempfile.gettempdir()) / "claude"),
         "folders": {name: str(root / name) for name in ("projA", "projB", "projC", "outside")},
-        "sids": [], "import_ids": [],
+        "sids": [], "import_ids": [], "parent_sid": parent_sid, "preexisting_sids": preexisting,
         "preexisting": {"session-transfer": session_transfer.is_dir(), "imports": (session_transfer / "imports").is_dir(),
                         "exports": (session_transfer / "exports").is_dir()},
     }
     save_state(state)
     say(f"work folder: {root}")
+    say(f"session ids already on this machine, never deleted: {len(preexisting)}; "
+        f"this script's session: {parent_sid or 'none'}")
 
     chk = Checks()
     try:
