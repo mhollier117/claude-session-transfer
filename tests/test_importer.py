@@ -1128,6 +1128,87 @@ def test_move_refused_when_live(machine, tmp_path):
     assert tree(tmp_path) == before
 
 
+def replace_setup(machine, tmp_path) -> tuple:
+    """A zip whose session extends B's copy in dest: auto resolves to replace."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = canonical_path(tmp_path / "b" / "work" / "proj")
+    existing = make_session(b, dest, SID, default_records(dest, SID)[:2])
+    assert build_plan(b, z, dest).session_action == "replace"
+    return b, z, dest, existing
+
+
+def test_replace_refused_when_the_session_opens_during_extraction(machine, tmp_path, monkeypatch):
+    """I4: the session is opened while the zip is extracted, after the plan's check. The import stops before
+    anything is written: no log, no backup, no project file, and the staging folder is removed."""
+    b, z, dest, existing = replace_setup(machine, tmp_path)
+    kept = existing.read_bytes()
+    real_extract = importer_mod.extract_verified
+
+    def extract_then_open(*args, **kw):
+        real_extract(*args, **kw)
+        register_live(b, SID)  # Claude Code registers the session it opens
+
+    monkeypatch.setattr(importer_mod, "extract_verified", extract_then_open)
+    with pytest.raises(ImportFailed) as ei:
+        run_import(b, z, dest)
+    d = ei.value.details
+    assert (d["reason"], d["import_id"], d["log"]) == ("session-live", None, None)
+    assert existing.read_bytes() == kept and not dest.exists()
+    assert not (b.claude_dir / "session-transfer").exists()
+    assert list(b.staging_root.iterdir()) == []
+
+
+def test_move_refused_when_the_session_opens_during_extraction(machine, tmp_path, monkeypatch):
+    """I4 for move_existing: the same re-check after extraction."""
+    a, b = machine("a"), machine("b")
+    launch = project(tmp_path)
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    old = canonical_path(tmp_path / "b" / "work" / "old-place")
+    old.mkdir(parents=True)
+    copy = make_session(b, old, SID, default_records(old, SID))
+    kept = copy.read_bytes()
+    real_extract = importer_mod.extract_verified
+    monkeypatch.setattr(importer_mod, "extract_verified",
+                        lambda *a_, **kw: (real_extract(*a_, **kw), register_live(b, SID)))
+    with pytest.raises(ImportFailed) as ei:
+        run_import(b, z, tmp_path / "b" / "work" / "new-place", move_existing=True)
+    assert (ei.value.details["reason"], ei.value.details["import_id"]) == ("session-live", None)
+    assert copy.read_bytes() == kept and not (b.claude_dir / "session-transfer").exists()
+
+
+def test_replace_refused_when_the_session_opens_before_the_backups(machine, tmp_path, monkeypatch):
+    """I4: is_live flips after the post-extraction check, while the project files are written. The import stops
+    right before its first backup: import_id and log are set, no backup was made, the existing copy is untouched,
+    and undo removes what the import wrote."""
+    from session_transfer.undo import undo_import
+
+    b, z, dest, existing = replace_setup(machine, tmp_path)
+    kept = existing.read_bytes()
+    calls: list[str] = []
+
+    def flips(claude_dir, sid):
+        calls.append(sid)
+        return len(calls) > 1  # live from the second check on
+
+    monkeypatch.setattr(importer_mod.liveness, "is_live", flips)
+    with pytest.raises(ImportFailed) as ei:
+        run_import(b, z, dest)
+    monkeypatch.undo()
+    d = ei.value.details
+    assert d["reason"] == "session-live" and d["import_id"] and d["log"] and calls == [SID, SID]
+    log = json.loads(Path(d["log"]).read_text(encoding="utf-8"))
+    assert log["finished"] is False and "error" in log
+    assert not [e for e in log["entries"] if e["op"] == "backup"]
+    assert existing.read_bytes() == kept
+    assert (dest / "a.py").is_file()  # the project files came first
+    u = undo_import(b, d["import_id"])
+    assert u["complete"] is True and not (dest / "a.py").exists() and existing.read_bytes() == kept
+
+
 # --------------------------------------------------------------------------- replace
 
 

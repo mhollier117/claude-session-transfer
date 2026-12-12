@@ -2,7 +2,8 @@
 
 run_import(env, zip, dest) plans the import with planner.build_plan (which writes nothing), then:
 
-1. refuses a replace of a session that is running, before anything is written (Review Focus 3);
+1. refuses a replace of a session that is running, before anything is written (Review Focus 3), and
+   checks again after extraction and right before its first backup (ruling I4);
 2. returns without writing anything when there is nothing to do, as on a second import of the
    same zip (Review Focus 5);
 3. extracts and verifies the zip into the staging folder;
@@ -87,7 +88,7 @@ from functools import partial
 from pathlib import Path
 from typing import Callable
 
-from . import gitops, gitsafe
+from . import gitops, gitsafe, liveness
 from . import transcript as tr
 from .archive import _remove_tree, extract_verified, open_member
 from .env import Env, encode_folder_name, lp, replace_with_retry
@@ -114,6 +115,10 @@ class ImportFailed(Exception):
     def __init__(self, message: str, details: dict | None = None):
         super().__init__(message)
         self.details: dict = dict(details or {})
+
+
+class _SessionLive(Exception):
+    """Ruling I4: the session a replace or move would back up became live after the plan."""
 
 
 # --------------------------------------------------------------------------- file helpers
@@ -776,11 +781,19 @@ def _tree_items(root: Path, target_root: Path, kind: str) -> list[_Side]:
     return items
 
 
+def _check_not_live(env: Env, plan: ImportPlan, when: str) -> None:
+    """Ruling I4: raise _SessionLive when the session a replace or move backs up is running now. The plan
+    checked it once; extraction and the project files can take minutes, and the user may have opened it."""
+    if liveness.is_live(env.claude_dir, plan.sid):
+        raise _SessionLive(f"session {plan.sid} was opened {when}; it cannot be replaced or moved while it is live")
+
+
 def _install_session_side(c: _Ctx, moves) -> tuple[Path, PathMap, str | None, frozenset] | None:
     """Back up what the session replaces, then install its side data. Returns the transcript to
     install last: (source, path map, new sid, dropped types), or None."""
     plan = c.plan
     if plan.session_action == "replace":
+        _check_not_live(c.env, plan, "during the import")  # I4: right before the first backup
         for loc in plan.existing:  # every copy, in every folder (spec 6.4)
             _backup_copy(c, loc)
         _backup_sid_data(c, plan.sid)
@@ -793,6 +806,7 @@ def _install_session_side(c: _Ctx, moves) -> tuple[Path, PathMap, str | None, fr
     source, to_backup = moves
     # Before any backup: the map reads the copy's launch folder and its repo (R27).
     pm = _move_map(c, source) if source is not None else None
+    _check_not_live(c.env, plan, "during the import")  # I4: right before the first backup
     backed = {_key(loc.transcript): _backup_copy(c, loc) for loc in to_backup}
     if source is None or pm is None:
         return None
@@ -1023,6 +1037,10 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     running session, or reason "move-unsafe" when move_existing would read a launch folder it cannot
     trust, R44); after writing began, details hold import_id, log and error.
 
+    Ruling I4: a replace or move checks the session's liveness again after extraction (before anything
+    is written) and right before its first backup (after the project files and git). Either one that
+    finds it live raises reason "session-live", with import_id and log set in the second case.
+
     The report's resume_folder and resume_sid are None, with warning "resume-folder-unknown", when an
     existing copy is here but its launch folder is not known safely (R44).
     """
@@ -1067,6 +1085,8 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     keep = os.environ.get("ST_KEEP_STAGING") == "1"
     log: _Log | None = None
     try:
+        if plan.session_action == "replace" or moves is not None:
+            _check_not_live(env, plan, "while the zip was extracted")  # I4: before anything is written
         log = _Log(env.claude_dir.joinpath(*_IMPORTS, plan.import_id), {
             "import_id": plan.import_id, "zip_identity": plan.zip_identity, "source_sid": plan.sid,
             "zip": str(plan.zip_path), "dest": str(plan.dest), "sid": plan.sid,
@@ -1089,6 +1109,12 @@ def run_import(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
     except BaseException as e:
         if log is not None:
             log.fail(_describe(e))
+        if isinstance(e, _SessionLive):
+            # I4: no backup was made. Before the log existed nothing was written (import_id None); after, the
+            # project files and git written so far are logged, and undo reverses them.
+            raise ImportFailed(str(e), {**live_details, "import_id": plan.import_id if log is not None else None,
+                                        "log": str(log.path) if log is not None else None,
+                                        "error": str(e)}) from e
         if isinstance(e, Exception):
             raise ImportFailed(f"import failed: {_describe(e)}", {
                 "import_id": plan.import_id if log is not None else None,
