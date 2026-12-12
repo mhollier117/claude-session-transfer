@@ -10,8 +10,8 @@ What is checked, per session (the zip's transcript and session-folder .jsonl fil
 - every installed string outside skipped blocks equals PathMap(plan pairs).map_text(the source string); skipped
   blocks and signatures are verbatim; a line the map leaves alone is written byte for byte;
 - an independent re-scan of B's Claude data (fresh regex, the four path forms, PathMap's boundaries) finds no
-  old home and no old launch folder outside skipped blocks, except where the text is a path under tmp: tmp sits
-  under the real home, so every new path starts with the old home;
+  old home and no old launch folder outside skipped blocks, except where the text is a path under B's folder
+  (tmp\\b): tmp sits under the real home, so every new path starts with the old home;
 - thinking blocks and signatures are as many as in the source.
 
 A table of per-session results is printed at the end and saved as realdata-results.json in pytest's basetemp
@@ -318,16 +318,16 @@ def path_regex(prefixes: Iterable[str]) -> re.Pattern[str] | None:
 
 
 class Rescan:
-    """Old home / old launch folder left in B's data, ignoring text that is a path under tmp (every new path
-    is one, and tmp sits under the old home)."""
+    """Old home / old launch folder left in B's data, ignoring text that is a path under B's own folder (tmp\\b:
+    every new path is one, and it sits under the old home). A machine-A path under tmp\\a is still a hit."""
 
     # Characters re.IGNORECASE matches to ASCII letters (U+0130, U+0131, U+017F, U+212A): a string holding one
     # skips the needle shortcut below.
-    _FOLDS = re.compile("[İıſK]")
+    _FOLDS = re.compile("[\u0130\u0131\u017f\u212a]")
 
-    def __init__(self, old: list[str], tmp: Path):
+    def __init__(self, old: list[str], new_root: Path):
         self.old_re = path_regex(old)
-        self.tmp_re = path_regex([str(tmp)])
+        self.new_re = path_regex([str(new_root)])
         # Every match holds each prefix's last component, so a string without any of them cannot match.
         # (A bare drive's Git Bash form /c has no colon: its needle is "", which every string holds.)
         lasts = [[c for c in re.split(r"[\\/]+", p) if c][-1].lower() for p in old]
@@ -342,7 +342,7 @@ class Rescan:
         if not any(n in low for n in self.needles) and not self._FOLDS.search(s):
             return
         for m in self.old_re.finditer(s):
-            if self.tmp_re.match(s, m.start()):
+            if self.new_re.match(s, m.start()):
                 continue
             if len(self.hits) < _MAX_PROBLEMS:
                 lo = max(0, m.start() - 60)
@@ -626,7 +626,7 @@ def test_real_session_round_trip(pick: Pick, machine, tmp_path, monkeypatch):
 
     src = manifest["source"]
     old = [manifest["exporter"]["home"]] + ([src["launch_folder"]] if src.get("launch_folder") else [])
-    rescan = Rescan(old, tmp_path)
+    rescan = Rescan(old, tmp_path / "b")  # every new path is under B's folder
     scanned = rescan.tree(b.claude_dir)
     for hit in rescan.hits:
         _problem(problems, f"old path left: {hit}" if hit else "")
@@ -661,7 +661,7 @@ _NEW = str(_TMP / "b" / "Users" / "b")
 
 
 def _hits(text: str) -> list[str]:
-    r = Rescan([_OLD_HOME, _OLD_LAUNCH], _TMP)
+    r = Rescan([_OLD_HOME, _OLD_LAUNCH], _TMP / "b")
     r.text(text, "t")
     return r.hits
 
@@ -670,11 +670,12 @@ def test_rescan_finds_a_leftover_old_path_in_every_form():
     for s in (r"C:\Users\mhollier\Documents\a.txt", "C:/Users/mhollier/a", r"C:\\Users\\mhollier\\a",
               "/c/Users/mhollier/a", r"see c:\USERS\MHOLLIER.", r"line\nC:\Users\mhollier", "file:///C:/Users/mhollier",
               r"C:\work\my proj\a.py", "C:/work/my proj", "/c/work/my proj/x",
-              "C:\\Users\\mholl\u0131er\\a"):  # dotless i: re.IGNORECASE matches it, str.lower() does not
+              "C:\\Users\\mholl\u0131er\\a",  # dotless i: re.IGNORECASE matches it, str.lower() does not
+              str(_TMP / "a" / "Users" / "a" / ".claude") + r"\x"):  # machine A's folder is not a new path
         assert _hits(s), s
 
 
-def test_rescan_ignores_new_paths_under_tmp_and_other_names():
+def test_rescan_ignores_new_paths_and_other_names():
     new_forms = (_NEW + r"\a.txt", _NEW.replace("\\", "/") + "/a", _NEW.replace("\\", "\\\\") + "\\\\a",
                  "/c" + _NEW[2:].replace("\\", "/") + "/a", str(_TMP / "b" / "work" / "my proj") + r"\x")
     for s in new_forms + (r"C:\Users\mhollier2\a", r"C:\Users\mhollier.old", r"xC:\Users\mhollier",
@@ -684,7 +685,7 @@ def test_rescan_ignores_new_paths_under_tmp_and_other_names():
 
 
 def test_rescan_skips_skipped_blocks_and_signatures_but_not_keys():
-    r = Rescan([_OLD_HOME], _TMP)
+    r = Rescan([_OLD_HOME], _TMP / "b")
     r.value({"content": [{"type": "thinking", "thinking": r"C:\Users\mhollier\a", "signature": "s"},
                          {"type": "image", "source": r"C:\Users\mhollier\b"},
                          {"type": "x", "encrypted_content": "e", "text": r"C:\Users\mhollier\c"}],
