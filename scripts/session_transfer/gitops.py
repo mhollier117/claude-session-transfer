@@ -2,9 +2,10 @@
 
 Ruling R48: a repo's own files may never steer or run anything.
 
-- R48b: no call runs hooks, an fsmonitor, the untracked cache or the system config (see _CONFIG and
-  _env), and `dirty` is never computed with a clean filter the repo's own config defines (_dirty): it
-  is None then, with warning "git-dirty-unknown:<rel>".
+- R48b: no call runs hooks, an fsmonitor or the untracked cache (_CONFIG), none inherits a variable
+  that points git at another repository (_env), and `dirty` is never computed with a clean filter the
+  repo's own config defines (_dirty): it is None then, with warning "git-dirty-unknown:<rel>". The
+  system and global config stay on (ruling R49): they belong to the machine and the user, not the zip.
 - R48c: before git runs in a repo the export uses, Python reads what git would follow first
   (_pointers_safe: commondir, a .git file's gitdir, core.worktree and include paths in the repo
   config, alternates). Anything that leaves the repo or this machine means git never runs there.
@@ -86,8 +87,9 @@ def _env() -> dict[str, str]:
     env["GIT_TERMINAL_PROMPT"] = "0"  # never block on a credential prompt
     env["GIT_ASKPASS"] = ""
     env["LC_ALL"] = "C"  # same output format on every machine
-    # R48b: no system config. The user's global config stays: their identity and longpaths matter.
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    # Ruling R49 (reversing that part of R48b): the system and global config are left on. Git for
+    # Windows installs the system config and the administrator controls it; its core.autocrlf=true and
+    # other machine defaults are what makes `dirty` right. Only repo-local config can come from a zip.
     return env
 
 

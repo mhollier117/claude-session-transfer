@@ -370,17 +370,41 @@ def test_a_filter_in_the_users_global_config_still_lets_dirty_be_computed(tmp_pa
     assert warnings == []
 
 
-def test_git_runs_without_system_config_or_inherited_repo_variables(tmp_path, monkeypatch):
+def test_git_runs_without_inherited_repo_variables(tmp_path, monkeypatch):
     repo = init_repo(tmp_path / "repo")
     elsewhere = init_repo(tmp_path / "elsewhere")
     monkeypatch.setenv("GIT_DIR", str(elsewhere / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(elsewhere))
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
     env = gitops._env()
-    assert env["GIT_CONFIG_NOSYSTEM"] == "1" and "GIT_DIR" not in env and "GIT_WORK_TREE" not in env
+    assert "GIT_DIR" not in env and "GIT_WORK_TREE" not in env
+    assert "GIT_CONFIG_NOSYSTEM" not in env  # R49: the system config is the administrator's, and trusted
     top = gitops.git("rev-parse", "--show-toplevel", cwd=repo).stdout.strip()
     assert same(top, repo)
-    scopes = gitops.git("config", "--show-scope", "--list", cwd=repo).stdout.splitlines()
-    assert not any(line.startswith("system\t") for line in scopes)
+
+
+def test_dirty_follows_the_system_config_autocrlf(tmp_path, monkeypatch):
+    """R49: Git for Windows' system config sets core.autocrlf=true. A clean checkout then has CRLF files over
+    LF blobs; once their stat data is stale (as after a copy or an import), status hashes them through
+    autocrlf, and only with the system config does it see them unchanged."""
+    system = tmp_path / "system.cfg"
+    system.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+    empty = tmp_path / "global.cfg"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(system))  # a test cannot edit the real system config
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))  # nor may the user's global config decide autocrlf
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run(repo, "init", "-q", "-b", "main")
+    (repo / "a.txt").write_bytes(b"one\r\ntwo\r\n")
+    run(repo, "add", "a.txt")
+    run(repo, "commit", "-q", "-m", "crlf")
+    assert run(repo, "cat-file", "-p", "HEAD:a.txt") == "one\ntwo"  # the blob is LF (fixture check)
+    os.utime(repo / "a.txt", ns=(1, 1))  # stale stat data: status must hash the file again
+    warnings: list[str] = []
+    assert gitops.find_repos(repo, warnings)[0].dirty is False
+    assert warnings == []
 
 
 def test_every_call_disables_hooks_fsmonitor_and_the_untracked_cache():
