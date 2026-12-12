@@ -1,8 +1,9 @@
 """Import plan (spec 6.4): decide everything an import would do, as a dry run that writes nothing.
 
 build_plan validates the zip and reads it in place: the manifest, the transcript's uuids (streamed
-from the entry) and the memory files. It never extracts and never runs git against anything from
-the zip. On this machine it reads the destination (hashes of existing files, the identity of
+from the entry), the memory files, and the config files of each .git it installs or fetches from
+(ruling R48a: gitsafe reports what the import will take out of them). It never extracts and never
+runs git against anything from the zip. On this machine it reads the destination (hashes of existing files, the identity of
 existing repos through gitops), and the Claude dir (existing copies of the session, export notes,
 the live-session registry). The resulting ImportPlan is complete: run_import (Task 10) executes it
 without deciding anything again.
@@ -25,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import gitops
+from . import gitops, gitsafe
 from . import transcript as tr
 from .archive import UnsafeZipError, check_entry_name, open_member, validate_zip
 from .env import Env, canonical_path, encode_folder_name, lp
@@ -106,7 +107,9 @@ class ImportPlan:
     # {rel, action, target, arc, size, sha256, mtime_ns}; "incoming" also has "original".
     project_actions: list[dict]
     # {rel, action, target (the .git path), kind, included, head_branch, origin, dirty};
-    # "install"/"fetch" add arc_prefix and files (manifest entries under it); "fetch" adds refs.
+    # "install"/"fetch" add arc_prefix, files (manifest entries under it that the import keeps) and
+    # sanitized (R48a: {removed_files, dropped_config_keys}, warning "git-sanitized:<rel>" when either
+    # is non-empty); "fetch" adds refs.
     git_actions: list[dict]
     # {rel, action, target, arc, size, sha256, mtime_ns}; "merge-index" adds lines, "incoming" original.
     memory_actions: list[dict]
@@ -402,7 +405,7 @@ def _session_action(status: str, mode: str) -> str:
 # --------------------------------------------------------------------------- git and memory root
 
 
-def _git_actions(src: _Source, dest: Path, label: str, private: _Private, home_root: bool,
+def _git_actions(src: _Source, zip_path: Path, dest: Path, label: str, private: _Private, home_root: bool,
                  home: Path, warnings: list[str]) -> tuple[list[dict], list[str]]:
     actions: list[dict] = []
     hooks: list[str] = []
@@ -441,8 +444,14 @@ def _git_actions(src: _Source, dest: Path, label: str, private: _Private, home_r
         if action in ("install", "fetch"):
             folded = prefix.casefold()
             members = [f["path"] for f in src.files if f["path"].casefold().startswith(folded)]
+            # R48a: what the import takes out of this .git before installing it or fetching from it,
+            # read from the zip in place by the same code the importer runs on the staged copy.
+            sanitized = gitsafe.zip_report(zip_path, {p[len(prefix):]: p for p in members})
             d["arc_prefix"] = prefix
-            d["files"] = len(members)
+            d["files"] = len(members) - len(sanitized["removed_files"])
+            d["sanitized"] = sanitized
+            if sanitized["removed_files"] or sanitized["dropped_config_keys"]:
+                warnings.append(f"git-sanitized:{rel}")
             if action == "fetch":
                 d["refs"] = f"refs/remotes/import-{gitops.ref_label(label)}/*"
             else:
@@ -800,7 +809,7 @@ def build_plan(env: Env, zip_path: Path, dest: Path, *, session_mode: str = "aut
         warnings.append("replace-refused-live")  # run_import raises; the skill explains
 
     # Git first: whether a root .git is installed at dest decides the memory root.
-    git_actions, hooks = _git_actions(src, dest, label, private, home_root, env.home, warnings)
+    git_actions, hooks = _git_actions(src, zip_path, dest, label, private, home_root, env.home, warnings)
     if any(g["rel"] == "." and g["action"] == "install" for g in git_actions):
         memory_root = dest
     else:

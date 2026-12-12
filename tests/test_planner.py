@@ -366,7 +366,11 @@ def test_plan_git_install_fetch_skip(machine, tmp_path):
     assert ga["."]["target"] == D / ".git" and ga["nested"]["target"] == D / "nested" / ".git"
     root_files = [f for f in m["files"] if f["path"].startswith("project/.git/")]
     nested_files = [f for f in m["files"] if f["path"].startswith("project/nested/.git/")]
-    assert ga["."]["arc_prefix"] == "project/.git/" and ga["."]["files"] == len(root_files) > 0
+    # R48a: the worktree's admin folder names the exporter's folder; its pointer files are not installed.
+    assert ga["."]["sanitized"] == {"removed_files": ["worktrees/wt/commondir", "worktrees/wt/gitdir"],
+                                    "dropped_config_keys": []}
+    assert "git-sanitized:." in plan.warnings and "git-sanitized:nested" not in plan.warnings
+    assert ga["."]["arc_prefix"] == "project/.git/" and ga["."]["files"] == len(root_files) - 2 > 0
     assert ga["nested"]["arc_prefix"] == "project/nested/.git/"
     assert ga["nested"]["files"] == len(nested_files) > 0
     assert ga["."]["kind"] == "dir" and ga["."]["head_branch"] == "main"

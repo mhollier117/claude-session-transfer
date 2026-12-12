@@ -6,7 +6,8 @@ run_import(env, zip, dest) plans the import with planner.build_plan (which write
 2. returns without writing anything when there is nothing to do, as on a second import of the
    same zip (Review Focus 5);
 3. extracts and verifies the zip into the staging folder;
-4. installs, in ruling R7's order: project files, git, the Claude side data (session folder,
+4. installs, in ruling R7's order: project files, git (each staged .git sanitised first, ruling
+   R48a), the Claude side data (session folder,
    file-history, todos, tasks, plans, paste-cache), memory, history.jsonl lines, and the
    transcript last (written to a temp file in its folder, then renamed into place);
 5. verifies every installed transcript (jsonl.verify_jsonl) and the hash of every file it copied;
@@ -86,7 +87,7 @@ from functools import partial
 from pathlib import Path
 from typing import Callable
 
-from . import gitops
+from . import gitops, gitsafe
 from . import transcript as tr
 from .archive import _remove_tree, extract_verified, open_member
 from .env import Env, encode_folder_name, lp, replace_with_retry
@@ -547,16 +548,30 @@ def _install_project(c: _Ctx) -> None:
 
 
 def _git_entry(g: dict) -> dict:
-    return {"rel": g["rel"], "action": g["action"], "target": str(g["target"]), "kind": g["kind"],
-            "head_branch": g.get("head_branch"), "origin": g.get("origin"), "dirty": g.get("dirty")}
+    entry = {"rel": g["rel"], "action": g["action"], "target": str(g["target"]), "kind": g["kind"],
+             "head_branch": g.get("head_branch"), "origin": g.get("origin"), "dirty": g.get("dirty")}
+    if "sanitized" in g:
+        entry["sanitized"] = g["sanitized"]
+    return entry
 
 
 def _install_git(c: _Ctx, fetch: dict[str, bool]) -> None:
-    """Spec 6.4 "Git": install a .git where there is none; fetch into a clone of the same repo."""
+    """Spec 6.4 "Git": install a .git where there is none; fetch into a clone of the same repo.
+
+    Ruling R48a: each staged .git is sanitised (gitsafe.sanitize_git_dir) before it is installed or
+    fetched from. A file it removed is not installed; a config it wrote again is installed, logged and
+    verified with the hash of the sanitised bytes, not the manifest's.
+    """
     plan = c.plan
     private = _Private(c.env)
     for g in plan.git_actions:
         entry = _git_entry(g)
+        rewritten: set[str] = set()
+        if g["action"] in ("install", "fetch"):
+            san = gitsafe.sanitize_git_dir(c.staged(g["arc_prefix"].rstrip("/")))
+            entry["sanitized"] = {"removed_files": san["removed_files"],
+                                  "dropped_config_keys": san["dropped_config_keys"]}
+            rewritten = {r.casefold() for r in san["rewritten_files"]}
         if g["action"] == "install":
             if private.refused(g["target"]):  # a junction made since the plan (R21, defence in depth)
                 entry["action"] = "blocked"
@@ -567,10 +582,14 @@ def _install_git(c: _Ctx, fetch: dict[str, bool]) -> None:
                 for f in plan.manifest["files"]:
                     if not f["path"].casefold().startswith(pre):
                         continue
+                    src = c.staged(f["path"])
+                    if not os.path.lexists(lp(src)):
+                        continue  # a pointer file gitsafe removed
+                    sha = _sha256(src) if f["path"][len(pre):].casefold() in rewritten else f["sha256"]
                     target = plan.dest.joinpath(*f["path"].split("/")[1:])
-                    jobs.append(_Job(target, partial(_copy_new, c.staged(f["path"]), target, f["mtime_ns"]),
-                                     {"kind": "git", "rel": f["path"][len("project/"):], "expected": f["sha256"]}))
-                    c.byte_checks.append((target, f["sha256"], f["path"][len("project/"):]))
+                    jobs.append(_Job(target, partial(_copy_new, src, target, f["mtime_ns"]),
+                                     {"kind": "git", "rel": f["path"][len("project/"):], "expected": sha}))
+                    c.byte_checks.append((target, sha, f["path"][len("project/"):]))
                 c.log.creates(jobs)
                 c.count("git", len(jobs))
                 entry["files"] = len(jobs)
