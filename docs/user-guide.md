@@ -16,7 +16,8 @@ Both of you need the plugin. In Claude Code, run:
 /plugin install session-transfer@session-transfer
 ```
 
-If you can't reach that repository, copy the plugin folder from a colleague. Put it on your disk, for example in
+That works once the release is on the repository's main branch. Before then, or if you can't reach that
+repository, copy the plugin folder from a colleague. Put it on your disk, for example in
 `C:\Tools\claude-session-transfer`, then run:
 
 ```
@@ -36,17 +37,22 @@ The plugin needs Python 3.12 or newer. If it's missing, Claude offers to install
    ```
 
    Anything else you ask for in the same message ends up in the zip as file changes, but that part of the
-   conversation doesn't.
-3. Answer Claude's questions. Pick an answer, or type your own; replying in the chat is fine too. The questions
+   conversation doesn't. If you cancel and ask again later, ask in a new message; Claude starts the export over.
+3. Claude first checks every file of the project folder, which takes a moment for a big folder (about 30 files a
+   second). It tells you how far the conversation in the zip goes ("up to 14:02"). If it says later prompts would
+   be left out, and those aren't just your replies to its questions, stop and ask for the export again.
+4. Answer Claude's questions. Pick an answer, or type your own; replying in the chat is fine too. The questions
    are:
    - **Which conversation:** this one, or another.
    - **What goes in:** everything (the usual answer), or without the `node_modules` packages, without the git
-     history, or the conversation only.
+     history, or the conversation only. For a very big `node_modules` (over 10,000 files) Claude recommends
+     leaving it out; your coworker rebuilds it with `npm ci` in a minute or two instead of waiting for the copy.
    - **Files from outside the project folder:** Claude lists the ones the conversation needs, with their sizes.
      Tick or change the list. For a conversation you imported from someone else, Claude suggests none; pick any
      you need.
-   - **Where to save:** a USB drive, the Desktop, or a folder you type.
-4. Claude reports the zip's name and size, and anything it left out.
+   - **Where to save:** a USB drive, the Desktop, or a folder you type. A Desktop in OneDrive uploads the zip to
+     the cloud.
+5. Claude reports the zip's name and size, and anything it left out.
 
 If Claude says some files can't be read, close the program that has them open (Excel, for example) and try again,
 or let Claude leave them out.
@@ -71,8 +77,8 @@ coworker returns can't replace yours; you'd end up with two separate copies.
 
 4. Answer Claude's questions:
    - **Which zip:** Claude lists the ones it finds on USB drives, in Downloads and on the Desktop, with who made
-     each one and when. If your Desktop is in OneDrive, Claude looks only on USB drives and in Downloads, so
-     nothing is downloaded from the cloud; you can still type a path on the Desktop.
+     each one and when. A zip in OneDrive that isn't on your computer yet is listed by name only; picking it
+     downloads it.
    - **Where it goes:** here (the folder Claude is running in), or a new folder next to it with the project's
      name. If that name can't be used as a folder name here, Claude asks you for a folder instead.
 5. Claude shows what will happen before anything changes:
@@ -85,7 +91,9 @@ coworker returns can't replace yours; you'd end up with two separate copies.
    - **Files that can run commands:** project settings, hooks or MCP setup, listed so you know they're coming.
    - **If you already have this conversation:** Claude asks whether to replace yours (yours is backed up first),
      keep both, or skip it.
-6. Confirm, and Claude imports it.
+   - **Time and space:** roughly how long it takes (about 30 files a second), and a warning if a drive is short of
+     space.
+6. Confirm, and Claude imports it. A big import runs in the background; Claude tells you when it's done.
 
 ## 4. Resume
 
@@ -111,8 +119,15 @@ If something isn't right, ask Claude to "undo the session import". It removes wh
 anything it replaced. Files you've edited since are kept, and Claude tells you which. Close the imported
 conversation first: undo refuses to run while it's open.
 
+The backups an import makes stay in your Claude folder (`.claude\session-transfer\imports\<import id>\backups`)
+until you delete them. Undo needs them, so delete them only once you're happy.
+
 ## Sending it back
 
 Do the same steps the other way round. When the original owner imports your zip, their older copy is replaced
 by your longer one, and theirs is backed up first. This works as long as they didn't keep working in it after
 exporting.
+
+The original owner imports it from a **new conversation** started in the project folder, not from the
+conversation they exported: asking for the import there would itself count as new work, so the returned version
+would arrive as a separate copy.

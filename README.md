@@ -35,6 +35,9 @@ From GitHub (the repo is private, so you need access to it):
 /plugin install session-transfer@session-transfer
 ```
 
+This reads the repo's default branch (`main`), so it works once this release is merged there. Until then the
+default branch holds no `.claude-plugin` folder; install from a copy of the release branch as below.
+
 From a copy of this folder, for example on the USB stick:
 
 1. Copy the folder to your disk, for example `C:\Tools\claude-session-transfer`.
@@ -56,13 +59,19 @@ Restart Claude Code if the skills don't show up.
   - asks where to save the zip (USB drives first).
 - **Import:** on the other machine, start Claude Code in the folder you want to work in (or anywhere), then run
   `/session-transfer:session-import`. Claude:
-  - finds zips on USB drives, in Downloads and on the Desktop. When the Desktop is in OneDrive, it searches only
-    USB drives and Downloads, so cloud-only files aren't downloaded; you can still type a Desktop path;
+  - finds zips on USB drives, in Downloads and on the Desktop. A zip in OneDrive that isn't downloaded is listed
+    by name only and isn't opened (opening downloads it) until you pick it;
   - shows who exported the zip and when;
   - previews every change, then imports;
   - offers to open the session in a new window.
+- **Getting a session back:** when the coworker returns the zip, start a new conversation in the project folder
+  and import it there. Importing from inside the conversation that exported it counts the import as new work, so
+  it would arrive as a separate copy.
 - **Undo:** ask Claude to undo a session import, or apply the `.incoming` files it left. Undo refuses to run
   while the imported session is open; close it first.
+- **Where the conversation ends.** An export from inside the session holds the conversation up to the message
+  that asked for the export. The preview says up to when ("up to 14:02, 1,912 of 1,950 lines") and stops to ask
+  if later prompts would be left out. Ask for the export in its own message.
 
 [docs/user-guide.md](docs/user-guide.md) walks through all of it step by step.
 
@@ -73,6 +82,26 @@ python -I scripts\st.py --help
 ```
 
 Its commands are `sessions`, `export`, `find`, `inspect`, `plan`, `import`, `apply-incoming` and `undo`.
+
+## Performance
+
+Measured on this machine (Windows Defender on), with a 3,001-file project:
+
+| Step | Time | Rate |
+|---|---|---|
+| Export preview (dry run) | 67 s | about 45 files a second |
+| Export (the zip) | 2.8 s | the preview has just read every file |
+| Import | 101 s | about 30 files a second |
+
+The skills plan for about 30 files a second for both the preview and the import.
+
+The cost is per file, not per byte: the antivirus checks each file the first time it's opened (about 22 ms
+each). So a 40,000-file `node_modules` adds about 22 minutes to an import. The export preview recommends
+leaving out a `node_modules` of more than 10,000 files; the coworker runs `npm ci` instead.
+
+The skills plan for this: the preview always runs in the background, and the export and import run in the
+background when the file count says they could take more than a few minutes (a single tool call stops after 10
+minutes). If an import is stopped anyway, undo it, then import again: see the import skill.
 
 ## Limits
 
@@ -106,6 +135,15 @@ Its commands are `sessions`, `export`, `find`, `inspect`, `plan`, `import`, `app
   would be exported like any other file. Don't keep such links in a project you export.
 - **Diverged sessions aren't merged.** If both sides kept working, the import makes a separate copy with a new
   session ID.
+- **Not carried:** empty folders, and file attributes (read-only, hidden). Links inside the project aren't
+  followed, so a pnpm `node_modules` (made of links) arrives without them: run `pnpm install` after the import.
+- **OneDrive files.** The export preview doesn't open files that are only in the cloud; the export itself reads
+  them, which downloads them. Saving the zip to a Desktop in OneDrive uploads it to the cloud.
+- **Backups are kept.** Everything an import replaces is moved to
+  `%USERPROFILE%\.claude\session-transfer\imports\<import id>\backups` (or under `CLAUDE_CONFIG_DIR`), and stays
+  there until you delete it. Undo needs it, so delete it only once you're happy with the import.
+- **Disk space.** The import unpacks the whole zip to `%LOCALAPPDATA%\claude-session-transfer\staging` first, then
+  writes the files; the preview warns when a drive has too little room for both.
 
 ## Development
 
