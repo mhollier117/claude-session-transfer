@@ -250,8 +250,8 @@ def _pointers_safe(top: str, git_dir: str, kind: str) -> str | None:
       submodules, under worktrees/ and modules/), and its config sets no core.worktree.
     - A .git file (worktree, submodule): its git dir, and the commondir that git dir names, are safe
       local folders (safetext.is_safe_local_folder); a core.worktree in its config is one too.
-    - Either: every include path in the config is a safe local path, and so is every alternate object
-      store.
+    - Either: every include path in the config (and in the git dir's config.worktree, which takes the
+      same core.worktree rule) is a safe local path, and so is every alternate object store.
     """
     if kind == "dir":
         if any(os.path.lexists(lp(os.path.join(git_dir, n))) for n in ("commondir", "gitdir")):
@@ -266,8 +266,11 @@ def _pointers_safe(top: str, git_dir: str, kind: str) -> str | None:
             common = _git_path(rel, git_dir)
             if not is_safe_local_folder(common):
                 return None
-    if _config_redirects(os.path.join(common, "config"), link=kind == "link"):
-        return None
+    # The shared config, and the per-worktree one git reads once extensions.worktreeConfig is set
+    # (checked whether or not it is: a stale one is no reason to let git follow it).
+    for cfg in (os.path.join(common, "config"), os.path.join(git_dir, "config.worktree")):
+        if _config_redirects(cfg, link=kind == "link"):
+            return None
     if _alternates_redirect(os.path.join(common, "objects")):
         return None
     return common

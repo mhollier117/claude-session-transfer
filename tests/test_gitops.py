@@ -454,10 +454,14 @@ def test_core_worktree_in_the_repo_config_is_ignored(tmp_path):
     assert_redirect_ignored(one, one, ".")
 
 
-@pytest.mark.parametrize("plant", ["commondir", "alternates", "include", "gitdir-file"])
+@pytest.mark.parametrize("plant", ["commondir", "alternates", "include", "gitdir-file", "worktree-config"])
 def test_a_pointer_off_the_machine_is_never_looked_up(tmp_path, no_touch, plant):
     secret, one = two_repos(tmp_path)
-    if plant == "commondir":
+    if plant == "worktree-config":  # git reads config.worktree once extensions.worktreeConfig is set
+        run(one, "config", "extensions.worktreeConfig", "true")
+        (one / ".git" / "config.worktree").write_text(f"[core]\n\tworktree = {unc(secret).replace(chr(92), '/')}\n",
+                                                      encoding="utf-8")
+    elif plant == "commondir":
         (one / ".git" / "commondir").write_text(unc(secret / ".git") + "\n", encoding="utf-8")
     elif plant == "alternates":
         (one / ".git" / "objects" / "info" / "alternates").write_text(unc(secret / ".git" / "objects") + "\n",
