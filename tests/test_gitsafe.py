@@ -100,9 +100,12 @@ def test_pointer_names_match_case_insensitively(tmp_path):
 
 def test_a_ref_named_like_a_pointer_at_top_level_is_kept(tmp_path):
     g = fake_git_dir(tmp_path)
-    write(g / "refs" / "heads" / "commondir", "1" * 40 + "\n")
-    assert gitsafe.sanitize_git_dir(g)["removed_files"] == []
-    assert (g / "refs" / "heads" / "commondir").exists()
+    for name in ("commondir", "gitdir", "config", "config.worktree"):
+        write(g / "refs" / "heads" / name, "1" * 40 + "\n")
+    report = gitsafe.sanitize_git_dir(g)
+    assert report["removed_files"] == [] and report["rewritten_files"] == ["config"]
+    assert all((g / "refs" / "heads" / n).read_text() == "1" * 40 + "\n"
+               for n in ("commondir", "gitdir", "config", "config.worktree"))
 
 
 def test_config_worktree_files_are_removed(tmp_path):

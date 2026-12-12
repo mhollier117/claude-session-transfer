@@ -8,8 +8,9 @@ installs it or fetches from it:
   names under ``modules/`` (submodule git dirs, at any depth) and ``worktrees/`` (worktree admin
   folders, which name the exporter's folders). Each one can send git to another repository, a network
   share included.
-- **config.worktree** files are removed everywhere: ``extensions.worktreeConfig`` is not kept, and
-  ``git sparse-checkout init`` would switch it back on and make git read them.
+- **config.worktree** files are removed (the .git's own, and any under ``modules/`` or ``worktrees/``),
+  whether or not ``extensions.worktreeConfig`` is set: that key is not kept, and ``git sparse-checkout
+  init`` would switch it back on and make git read them.
 - **config** (the .git's own and every ``modules/**/config``) is parsed here, never by git (git would
   follow its include directives), and written again holding only the keys in ``ALLOWED`` /
   ``ALLOWED_SUB``. Everything else goes: includes, filters, diff and merge drivers, credential helpers,
@@ -319,7 +320,10 @@ def _is_config(folded: str) -> bool:
 
 
 def _is_worktree_config(folded: str) -> bool:
-    return folded.rsplit("/", 1)[-1] == "config.worktree"
+    """The .git's own config.worktree, or one in a worktree admin folder or submodule git dir (not a ref
+    that happens to have the name)."""
+    return folded == "config.worktree" or (
+        folded.startswith(_NESTED) and folded.rsplit("/", 1)[-1] == "config.worktree")
 
 
 @dataclass
