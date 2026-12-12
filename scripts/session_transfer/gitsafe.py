@@ -426,6 +426,41 @@ def sanitize_git_dir(path: Path) -> dict:
     return {**plan.report, "rewritten_files": sorted(plan.rewrite, key=lambda r: (r.casefold(), r))}
 
 
+LAYOUT_DIRS = ("refs", "refs/heads", "refs/tags", "objects", "objects/info", "objects/pack")
+"""Ruling R51: the folders every git dir has. A zip holds no empty folders, so a repo whose refs are all
+packed (common after `git gc`) arrives without refs/, and git does not take such a folder as a repository."""
+
+
+def _git_dir_roots(root: str) -> list[str]:
+    """The .git itself ("") and each submodule git dir under modules/ ("modules/<name>/"): a folder holding a
+    regular file HEAD that is not inside refs/, logs/ or objects/ (logs/HEAD is a reflog), not named .git
+    and not one of the folders R50d removes. Worktree admin folders are not repositories of their own."""
+    roots = [""]
+    modules = os.path.join(root, "modules")
+    for dirpath, dirs, names in os.walk(modules):
+        dirs.sort()
+        parts = os.path.relpath(dirpath, root).replace(os.sep, "/").casefold().split("/")
+        if any(p in _NAME_TREES or p == ".git" for p in parts[1:]):
+            dirs[:] = []
+            continue
+        if any(n.casefold() == "head" for n in names) and _removed_folder(parts + ["head"]) is None:
+            roots.append(os.path.relpath(dirpath, root).replace(os.sep, "/") + "/")
+    return roots
+
+
+def complete_layout(path: Path) -> list[str]:
+    """Ruling R51: make each LAYOUT_DIRS folder that is missing in the staged .git at path and in each of
+    its submodule git dirs. Runs after extraction, before sanitising. Returns every layout folder ("/"
+    names relative to the .git, made now or already there), for the importer to make in the install too."""
+    root = lp(path)
+    out: list[str] = []
+    for prefix in _git_dir_roots(root):
+        for d in LAYOUT_DIRS:
+            os.makedirs(os.path.join(root, *(prefix + d).split("/")), exist_ok=True)
+            out.append(prefix + d)
+    return out
+
+
 def zip_report(zip_path: Path, arcs: dict[str, str]) -> dict:
     """The report sanitize_git_dir will give for a .git in the zip, read in place (the planner writes
     nothing). arcs maps each name relative to the .git to its zip entry name."""

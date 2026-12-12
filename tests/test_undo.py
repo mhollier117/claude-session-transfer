@@ -466,6 +466,27 @@ def test_undo_removes_installed_git_after_status(machine, tmp_path):
     assert machine_state(b, tmp_path / "b") == before
 
 
+def test_undo_removes_the_layout_folders_an_install_made(machine, tmp_path):
+    """R51: a repo whose refs are all packed arrives without refs/; the install makes refs/, refs/heads/ and
+    refs/tags/ (logged in created_dirs), and undo takes them away again."""
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    git(launch, "gc", "-q", "--prune=now")
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    dest = tmp_path / "b" / "work" / "proj"
+    before = machine_state(b, tmp_path / "b")
+    r = run_import(b, z, dest)
+    D = canonical_path(dest)
+    assert (D / ".git" / "refs" / "heads").is_dir()
+    assert str(D / ".git" / "refs" / "tags") in load_log(r)["created_dirs"]
+
+    u = undo_import(b, r["import_id"])
+
+    assert u["complete"] is True and u["changed"] == [] and u["kept"] == []
+    assert machine_state(b, tmp_path / "b") == before
+
+
 @pytest.mark.parametrize("change", ["commit", "branch"])
 def test_undo_keeps_installed_git_with_new_commits_or_refs(machine, tmp_path, change):
     """R29: after a commit (or a new branch) in a repo the import installed, undo keeps that .git

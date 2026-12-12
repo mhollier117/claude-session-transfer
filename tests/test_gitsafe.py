@@ -139,6 +139,30 @@ def test_git_entries_legacy_remotes_and_in_progress_operations_are_removed(tmp_p
     assert not os.path.lexists(g / "modules" / "sub" / "rebase-merge")
 
 
+def test_layout_folders_are_completed_in_every_git_dir(tmp_path):
+    """Ruling R51: a zip holds no empty folders, so a repo whose refs are all packed arrives without refs/.
+    The .git and every submodule git dir get refs/, refs/heads/, refs/tags/, objects/, objects/info/ and
+    objects/pack/; nothing else that merely holds a file named HEAD does."""
+    g = tmp_path / ".git"
+    write(g / "HEAD", "ref: refs/heads/main\n")
+    write(g / "packed-refs", "# pack-refs\n")
+    write(g / "logs" / "HEAD", "reflog\n")
+    write(g / "modules" / "sub" / "HEAD", "ref: refs/heads/main\n")
+    write(g / "modules" / "sub" / "objects" / "pack" / "p.pack", "x")
+    write(g / "modules" / "sub" / "logs" / "HEAD", "reflog\n")
+    write(g / "worktrees" / "w" / "HEAD", "ref: refs/heads/w\n")
+    write(g / "rebase-merge" / "HEAD", "x\n")
+
+    got = gitsafe.complete_layout(g)
+
+    want = [f"{root}{d}" for root in ("", "modules/sub/") for d in gitsafe.LAYOUT_DIRS]
+    assert got == want
+    assert all((g / rel).is_dir() for rel in want)
+    for junk in ("logs/refs", "modules/sub/logs/refs", "worktrees/w/refs", "rebase-merge/refs"):
+        assert not (g / junk).exists()
+    assert gitsafe.complete_layout(g) == want  # nothing new the second time
+
+
 def test_a_git_file_inside_the_git_is_removed(tmp_path):
     g = fake_git_dir(tmp_path)
     write(g / ".GIT", "gitdir: C:/elsewhere/.git\n")

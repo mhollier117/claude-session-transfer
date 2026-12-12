@@ -6,8 +6,8 @@ run_import(env, zip, dest) plans the import with planner.build_plan (which write
 2. returns without writing anything when there is nothing to do, as on a second import of the
    same zip (Review Focus 5);
 3. extracts and verifies the zip into the staging folder;
-4. installs, in ruling R7's order: project files, git (each staged .git sanitised first, ruling
-   R48a), the Claude side data (session folder,
+4. installs, in ruling R7's order: project files, git (each staged .git given the folders a zip cannot
+   carry, ruling R51, then sanitised, ruling R48a), the Claude side data (session folder,
    file-history, todos, tasks, plans, paste-cache), memory, history.jsonl lines, and the
    transcript last (written to a temp file in its folder, then renamed into place);
 5. verifies every installed transcript (jsonl.verify_jsonl) and the hash of every file it copied;
@@ -567,8 +567,13 @@ def _install_git(c: _Ctx, fetch: dict[str, bool]) -> None:
     for g in plan.git_actions:
         entry = _git_entry(g)
         rewritten: set[str] = set()
+        layout: list[str] = []
         if g["action"] in ("install", "fetch"):
-            san = gitsafe.sanitize_git_dir(c.staged(g["arc_prefix"].rstrip("/")))
+            staged = c.staged(g["arc_prefix"].rstrip("/"))
+            # R51: the empty folders a zip cannot carry (refs/ of a repo whose refs are all packed), made in
+            # every git dir of the staged copy before it is sanitised, checked, installed or fetched from.
+            layout = gitsafe.complete_layout(staged)
+            san = gitsafe.sanitize_git_dir(staged)
             entry["sanitized"] = {"removed_files": san["removed_files"],
                                   "dropped_config_keys": san["dropped_config_keys"]}
             rewritten = {r.casefold() for r in san["rewritten_files"]}
@@ -591,6 +596,11 @@ def _install_git(c: _Ctx, fetch: dict[str, bool]) -> None:
                                      {"kind": "git", "rel": f["path"][len("project/"):], "expected": sha}))
                     c.byte_checks.append((target, sha, f["path"][len("project/"):]))
                 c.log.creates(jobs)
+                # R51: the installed .git gets the layout folders too, logged in created_dirs (undo removes
+                # them). Only those still in staging: sanitising may have removed a folder that held one.
+                for rel in layout:
+                    if os.path.isdir(lp(staged.joinpath(*rel.split("/")))):
+                        c.log.mkdirs(g["target"].joinpath(*rel.split("/")))
                 c.count("git", len(jobs))
                 entry["files"] = len(jobs)
         elif g["action"] == "fetch":

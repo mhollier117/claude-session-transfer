@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from session_transfer import gitops
+from session_transfer import gitops, gitsafe
 from session_transfer.archive import UnsafeZipError
 from session_transfer.env import canonical_path, encode_folder_name, lp
 from session_transfer.exporter import ExportOptions, export_dry_run, run_export
@@ -388,17 +388,63 @@ def test_a_git_file_where_the_manifest_says_folder_is_a_link(machine, tmp_path):
     assert_no_victim(d1, secret_head, tmp_path, b)
 
 
-def test_a_staged_git_that_is_not_a_plain_repo_is_skipped(machine, tmp_path):
-    """R50b at import time. Here the zip's .git has HEAD (so the plan says fetch) but no refs/ at all: all
-    of its branches were packed, and a zip holds no empty folders. git would not take it as a repository."""
-    b, z2, d1, launch, _secret, _head = fetch_case(machine, tmp_path)
-    evil = drop(z2, tmp_path / "zips" / "evil.zip", lambda p: p.casefold().startswith("project/.git/refs/"))
-    heads = {"refs/heads/main": git(launch, "rev-parse", "main")}
-    evil = craft(evil, tmp_path / "zips" / "evil2.zip",
-                 {"project/.git/packed-refs": "".join(f"{s} {r}\n" for r, s in heads.items()).encode()})
-    assert build_plan(b, evil, d1).git_actions[0]["action"] == "fetch"
-    r = run_import(b, evil, d1, label="a")
+def test_a_staged_git_that_is_not_a_plain_repo_is_skipped(machine, tmp_path, monkeypatch):
+    """R50b at import time, after sanitising and R51's layout. A zip can no longer get a staged .git past
+    the plan that this check refuses, so the check is made to refuse here: nothing is fetched or logged."""
+    b, z2, d1, _launch, _secret, _head = fetch_case(machine, tmp_path)
+    checked: list[str] = []
+    monkeypatch.setattr(gitops, "fetch_source_ok", lambda path: checked.append(path) or False)
+    assert build_plan(b, z2, d1).git_actions[0]["action"] == "fetch"
+    r = run_import(b, z2, d1, label="a")
     assert r["git"][0]["action"] == "skip-unsafe-git" and "git-unsafe-source:." in r["warnings"]
-    assert r["verification"]["ok"] is True
+    assert len(checked) == 1 and os.path.isabs(checked[0]) and checked[0].endswith("\\project\\.git")
+    assert r["verification"]["ok"] is True and (d1 / "b.py").exists()
     assert git(d1, "for-each-ref", "refs/remotes/") == ""
     assert not any(e["op"] == "git-refs" for e in load_log(r)["entries"])
+
+
+# --------------------------------------------------------------------------- R51: a repo with every ref packed
+
+
+def packed(launch: Path) -> Path:
+    """`git gc --prune=now` packs every ref: refs/ holds no file, and a zip carries no empty folder."""
+    git(launch, "gc", "-q", "--prune=now")
+    assert not [p for p in (launch / ".git" / "refs").rglob("*") if p.is_file()]
+    return launch
+
+
+def test_a_repo_with_every_ref_packed_installs_as_a_working_repo(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = packed(init_repo(project(tmp_path)))
+    make_session(a, launch, SID)
+    z = export_zip(a, tmp_path)
+    assert not any(f["path"].startswith("project/.git/refs/") for f in manifest_of(z)["files"])
+    dest = tmp_path / "b" / "work" / "proj"
+
+    r = run_import(b, z, dest)
+
+    D = canonical_path(dest)
+    assert r["git"][0]["action"] == "install" and r["verification"]["ok"] is True
+    assert all((D / ".git" / Path(rel)).is_dir() for rel in gitsafe.LAYOUT_DIRS)
+    assert os.path.samefile(git(D, "rev-parse", "--absolute-git-dir"), D / ".git")
+    assert git(D, "log", "--format=%H") == git(launch, "log", "--format=%H")
+    assert git(D, "status", "--porcelain") == ""
+    created = load_log(r)["created_dirs"]
+    assert {str(D / ".git" / "refs"), str(D / ".git" / "refs" / "heads"), str(D / ".git" / "refs" / "tags")} <= set(created)
+
+
+def test_a_repo_with_every_ref_packed_is_fetched_into_a_clone(machine, tmp_path):
+    a, b = machine("a"), machine("b")
+    launch = init_repo(project(tmp_path))
+    dest = canonical_path(clone(launch, tmp_path / "b" / "work" / "clone"))
+    write(launch / "f.txt", "changed on a")
+    git(launch, "commit", "-q", "-am", "second")
+    packed(launch)
+    make_session(a, launch, SID)
+
+    r = run_import(b, export_zip(a, tmp_path), dest, label="a")
+
+    g = r["git"][0]
+    assert (g["action"], g["refs"]) == ("fetch", ["refs/remotes/import-a/main"])
+    assert git(dest, "rev-parse", "refs/remotes/import-a/main") == git(launch, "rev-parse", "main")
+    assert not any(w.startswith("git-unsafe-source") for w in r["warnings"])
