@@ -901,6 +901,21 @@ def test_bg_round_trip_prompt_sharing_the_export_prompt_id_diverges(machine, tmp
     assert bg_round_trip_status(machine, tmp_path, marked, more) == ("diverged", 2, 3)
 
 
+def test_bg_round_trip_peer_message_reusing_the_shared_prompt_id_diverges(machine, tmp_path):
+    """R52, real shape (2.1.332): after the export, /model (tail), then a peer session's message whose promptId and
+    turnPromptId are both the session's shared promptId, and the work it starts. That message opens a turn, so it
+    ends the tail: B's zip reads diverged, and A's work is never moved to a backup by a replace."""
+    def peer(launch):
+        model = local_command_turn(launch, "m", "u-7", BG_PID, "model", "Set model to Sonnet 5.5", caveat=NEW_CAVEAT)
+        message = said(launch, "user", "pe-1", "m-3", "Another Claude session sent a message:\n"
+                       "<cross-session-message from=\"uds:x\">hi</cross-session-message>", ts=LATER, promptId=BG_PID,
+                       turnPromptId=BG_PID, isMeta=True, origin={"kind": "peer", "from": "uds:x"},
+                       promptSource="system", sessionKind="bg")
+        return model + [message] + edit_work(launch, "pe-1", BG_PID)
+
+    assert bg_round_trip_status(machine, tmp_path, False, peer) == ("diverged", 2, 3)
+
+
 @pytest.mark.parametrize("marked", [False, True], ids=["2.1.311", "2.1.332"])
 def test_bg_round_trip_keeps_exit_after_the_export(machine, tmp_path, marked):
     """R42 with R52: /exit after the export, its records under the shared promptId (real 2.1.332 shape):

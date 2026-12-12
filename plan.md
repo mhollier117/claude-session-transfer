@@ -15,7 +15,9 @@ A Claude Code plugin that hands a session to a coworker as one zip: a stdlib-onl
 
 - All plan tasks done (1 to 15, with 9b and 13b to 13e added during the build), the final whole-branch review
   (Fable: "ready with fixes"), and its fix wave: C1 (export cut for background sessions, R52), I1 to I8 and the
-  minor items. Tests pass on 3.14 and 3.12; real-data and real-CLI end-to-end tests pass.
+  minor items. Tests pass on 3.14 and 3.12, and the real-data tests pass. The real-CLI end-to-end run
+  (`tests/e2e/run_e2e.py`) last passed at 6ac3f92, before the fix wave (which was not allowed to run `claude`);
+  re-run it alongside the live walkthrough.
 - **Release state:** release candidate on `build/session-transfer`, not merged and not pushed by the fix wave.
 - **Last gate (C2):** the plugin and both skills have never been run live. The controller does that with the
   user: install the plugin from a local copy of the branch, export a session, import it on a fake second

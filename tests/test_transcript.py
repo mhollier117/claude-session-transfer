@@ -1148,6 +1148,22 @@ def test_tail_ends_at_a_peer_message_opening_a_turn(machine, tmp_path):
     assert export_tail_uuids(p, "p4", EXPORTED_AT) == BG_DIALOGUE | {"rm", "w1", "w2"}
 
 
+def test_a_turn_prompt_id_equal_to_the_shared_prompt_id_still_opens_a_turn(machine, tmp_path):
+    """Real shape (3715011b, 2.1.332, line 953): a session that wrote no turnPromptId before (one shared promptId)
+    gets its first one on a peer message, and it equals the shared promptId. That record opens a turn: the tail
+    ends there, after a /model that stays tail, and a Skill call in that turn cuts at it."""
+    head = bg_records(False)
+    model = [bg(r) for r in local_command("m", SHARED, "model", "Set model to Sonnet 5.5", minute=11,
+                                         caveat=PLUGIN_CAVEAT)]
+    peer = bg_peer("pe", SHARED, 12, parent="m-o")
+    work = [at_(assistant("w1", [tool_use("SendMessage", tool_id="tw", to="x")], parent="pe"), 12),
+            bg_result("w2", "tw", 12, parent="w1")]
+    _, p = sess(machine, tmp_path, head + model + [peer] + work)
+    assert export_tail_uuids(p, "p4", EXPORTED_AT) == BG_DIALOGUE | {"m-c", "m-n", "m-o"}
+    _, p = sess(machine, tmp_path, head[:10] + [peer, at_(skill_call("a9", parent="pe"), 12)], sid="s2")
+    assert find_cut(p, "last-prompt") == CutPoint(10, "a4", "pe", SHARED)
+
+
 def test_cut_fallback_passes_over_inbox_replies(machine, tmp_path):
     """R40 still applies to the cut fallback: a plugin-origin reply is not the last human prompt."""
     _, p = sess(machine, tmp_path, [

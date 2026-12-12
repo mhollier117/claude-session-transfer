@@ -302,7 +302,9 @@ class _Turns:
     turnPromptId, while the turn's tool results, meta records and interrupt markers carry only the shared
     promptId; older versions write no turnPromptId at all. So:
 
-    - a record with a turnPromptId other than the running turn's id opens a new turn with that id;
+    - a record with a turnPromptId opens a new turn with that id, unless the running turn was itself opened
+      under that same turnPromptId. A session that wrote no turnPromptId before can get its first one equal
+      to its shared promptId (real: a peer message in 3715011b), and that record still opens a turn;
     - a record without one opens a new turn only when its promptId is neither the running turn's id nor
       the promptId of the record that opened it;
     - anything else (no ids, or the running ones) continues the running turn.
@@ -316,18 +318,19 @@ class _Turns:
         self.tid: str | None = None
         self.start: _Line | None = None
         self._pid: str | None = None  # the promptId of the record that opened the turn
+        self._marked = False  # the running turn was opened under a turnPromptId
 
     def see(self, obj: dict, line: _Line) -> bool:
         """Feed one user record; True when it opens a new turn."""
         tp, pid = _turn_ids(obj)
         if tp is not None:
-            if tp == self.tid:
+            if self._marked and tp == self.tid:
                 return False
-            self.tid, self._pid, self.start = tp, pid, line
+            self.tid, self._pid, self.start, self._marked = tp, pid, line, True
             return True
         if pid is None or pid in (self.tid, self._pid):
             return False
-        self.tid, self._pid, self.start = pid, pid, line
+        self.tid, self._pid, self.start, self._marked = pid, pid, line, False
         return True
 
 
