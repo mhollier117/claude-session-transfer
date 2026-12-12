@@ -40,6 +40,7 @@ from . import FORMAT, FORMAT_VERSION, __version__, gitops
 from . import transcript as tr
 from .archive import UnsafeZipError, ZipBuilder, validate_zip
 from .env import Env, encode_folder_name, known_folder, lp, replace_with_retry
+from .priorcopy import IMPORTS
 from .exporter_collect import (Collector, Item, PrivateGuard, TreeStats, forms, plan_files, readable,
                                scan_transcript, within)
 from .safetext import is_safe_local_folder, is_safe_local_path
@@ -295,9 +296,48 @@ def _stats(s: TreeStats) -> dict:
 
 # --------------------------------------------------------------------------- dry run
 
+_INSTALLS_SID = ("install", "replace")  # import session actions that put the zip's own session id here
+_LOG_HEAD = 16 * 1024  # an import log's header (sid, new_sid, session_action) sits near its top
+
+
+def session_imported(claude_dir: Path, sid: str) -> bool:
+    """Ruling R47: True when a finished, not undone import on this machine installed session sid.
+
+    That is an import log (``<claude>\\session-transfer\\imports\\<id>\\log.json``) with finished true
+    and no undone, that installed sid as the zip's session (session_action install or replace) or as
+    the new id of a copy (session_action copy, new_sid). Such a transcript came from a zip, so the
+    export skill proposes no outside files from it on its own. Unreadable logs are skipped.
+    """
+    folder = Path(claude_dir).joinpath(*IMPORTS)
+    try:
+        with os.scandir(lp(folder)) as it:
+            names = [e.name for e in it if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return False
+    needle = sid.encode("ascii")
+    for name in names:
+        try:
+            with open(lp(folder / name / "log.json"), "rb") as f:
+                if needle not in f.read(_LOG_HEAD):  # cheap: most logs are about other sessions
+                    continue
+                f.seek(0)
+                log = json.loads(f.read())
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(log, dict) or log.get("finished") is not True or log.get("undone"):
+            continue
+        action = log.get("session_action")
+        if (action in _INSTALLS_SID and log.get("sid") == sid) or (action == "copy" and log.get("new_sid") == sid):
+            return True
+    return False
+
 
 def export_dry_run(env: Env, opts: ExportOptions) -> dict:
-    """Everything the skill shows before exporting. Writes nothing."""
+    """Everything the skill shows before exporting. Writes nothing.
+
+    session_imported (R47): the session was installed here by an import (session_imported()), so its
+    transcript, and the outside-file candidates read from it, came from a zip.
+    """
     ctx = _prepare(env, opts)
     col = _collect(env, opts, ctx, None, measure=True)
     # A home folder, drive root or profile ancestor is not zipped, nor is an untrusted launch folder
@@ -323,6 +363,7 @@ def export_dry_run(env: Env, opts: ExportOptions) -> dict:
             "launch_folder_unverified": ctx.launch_unverified,
             "memory_folder": str(ctx.memory_dir) if ctx.memory_dir is not None else None,
         },
+        "session_imported": session_imported(env.claude_dir, ctx.sid),
         "project": project,
         "claude": {"files": col.claude.files, "bytes": col.claude.bytes,
                    "unreadable": [i.src for i in col.unreadable if i.kind == "claude"]},

@@ -1688,3 +1688,58 @@ def test_a_session_only_zip_without_a_launch_folder_plans_cleanly(machine, tmp_p
     assert all(old != EVIL_UNC and new != str(plan.dest) for old, new in plan.pathmap_pairs)
     assert [x["rel"] for x in plan.project_actions] == ["session-files/n.txt"]
     assert plan_to_dict(plan)["source"]["launch_folder"] is None
+
+# --------------------------------------------------------------------------- R47: a session that came from an import
+
+OTHER_SID = "99999999-8888-7777-6666-555555555555"
+
+
+def write_import_log(env, import_id: str, **fields) -> Path:
+    """An import log as importer.py leaves it: its header, then finished (and undone after an undo)."""
+    log = {"import_id": import_id, "sid": SID, "new_sid": None, "status": "new", "session_action": "install",
+           "finished": True, "created_dirs": [], "entries": [], **fields}
+    folder = env.claude_dir / "session-transfer" / "imports" / import_id
+    folder.mkdir(parents=True)
+    return write(folder / "log.json", json.dumps(log))
+
+
+def test_dry_run_own_session_is_not_imported(machine, tmp_path):
+    env = machine("a")
+    make_session(env, project(tmp_path), SID)
+    assert export_dry_run(env, opts())["session_imported"] is False
+
+
+def test_dry_run_reports_a_session_installed_by_a_real_import(machine, tmp_path):
+    """R47: B imports A's zip; when B exports it, the dry run says the session came from an import."""
+    a, b = machine("a"), machine("b")
+    make_session(a, project(tmp_path), SID)
+    z = Path(run_export(a, opts(out=out_zip(tmp_path)))["zip"])
+    run_import(b, z, tmp_path / "b" / "work" / "myproj")
+
+    assert export_dry_run(b, opts())["session_imported"] is True
+    assert export_dry_run(a, opts())["session_imported"] is False
+
+
+@pytest.mark.parametrize("fields, imported", [
+    ({}, True),
+    ({"session_action": "replace", "status": "incoming_extends"}, True),
+    ({"sid": OTHER_SID, "new_sid": SID, "session_action": "copy", "status": "diverged"}, True),
+    ({"new_sid": OTHER_SID, "session_action": "copy", "status": "diverged"}, False),  # the copy is OTHER_SID
+    ({"session_action": "skip", "status": "identical"}, False),  # nothing was installed
+    ({"undone": True}, False),
+    ({"finished": False}, False),
+    ({"sid": OTHER_SID}, False),
+], ids=["install", "replace", "copy-of-it", "copy-of-another", "skip", "undone", "unfinished", "other-sid"])
+def test_dry_run_session_imported_reads_finished_import_logs(machine, tmp_path, fields, imported):
+    env = machine("a")
+    make_session(env, project(tmp_path), SID)
+    write_import_log(env, "20261211-100000-aaaaaa", **fields)
+    assert export_dry_run(env, opts())["session_imported"] is imported
+
+
+def test_dry_run_session_imported_ignores_unreadable_logs(machine, tmp_path):
+    env = machine("a")
+    make_session(env, project(tmp_path), SID)
+    write(env.claude_dir / "session-transfer" / "imports" / "20261211-100000-bbbbbb" / "log.json", "{not json " + SID)
+    write_import_log(env, "20261211-090000-cccccc", undone=True)
+    assert export_dry_run(env, opts())["session_imported"] is False
