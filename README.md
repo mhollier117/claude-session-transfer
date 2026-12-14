@@ -28,17 +28,14 @@ accordingly.
 
 ## Install
 
-From GitHub (the repo is private, so you need access to it):
+From GitHub:
 
 ```
 /plugin marketplace add mhollier117/claude-session-transfer
 /plugin install session-transfer@session-transfer
 ```
 
-This reads the repo's default branch (`main`), so it works once this release is merged there. Until then the
-default branch holds no `.claude-plugin` folder; install from a copy of the release branch as below.
-
-From a copy of this folder, for example on the USB stick:
+From a copy of this folder, for example on the USB stick (no internet needed):
 
 1. Copy the folder to your disk, for example `C:\Tools\claude-session-transfer`.
 2. In Claude Code, run:
