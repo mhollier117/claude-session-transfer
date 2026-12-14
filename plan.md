@@ -18,13 +18,16 @@ A Claude Code plugin that hands a session to a coworker as one zip: a stdlib-onl
   minor items. Tests pass on 3.14 and 3.12 (941 passed, 5 skipped), and the real-data tests pass. A Fable
   re-review of the fix wave approved every item ("ready to release pending the live walkthrough"); its two
   skill-wording notes are fixed (a09e012). The real-CLI end-to-end run passed 40/40 again at 53739e1.
-- **Release state:** release candidate on `build/session-transfer`, pushed; not merged to `main`.
-- **Last gate (C2), needs the user:** the plugin and both skills have never been run live. Install the plugin
-  from a local copy of the branch, export a session through the skill, import it in another folder, resume,
-  `/rewind`, continue, export back, import as replace, undo. Watch especially: the dry run always runs in the
-  background; the stop-and-ask when prompts come after the cut; the refusal to import a zip of the running
-  session; the skill is not re-invoked for a completion notice.
-- Then: merge to `main` (the GitHub marketplace install reads `main`), push, update `.claude-project`.
+- **Release state (2026-12-14):** merged to `main` (fast-forward to fcd0752, both suites green on that commit)
+  and pushed; the GitHub marketplace install now works. The plugin is installed on the user's machine from the
+  local folder (fcd0752).
+- **Last gate (C2), open:** no export or import through the skills has been seen on this machine yet (no export
+  note, no import log). Run-through: export a session through the skill, import it in another folder, resume,
+  `/rewind`, continue, export back, import as replace (from a new conversation), undo. Watch especially: the dry
+  run always runs in the background; the stop-and-ask when prompts come after the cut; the refusal to import a
+  zip of the running session; the skill is not re-invoked for a completion notice.
+- The build workspace `.superpowers/sdd/2026-12-10-session-transfer/` (git-ignored ledger and reports) is kept
+  until the run-through passes, then deleted.
 - Every decision made on the user's behalf during the build: `docs/rulings.md`.
 
 ## Run the tests
